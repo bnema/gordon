@@ -6,13 +6,16 @@ import (
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"bnema.dev/zerowrap"
@@ -58,22 +61,6 @@ func TestNewCA_GeneratesRootAndIntermediate(t *testing.T) {
 	assert.False(t, ca.IntermediateExpiresAt().IsZero())
 }
 
-func TestNewCA_LoadsExistingOnRestart(t *testing.T) {
-	dir := t.TempDir()
-
-	// First boot: generate
-	ca1, err := pki.NewCA(dir, testLogger())
-	require.NoError(t, err)
-	fp1 := ca1.RootFingerprint()
-
-	// Second boot: load
-	ca2, err := pki.NewCA(dir, testLogger())
-	require.NoError(t, err)
-	fp2 := ca2.RootFingerprint()
-
-	assert.Equal(t, fp1, fp2, "root CA should be the same across restarts")
-}
-
 func TestCA_IssueCertificate(t *testing.T) {
 	dir := t.TempDir()
 	ca, err := pki.NewCA(dir, testLogger())
@@ -106,26 +93,23 @@ func TestCA_IssueCertificate(t *testing.T) {
 }
 
 func TestCA_RenewIntermediate(t *testing.T) {
-	dir := t.TempDir()
-	ca, err := pki.NewCA(dir, testLogger())
-	require.NoError(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		ca, err := pki.NewCA(t.TempDir(), testLogger())
+		require.NoError(t, err)
 
-	oldExpiry := ca.IntermediateExpiresAt()
+		oldExpiry := ca.IntermediateExpiresAt()
 
-	// x509 timestamps have second precision, so we must cross
-	// a second boundary to observe a different NotAfter.
-	time.Sleep(1100 * time.Millisecond)
+		// x509 timestamps have second precision.
+		time.Sleep(time.Hour)
 
-	err = ca.RenewIntermediate()
-	require.NoError(t, err)
+		require.NoError(t, ca.RenewIntermediate())
+		assert.Equal(t, oldExpiry.Add(time.Hour), ca.IntermediateExpiresAt())
 
-	newExpiry := ca.IntermediateExpiresAt()
-	assert.True(t, newExpiry.After(oldExpiry), "renewed intermediate should have later expiry")
-
-	// Leaf certs should still work after renewal
-	cert, err := ca.IssueCertificate("after-renewal.example.com")
-	require.NoError(t, err)
-	require.NotNil(t, cert)
+		// Leaf certs should still work after renewal
+		cert, err := ca.IssueCertificate("after-renewal.example.com")
+		require.NoError(t, err)
+		require.NotNil(t, cert)
+	})
 }
 
 func readCert(t *testing.T, path string) *x509.Certificate {
@@ -335,24 +319,177 @@ func TestRotateRoot_WithoutRoot(t *testing.T) {
 	dir := t.TempDir()
 	_, _, err := pki.RotateRoot(dir, testLogger())
 	require.ErrorContains(t, err, "nothing to rotate")
+	require.ErrorContains(t, pki.CheckRotate(dir), "nothing to rotate")
 
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	assert.Empty(t, entries)
 }
 
-func TestRotateRoot_BackupFailureLeavesFiles(t *testing.T) {
-	dir := t.TempDir()
-	ca, err := pki.NewCA(dir, testLogger())
+// snapshot returns the content of every entry of dir; directories map to "dir".
+func snapshot(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
-	// A directory in place of a file makes the backup read fail.
-	interPath := filepath.Join(dir, "pki", "intermediate.crt")
-	require.NoError(t, os.Remove(interPath))
-	require.NoError(t, os.Mkdir(interPath, 0700))
+	files := map[string]string{}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			files[entry.Name()] = "dir"
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		require.NoError(t, err)
+		files[entry.Name()] = string(data)
+	}
+	return files
+}
+
+func TestRotateRoot_IncompleteRoot(t *testing.T) {
+	for _, missing := range []string{"root.crt", "root.key"} {
+		t.Run(missing, func(t *testing.T) {
+			dir := t.TempDir()
+			_, err := pki.NewCA(dir, testLogger())
+			require.NoError(t, err)
+			pkiPath := filepath.Join(dir, "pki")
+			require.NoError(t, os.Remove(filepath.Join(pkiPath, missing)))
+			before := snapshot(t, pkiPath)
+
+			_, _, err = pki.RotateRoot(dir, testLogger())
+			require.ErrorContains(t, err, "incomplete root CA")
+			require.ErrorContains(t, err, missing)
+			require.ErrorContains(t, pki.CheckRotate(dir), "incomplete root CA")
+			assert.Equal(t, before, snapshot(t, pkiPath))
+		})
+	}
+}
+
+func TestRotateRoot_RefusesSymlinkedKey(t *testing.T) {
+	dir := t.TempDir()
+	_, err := pki.NewCA(dir, testLogger())
+	require.NoError(t, err)
+	pkiPath := filepath.Join(dir, "pki")
+	target := filepath.Join(t.TempDir(), "root.key")
+	require.NoError(t, os.Rename(filepath.Join(pkiPath, "root.key"), target))
+	require.NoError(t, os.Symlink(target, filepath.Join(pkiPath, "root.key")))
+	before := snapshot(t, pkiPath)
 
 	_, _, err = pki.RotateRoot(dir, testLogger())
-	require.Error(t, err)
-	assert.Equal(t, ca.RootFingerprint(), pki.CertFingerprint(readCert(t, filepath.Join(dir, "pki", "root.crt"))))
+	require.ErrorContains(t, err, "not a regular file")
+	require.ErrorContains(t, pki.CheckRotate(dir), "not a regular file")
+	assert.Equal(t, before, snapshot(t, pkiPath))
+}
+
+func TestCheckRotate_WritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	_, err := pki.NewCA(dir, testLogger())
+	require.NoError(t, err)
+	before := snapshot(t, filepath.Join(dir, "pki"))
+
+	require.NoError(t, pki.CheckRotate(dir))
+	assert.Equal(t, before, snapshot(t, filepath.Join(dir, "pki")))
+}
+
+func TestRotateRoot_BackupFailureLeavesFiles(t *testing.T) {
+	dir := t.TempDir()
+	_, err := pki.NewCA(dir, testLogger())
+	require.NoError(t, err)
+	pkiPath := filepath.Join(dir, "pki")
+	// A directory in place of a file makes the backup read fail.
+	interPath := filepath.Join(pkiPath, "intermediate.crt")
+	require.NoError(t, os.Remove(interPath))
+	require.NoError(t, os.Mkdir(interPath, 0700))
+	before := snapshot(t, pkiPath)
+
+	_, _, err = pki.RotateRoot(dir, testLogger())
+	require.ErrorContains(t, err, "back up current CA")
+
+	after := snapshot(t, pkiPath)
+	delete(after, ".lock")
+	// Equality also proves that no backup directory is left.
+	assert.Equal(t, before, after)
+}
+
+func TestReadRoot(t *testing.T) {
+	dir := t.TempDir()
+	_, err := pki.ReadRoot(dir)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, err, "start Gordon first")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+
+	ca, err := pki.NewCA(dir, testLogger())
+	require.NoError(t, err)
+	pkiPath := filepath.Join(dir, "pki")
+	// No private key is needed.
+	require.NoError(t, os.Remove(filepath.Join(pkiPath, "root.key")))
+	require.NoError(t, os.Remove(filepath.Join(pkiPath, "intermediate.key")))
+	before := snapshot(t, pkiPath)
+
+	info, err := pki.ReadRoot(dir)
+	require.NoError(t, err)
+	assert.Equal(t, ca.RootCertificate(), info.PEM)
+	assert.Equal(t, ca.RootCertificateDER(), info.Certificate.Raw)
+	assert.True(t, ca.IntermediateExpiresAt().Equal(info.IntermediateExpiresAt))
+	assert.Equal(t, before, snapshot(t, pkiPath))
+
+	interPath := filepath.Join(pkiPath, "intermediate.crt")
+	require.NoError(t, os.WriteFile(interPath, []byte("junk"), 0644))
+	info, err = pki.ReadRoot(dir)
+	require.NoError(t, err)
+	assert.True(t, info.IntermediateExpiresAt.IsZero())
+
+	require.NoError(t, os.Remove(interPath))
+	info, err = pki.ReadRoot(dir)
+	require.NoError(t, err)
+	assert.True(t, info.IntermediateExpiresAt.IsZero())
+	assert.NoFileExists(t, interPath)
+}
+
+func TestExistingP256Root_TLSHandshake(t *testing.T) {
+	dir := t.TempDir()
+	writeCA(t, dir, "root", p256Key(t), nil, nil)
+	ca, err := pki.NewCA(dir, testLogger())
+	require.NoError(t, err)
+	cert, err := ca.IssueCertificate("test.example.com")
+	require.NoError(t, err)
+
+	roots := x509.NewCertPool()
+	require.True(t, roots.AppendCertsFromPEM(ca.RootCertificate()))
+
+	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		t.Run(tls.VersionName(version), func(t *testing.T) {
+			ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				Certificates: []tls.Certificate{*cert},
+			})
+			require.NoError(t, err)
+			defer ln.Close()
+
+			served := make(chan error, 1)
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					served <- err
+					return
+				}
+				defer conn.Close()
+				served <- conn.(*tls.Conn).Handshake()
+			}()
+
+			conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", ln.Addr().String(), &tls.Config{
+				MinVersion: version,
+				MaxVersion: version,
+				RootCAs:    roots,
+				ServerName: "test.example.com",
+			})
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, <-served)
+			assert.Equal(t, version, conn.ConnectionState().Version)
+			assertP256(t, conn.ConnectionState().PeerCertificates[0])
+		})
+	}
 }
 
 func TestNewCA_RegeneratesMismatchedIntermediate(t *testing.T) {

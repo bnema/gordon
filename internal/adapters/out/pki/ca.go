@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"bnema.dev/zerowrap"
@@ -96,46 +95,6 @@ func NewCA(dataDir string, log zerowrap.Logger) (*CA, error) {
 	}
 
 	return ca, nil
-}
-
-// RotateRoot replaces the existing root CA with a new ML-DSA-65 root and
-// intermediate, after copying the current files to a backup directory, whose
-// path it returns. It must run as the user that owns the current root key.
-func RotateRoot(dataDir string, log zerowrap.Logger) (*CA, string, error) {
-	dir := filepath.Join(dataDir, pkiDir)
-
-	previous, err := readRootPair(dir)
-	if err != nil {
-		return nil, "", err
-	}
-	defer clear(previous.key)
-
-	if err := checkKeyOwner(filepath.Join(dir, "root.key"), os.Geteuid()); err != nil {
-		return nil, "", err
-	}
-
-	root, inter, err := generateHierarchy(log)
-	if err != nil {
-		return nil, "", fmt.Errorf("generate new CA: %w", err)
-	}
-	defer clear(root.key)
-	defer clear(inter.key)
-
-	backupDir, err := backupCA(dir)
-	if err != nil {
-		return nil, "", fmt.Errorf("back up current CA: %w", err)
-	}
-	log.Info().Str("path", backupDir).Msg("backed up current CA")
-
-	if err := installHierarchy(dir, root, inter, previous); err != nil {
-		return nil, "", fmt.Errorf("install new CA (previous files are in %s): %w", backupDir, err)
-	}
-
-	ca, err := NewCA(dataDir, log)
-	if err != nil {
-		return nil, "", fmt.Errorf("load new CA (previous files are in %s): %w", backupDir, err)
-	}
-	return ca, backupDir, nil
 }
 
 // RootKeyAlgorithm returns the key algorithm of the root CA,
@@ -330,86 +289,6 @@ func generateHierarchy(log zerowrap.Logger) (root, inter pemPair, err error) {
 	return root, inter, err
 }
 
-// readRootPair reads the current root CA files.
-func readRootPair(dir string) (pemPair, error) {
-	certPEM, certErr := os.ReadFile(filepath.Join(dir, "root.crt"))
-	keyPEM, keyErr := os.ReadFile(filepath.Join(dir, "root.key"))
-	if err := errors.Join(certErr, keyErr); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return pemPair{}, fmt.Errorf("nothing to rotate, no existing root CA: %w", err)
-		}
-		return pemPair{}, fmt.Errorf("read root CA: %w", err)
-	}
-	return pemPair{cert: certPEM, key: keyPEM}, nil
-}
-
-// checkKeyOwner fails when euid does not own the key at path. Replacement keys
-// are 0600 and owned by their creator, so Gordon could not read them otherwise.
-func checkKeyOwner(path string, euid int) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("stat root key: %w", err)
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return fmt.Errorf("cannot determine the owner of %s", path)
-	}
-	if int(stat.Uid) != euid {
-		return fmt.Errorf("%s is owned by uid %d: run this command as that user, not as uid %d", path, stat.Uid, euid)
-	}
-	return nil
-}
-
-// backupCA copies the existing CA files to a new timestamped directory.
-func backupCA(dir string) (string, error) {
-	backupDir := filepath.Join(dir, "backup-"+time.Now().UTC().Format("20060102T150405.000000000Z"))
-	// Mkdir fails if the directory exists, so a backup is never overwritten.
-	if err := os.Mkdir(backupDir, 0700); err != nil {
-		return "", fmt.Errorf("create backup dir: %w", err)
-	}
-
-	files := []struct {
-		name string
-		perm os.FileMode
-	}{
-		{"root.crt", 0644},
-		{"root.key", 0600},
-		{"intermediate.crt", 0644},
-		{"intermediate.key", 0600},
-	}
-	for _, file := range files {
-		data, err := os.ReadFile(filepath.Join(dir, file.name))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return "", fmt.Errorf("read %s: %w", file.name, err)
-		}
-		err = writeSecure(filepath.Join(backupDir, file.name), data, file.perm)
-		clear(data)
-		if err != nil {
-			return "", err
-		}
-	}
-	return backupDir, nil
-}
-
-// installHierarchy writes the new CA files. On failure it restores the previous
-// root pair; an intermediate that does not match it is regenerated on next load.
-func installHierarchy(dir string, root, inter, previousRoot pemPair) error {
-	err := writePair(dir, "root", root)
-	if err == nil {
-		err = writePair(dir, "intermediate", inter)
-	}
-	if err == nil {
-		return nil
-	}
-	if restoreErr := writePair(dir, "root", previousRoot); restoreErr != nil {
-		return errors.Join(err, fmt.Errorf("restore previous root CA: %w", restoreErr))
-	}
-	return err
-}
-
 // validateLoadedIntermediate parses, verifies, and checks the expiry of a loaded
 // intermediate CA cert/key pair. Returns (cert, key, true) on success, or
 // (nil, nil, false) if the pair should be regenerated (parse error, key mismatch,
@@ -598,22 +477,16 @@ func (ca *CA) IssueCertificate(domain string) (*tls.Certificate, error) {
 		return nil, fmt.Errorf("create leaf cert: %w", err)
 	}
 
-	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-	interPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: interCert.Raw})
-	chainPEM := append(leafPEM, interPEM...)
-
-	keyPEM, err := marshalKeyPEM(key)
+	leaf, err := x509.ParseCertificate(certDER)
 	if err != nil {
-		return nil, fmt.Errorf("marshal leaf key: %w", err)
+		return nil, fmt.Errorf("parse leaf cert: %w", err)
 	}
 
-	tlsCert, err := tls.X509KeyPair(chainPEM, keyPEM)
-	clear(keyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("create TLS cert: %w", err)
-	}
-
-	return &tlsCert, nil
+	return &tls.Certificate{
+		Certificate: [][]byte{certDER, interCert.Raw},
+		PrivateKey:  key,
+		Leaf:        leaf,
+	}, nil
 }
 
 // LeafLifetime returns the configured leaf certificate lifetime.
@@ -645,13 +518,9 @@ func randomSerial() (*big.Int, error) {
 }
 
 func parseCertAndKey(certPEM, keyPEM []byte) (*x509.Certificate, crypto.Signer, error) {
-	block, _ := pem.Decode(certPEM)
-	if block == nil {
-		return nil, nil, fmt.Errorf("failed to decode certificate PEM")
-	}
-	cert, err := x509.ParseCertificate(block.Bytes)
+	cert, err := parseCertPEM(certPEM)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse certificate: %w", err)
+		return nil, nil, err
 	}
 
 	keyBlock, _ := pem.Decode(keyPEM)
@@ -664,6 +533,18 @@ func parseCertAndKey(certPEM, keyPEM []byte) (*x509.Certificate, crypto.Signer, 
 	}
 
 	return cert, key, nil
+}
+
+func parseCertPEM(certPEM []byte) (*x509.Certificate, error) {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return nil, fmt.Errorf("failed to decode certificate PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse certificate: %w", err)
+	}
+	return cert, nil
 }
 
 // leafKeyUsage returns the key usage of a leaf cert. ML-DSA keys can only sign.
@@ -690,10 +571,14 @@ func keyAlgorithm(pub crypto.PublicKey) (string, error) {
 }
 
 func generateKey(algorithm string) (crypto.Signer, error) {
-	if algorithm == algorithmECDSAP256 {
+	switch algorithm {
+	case algorithmMLDSA65:
+		return mldsa.GenerateKey(mldsa.MLDSA65())
+	case algorithmECDSAP256:
 		return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	default:
+		return nil, fmt.Errorf("unsupported key algorithm %q", algorithm)
 	}
-	return mldsa.GenerateKey(mldsa.MLDSA65())
 }
 
 // marshalKeyPEM encodes a private key as PKCS#8 PEM.
@@ -767,34 +652,84 @@ func validateDomain(domain string) error {
 	return nil
 }
 
-func writeSecure(path string, data []byte, perm os.FileMode) (retErr error) {
+// writeSecure atomically and durably replaces path with data.
+func writeSecure(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("create dir for %s: %w", path, err)
 	}
-	// Atomic write: temp file → chmod → rename to avoid TOCTOU on permissions.
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	file, err := stageFile(path, data, perm)
 	if err != nil {
-		return fmt.Errorf("create temp file for %s: %w", path, err)
+		return err
 	}
-	tmpName := tmp.Name()
+	defer discardFiles([]stagedFile{file})
+	return commitFiles([]stagedFile{file})
+}
+
+// stagedFile is a synced temporary file waiting to be renamed to path.
+type stagedFile struct {
+	tmp  string
+	path string
+}
+
+// stageFile writes data to a temporary file next to path and syncs it, so that
+// write errors surface before path is touched.
+func stageFile(path string, data []byte, perm os.FileMode) (_ stagedFile, retErr error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return stagedFile{}, fmt.Errorf("create temp file for %s: %w", path, err)
+	}
 	defer func() {
 		if retErr != nil {
-			os.Remove(tmpName)
+			tmp.Close()
+			os.Remove(tmp.Name())
 		}
 	}()
+	// Chmod before writing to avoid TOCTOU on permissions.
+	if err := tmp.Chmod(perm); err != nil {
+		return stagedFile{}, fmt.Errorf("chmod temp file for %s: %w", path, err)
+	}
 	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return fmt.Errorf("write temp file for %s: %w", path, err)
+		return stagedFile{}, fmt.Errorf("write temp file for %s: %w", path, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return stagedFile{}, fmt.Errorf("sync temp file for %s: %w", path, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file for %s: %w", path, err)
+		return stagedFile{}, fmt.Errorf("close temp file for %s: %w", path, err)
 	}
-	if err := os.Chmod(tmpName, perm); err != nil {
-		return fmt.Errorf("chmod temp file for %s: %w", path, err)
+	return stagedFile{tmp: tmp.Name(), path: path}, nil
+}
+
+// commitFiles renames staged files into place, in order, and syncs their directory.
+func commitFiles(files []stagedFile) error {
+	for _, file := range files {
+		if err := os.Rename(file.tmp, file.path); err != nil {
+			return fmt.Errorf("rename temp file to %s: %w", file.path, err)
+		}
+		if err := syncDir(filepath.Dir(file.path)); err != nil {
+			return err
+		}
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("rename temp file to %s: %w", path, err)
+	return nil
+}
+
+// discardFiles removes the staged files that were not committed.
+func discardFiles(files []stagedFile) {
+	for _, file := range files {
+		os.Remove(file.tmp)
+	}
+}
+
+// syncDir makes the entries of dir durable.
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open dir %s: %w", dir, err)
+	}
+	defer f.Close()
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync dir %s: %w", dir, err)
 	}
 	return nil
 }
