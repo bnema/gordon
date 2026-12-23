@@ -1,6 +1,6 @@
 module github.com/bnema/gordon
 
-go 1.27
+go 1.27.5
 
 require (
 	bnema.dev/zerowrap v1.5.0

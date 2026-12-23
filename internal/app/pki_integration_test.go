@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"crypto/mldsa"
 	"crypto/tls"
 	"crypto/x509"
 	"net/http"
@@ -84,6 +85,12 @@ func TestTLSHandshake_OnDemandCert(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	require.NotNil(t, resp.TLS)
+	assert.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
+	leafKey, ok := resp.TLS.PeerCertificates[0].PublicKey.(*mldsa.PublicKey)
+	require.True(t, ok, "expected an ML-DSA leaf key")
+	assert.Equal(t, mldsa.MLDSA65(), leafKey.Parameters())
 }
 
 func TestTLSHandshake_UnknownDomain_Rejected(t *testing.T) {

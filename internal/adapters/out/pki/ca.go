@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -40,7 +41,19 @@ const (
 	leafLifetime         = 12 * time.Hour            // 12 hours
 
 	pkiDir = "pki"
+
+	algorithmMLDSA65   = "ML-DSA-65"
+	algorithmECDSAP256 = "ECDSA P-256"
+
+	pemTypePKCS8 = "PRIVATE KEY"
+	pemTypeSEC1  = "EC PRIVATE KEY"
 )
+
+// pemPair holds a PEM encoded certificate and its private key.
+type pemPair struct {
+	cert []byte
+	key  []byte
+}
 
 // CA implements the CertificateAuthority boundary interface.
 type CA struct {
@@ -82,6 +95,49 @@ func NewCA(dataDir string, log zerowrap.Logger) (*CA, error) {
 	}
 
 	return ca, nil
+}
+
+// RotateRoot replaces the existing root CA with a new ML-DSA-65 root and
+// intermediate, after copying the current files to a backup directory.
+func RotateRoot(dataDir string, log zerowrap.Logger) (*CA, error) {
+	dir := filepath.Join(dataDir, pkiDir)
+
+	previous, err := readRootPair(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(previous.key)
+
+	root, inter, err := generateHierarchy(log)
+	if err != nil {
+		return nil, fmt.Errorf("generate new CA: %w", err)
+	}
+	defer clear(root.key)
+	defer clear(inter.key)
+
+	backupDir, err := backupCA(dir)
+	if err != nil {
+		return nil, fmt.Errorf("back up current CA: %w", err)
+	}
+	log.Info().Str("path", backupDir).Msg("backed up current CA")
+
+	if err := installHierarchy(dir, root, inter, previous); err != nil {
+		return nil, fmt.Errorf("install new CA (previous files are in %s): %w", backupDir, err)
+	}
+
+	ca, err := NewCA(dataDir, log)
+	if err != nil {
+		return nil, fmt.Errorf("load new CA (previous files are in %s): %w", backupDir, err)
+	}
+	return ca, nil
+}
+
+// RootKeyAlgorithm returns the key algorithm of the root CA,
+// either "ML-DSA-65" or "ECDSA P-256".
+func (ca *CA) RootKeyAlgorithm() string {
+	// The algorithm was validated when the root was loaded or generated.
+	algorithm, _ := keyAlgorithm(ca.rootCert.PublicKey)
+	return algorithm
 }
 
 // RootCertificate returns the root CA certificate in PEM format.
@@ -159,6 +215,9 @@ func (ca *CA) loadOrGenerateRoot() error {
 		if err := verifyKeyPair(cert, key); err != nil {
 			return fmt.Errorf("root CA cert/key mismatch: %w", err)
 		}
+		if _, err := keyAlgorithm(cert.PublicKey); err != nil {
+			return fmt.Errorf("root CA: %w", err)
+		}
 		ca.rootCert = cert
 		ca.rootKey = key
 		ca.rootPEM = certPEM
@@ -166,7 +225,7 @@ func (ca *CA) loadOrGenerateRoot() error {
 		return nil
 
 	case certMissing && keyMissing:
-		return ca.bootstrapRoot(certPath, keyPath)
+		return ca.bootstrapRoot()
 
 	case certMissing || keyMissing:
 		return fmt.Errorf("incomplete root CA: cert missing=%v, key missing=%v", certMissing, keyMissing)
@@ -179,22 +238,45 @@ func (ca *CA) loadOrGenerateRoot() error {
 	}
 }
 
-func (ca *CA) bootstrapRoot(certPath, keyPath string) error {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+func (ca *CA) bootstrapRoot() error {
+	cert, key, err := generateRoot()
 	if err != nil {
-		return fmt.Errorf("generate root key: %w", err)
+		return err
+	}
+	pair, err := encodePair(cert, key)
+	if err != nil {
+		return fmt.Errorf("encode root CA: %w", err)
+	}
+	defer clear(pair.key)
+
+	if err := writePair(filepath.Join(ca.dataDir, pkiDir), "root", pair); err != nil {
+		return err
+	}
+
+	ca.rootCert = cert
+	ca.rootKey = key
+	ca.rootPEM = pair.cert
+	ca.log.Info().Str("cn", cert.Subject.CommonName).Msg("generated new root CA")
+	return nil
+}
+
+// generateRoot creates a self-signed ML-DSA-65 root CA.
+func generateRoot() (*x509.Certificate, crypto.Signer, error) {
+	key, err := generateKey(algorithmMLDSA65)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate root key: %w", err)
 	}
 
 	serial, err := randomSerial()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	now := time.Now()
 	template := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
-			CommonName:   fmt.Sprintf("Gordon Internal CA - %d ECC Root", now.Year()),
+			CommonName:   fmt.Sprintf("Gordon Internal CA - %d ML-DSA Root", now.Year()),
 			Organization: []string{"Gordon"},
 		},
 		NotBefore:             now.Add(-5 * time.Minute),
@@ -207,34 +289,95 @@ func (ca *CA) bootstrapRoot(certPath, keyPath string) error {
 
 	certDER, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
 	if err != nil {
-		return fmt.Errorf("create root cert: %w", err)
+		return nil, nil, fmt.Errorf("create root cert: %w", err)
 	}
 
 	cert, err := x509.ParseCertificate(certDER)
 	if err != nil {
-		return fmt.Errorf("parse root cert: %w", err)
+		return nil, nil, fmt.Errorf("parse root cert: %w", err)
 	}
+	return cert, key, nil
+}
 
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-	keyDER, err := x509.MarshalECPrivateKey(key)
+// generateHierarchy creates a new root and intermediate in memory.
+func generateHierarchy(log zerowrap.Logger) (root, inter pemPair, err error) {
+	rootCert, rootKey, err := generateRoot()
 	if err != nil {
-		return fmt.Errorf("marshal root key: %w", err)
+		return root, inter, err
 	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	issuer := &CA{log: log, rootCert: rootCert, rootKey: rootKey}
+	interCert, interKey, err := issuer.generateIntermediate()
+	if err != nil {
+		return root, inter, err
+	}
+	if root, err = encodePair(rootCert, rootKey); err != nil {
+		return root, inter, err
+	}
+	inter, err = encodePair(interCert, interKey)
+	return root, inter, err
+}
 
-	// Write key first — orphaned key is harmless; missing cert triggers regeneration.
-	if err := writeSecure(keyPath, keyPEM, 0600); err != nil {
-		return err
+// readRootPair reads the current root CA files.
+func readRootPair(dir string) (pemPair, error) {
+	certPEM, certErr := os.ReadFile(filepath.Join(dir, "root.crt"))
+	keyPEM, keyErr := os.ReadFile(filepath.Join(dir, "root.key"))
+	if err := errors.Join(certErr, keyErr); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return pemPair{}, fmt.Errorf("nothing to rotate, no existing root CA: %w", err)
+		}
+		return pemPair{}, fmt.Errorf("read root CA: %w", err)
 	}
-	if err := writeSecure(certPath, certPEM, 0644); err != nil {
-		return err
+	return pemPair{cert: certPEM, key: keyPEM}, nil
+}
+
+// backupCA copies the existing CA files to a new timestamped directory.
+func backupCA(dir string) (string, error) {
+	backupDir := filepath.Join(dir, "backup-"+time.Now().UTC().Format("20060102T150405.000000000Z"))
+	// Mkdir fails if the directory exists, so a backup is never overwritten.
+	if err := os.Mkdir(backupDir, 0700); err != nil {
+		return "", fmt.Errorf("create backup dir: %w", err)
 	}
 
-	ca.rootCert = cert
-	ca.rootKey = key
-	ca.rootPEM = certPEM
-	ca.log.Info().Str("cn", cert.Subject.CommonName).Msg("generated new root CA")
-	return nil
+	files := []struct {
+		name string
+		perm os.FileMode
+	}{
+		{"root.crt", 0644},
+		{"root.key", 0600},
+		{"intermediate.crt", 0644},
+		{"intermediate.key", 0600},
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(filepath.Join(dir, file.name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", file.name, err)
+		}
+		err = writeSecure(filepath.Join(backupDir, file.name), data, file.perm)
+		clear(data)
+		if err != nil {
+			return "", err
+		}
+	}
+	return backupDir, nil
+}
+
+// installHierarchy writes the new CA files. On failure it restores the previous
+// root pair; an intermediate that does not match it is regenerated on next load.
+func installHierarchy(dir string, root, inter, previousRoot pemPair) error {
+	err := writePair(dir, "root", root)
+	if err == nil {
+		err = writePair(dir, "intermediate", inter)
+	}
+	if err == nil {
+		return nil
+	}
+	if restoreErr := writePair(dir, "root", previousRoot); restoreErr != nil {
+		return errors.Join(err, fmt.Errorf("restore previous root CA: %w", restoreErr))
+	}
+	return err
 }
 
 // validateLoadedIntermediate parses, verifies, and checks the expiry of a loaded
@@ -253,6 +396,10 @@ func (ca *CA) validateLoadedIntermediate(certPEM, keyPEM []byte) (*x509.Certific
 	}
 	if err := cert.CheckSignatureFrom(ca.rootCert); err != nil {
 		ca.log.Warn().Err(err).Msg("intermediate CA not signed by current root, regenerating")
+		return nil, nil, false
+	}
+	if algorithm, err := keyAlgorithm(cert.PublicKey); err != nil || algorithm != ca.RootKeyAlgorithm() {
+		ca.log.Warn().Err(err).Msg("intermediate CA key algorithm differs from root, regenerating")
 		return nil, nil, false
 	}
 	if !time.Now().Before(cert.NotAfter) {
@@ -313,8 +460,9 @@ func (ca *CA) loadOrGenerateIntermediate() error {
 	return nil
 }
 
-func (ca *CA) generateIntermediate() (*x509.Certificate, *ecdsa.PrivateKey, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+func (ca *CA) generateIntermediate() (*x509.Certificate, crypto.Signer, error) {
+	algorithm := ca.RootKeyAlgorithm()
+	key, err := generateKey(algorithm)
 	if err != nil {
 		return nil, nil, fmt.Errorf("generate intermediate key: %w", err)
 	}
@@ -324,11 +472,16 @@ func (ca *CA) generateIntermediate() (*x509.Certificate, *ecdsa.PrivateKey, erro
 		return nil, nil, err
 	}
 
+	label := "ML-DSA"
+	if algorithm == algorithmECDSAP256 {
+		label = "ECC"
+	}
+
 	now := time.Now()
 	template := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
-			CommonName:   "Gordon Internal CA - ECC Intermediate",
+			CommonName:   "Gordon Internal CA - " + label + " Intermediate",
 			Organization: []string{"Gordon"},
 		},
 		NotBefore:             now.Add(-5 * time.Minute),
@@ -357,24 +510,13 @@ func (ca *CA) generateIntermediate() (*x509.Certificate, *ecdsa.PrivateKey, erro
 	return cert, key, nil
 }
 
-func (ca *CA) storeIntermediate(cert *x509.Certificate, key *ecdsa.PrivateKey) error {
-	certPath := filepath.Join(ca.dataDir, pkiDir, "intermediate.crt")
-	keyPath := filepath.Join(ca.dataDir, pkiDir, "intermediate.key")
-
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
-	keyDER, err := x509.MarshalECPrivateKey(key)
+func (ca *CA) storeIntermediate(cert *x509.Certificate, key crypto.Signer) error {
+	pair, err := encodePair(cert, key)
 	if err != nil {
-		return fmt.Errorf("marshal intermediate key: %w", err)
+		return fmt.Errorf("encode intermediate CA: %w", err)
 	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-
-	// Write key first — if cert write fails afterward, the orphaned key
-	// is harmless: loadOrGenerateIntermediate requires both files and
-	// regenerates when either is missing.
-	if err := writeSecure(keyPath, keyPEM, 0600); err != nil {
-		return err
-	}
-	return writeSecure(certPath, certPEM, 0644)
+	defer clear(pair.key)
+	return writePair(filepath.Join(ca.dataDir, pkiDir), "intermediate", pair)
 }
 
 // IssueCertificate generates a leaf cert for the given domain,
@@ -389,7 +531,8 @@ func (ca *CA) IssueCertificate(domain string) (*tls.Certificate, error) {
 	interKey := ca.interKey
 	ca.mu.RUnlock()
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	algorithm := ca.RootKeyAlgorithm()
+	key, err := generateKey(algorithm)
 	if err != nil {
 		return nil, fmt.Errorf("generate leaf key: %w", err)
 	}
@@ -416,7 +559,7 @@ func (ca *CA) IssueCertificate(domain string) (*tls.Certificate, error) {
 		DNSNames:    []string{domain},
 		NotBefore:   now.Add(-5 * time.Minute),
 		NotAfter:    expiry,
-		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		KeyUsage:    leafKeyUsage(algorithm),
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 
@@ -429,14 +572,12 @@ func (ca *CA) IssueCertificate(domain string) (*tls.Certificate, error) {
 	interPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: interCert.Raw})
 	chainPEM := append(leafPEM, interPEM...)
 
-	keyDER, err := x509.MarshalECPrivateKey(key)
+	keyPEM, err := marshalKeyPEM(key)
 	if err != nil {
 		return nil, fmt.Errorf("marshal leaf key: %w", err)
 	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
 	tlsCert, err := tls.X509KeyPair(chainPEM, keyPEM)
-	clear(keyDER)
 	clear(keyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("create TLS cert: %w", err)
@@ -487,12 +628,95 @@ func parseCertAndKey(certPEM, keyPEM []byte) (*x509.Certificate, crypto.Signer, 
 	if keyBlock == nil {
 		return nil, nil, fmt.Errorf("failed to decode key PEM")
 	}
-	key, err := x509.ParseECPrivateKey(keyBlock.Bytes)
+	key, err := parseKeyPEM(keyBlock)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse private key (only ECDSA P-256 is supported): %w", err)
+		return nil, nil, err
 	}
 
 	return cert, key, nil
+}
+
+// leafKeyUsage returns the key usage of a leaf cert. ML-DSA keys can only sign.
+func leafKeyUsage(algorithm string) x509.KeyUsage {
+	if algorithm == algorithmMLDSA65 {
+		return x509.KeyUsageDigitalSignature
+	}
+	return x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment
+}
+
+// keyAlgorithm names the algorithm of a public key, rejecting unsupported ones.
+func keyAlgorithm(pub crypto.PublicKey) (string, error) {
+	switch key := pub.(type) {
+	case *mldsa.PublicKey:
+		if key.Parameters() == mldsa.MLDSA65() {
+			return algorithmMLDSA65, nil
+		}
+	case *ecdsa.PublicKey:
+		if key.Curve == elliptic.P256() {
+			return algorithmECDSAP256, nil
+		}
+	}
+	return "", fmt.Errorf("unsupported key type %T (only %s and %s are supported)", pub, algorithmMLDSA65, algorithmECDSAP256)
+}
+
+func generateKey(algorithm string) (crypto.Signer, error) {
+	if algorithm == algorithmECDSAP256 {
+		return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	}
+	return mldsa.GenerateKey(mldsa.MLDSA65())
+}
+
+// marshalKeyPEM encodes a private key as PKCS#8 PEM.
+func marshalKeyPEM(key crypto.Signer) ([]byte, error) {
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("marshal private key: %w", err)
+	}
+	defer clear(der)
+	return pem.EncodeToMemory(&pem.Block{Type: pemTypePKCS8, Bytes: der}), nil
+}
+
+// parseKeyPEM decodes a PKCS#8 or SEC1 private key block.
+func parseKeyPEM(block *pem.Block) (crypto.Signer, error) {
+	var (
+		key any
+		err error
+	)
+	switch block.Type {
+	case pemTypePKCS8:
+		key, err = x509.ParsePKCS8PrivateKey(block.Bytes)
+	case pemTypeSEC1:
+		key, err = x509.ParseECPrivateKey(block.Bytes)
+	default:
+		return nil, fmt.Errorf("unsupported private key PEM type %q (only %s and %s are supported)",
+			block.Type, algorithmMLDSA65, algorithmECDSAP256)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("parse private key: %w", err)
+	}
+	signer, ok := key.(crypto.Signer)
+	if !ok {
+		return nil, fmt.Errorf("private key type %T cannot sign", key)
+	}
+	return signer, nil
+}
+
+func encodePair(cert *x509.Certificate, key crypto.Signer) (pemPair, error) {
+	keyPEM, err := marshalKeyPEM(key)
+	if err != nil {
+		return pemPair{}, err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	return pemPair{cert: certPEM, key: keyPEM}, nil
+}
+
+// writePair writes {name}.key and then {name}.crt, each atomically. The pair as
+// a whole is not atomic.
+func writePair(dir, name string, pair pemPair) error {
+	if err := writeSecure(filepath.Join(dir, name+".key"), pair.key, 0600); err != nil {
+		return err
+	}
+	return writeSecure(filepath.Join(dir, name+".crt"), pair.cert, 0644)
 }
 
 // validateDomain performs defense-in-depth validation of a domain name
@@ -547,15 +771,8 @@ func writeSecure(path string, data []byte, perm os.FileMode) (retErr error) {
 
 // verifyKeyPair checks that a certificate's public key matches the private key.
 func verifyKeyPair(cert *x509.Certificate, key crypto.Signer) error {
-	certPub, ok := cert.PublicKey.(*ecdsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("certificate has non-ECDSA public key")
-	}
-	keyPub, ok := key.Public().(*ecdsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("signer has non-ECDSA public key")
-	}
-	if !certPub.Equal(keyPub) {
+	pub, ok := key.Public().(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !pub.Equal(cert.PublicKey) {
 		return fmt.Errorf("public keys do not match")
 	}
 	return nil
