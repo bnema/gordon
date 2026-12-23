@@ -148,6 +148,7 @@ func TestHandler_OnboardingPage_IncludesFingerprintAndClientImportCopy(t *testin
 	// Client-import focused: Firefox/Zen guidance present
 	assert.Contains(t, body, "Firefox")
 	assert.Contains(t, body, "Zen")
+	assert.Contains(t, body, "security.tls.enable_mldsa")
 
 	// Should NOT suggest gordon ca install as the primary action
 	assert.NotContains(t, body, "sudo gordon ca install")

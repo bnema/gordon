@@ -6,7 +6,7 @@ This guide covers breaking changes and migration steps between major versions.
 
 New installations create an ML-DSA-65 internal CA. An existing ECDSA P-256 root keeps working after the upgrade and does not change by itself. To replace it, follow [`gordon ca rotate`](./cli/ca.md#gordon-ca-rotate): every device must then trust the new root and support ML-DSA over TLS 1.3. Public ACME and static certificates are not affected.
 
-Gordon v3.10.0 and earlier cannot read an ML-DSA CA. Before downgrading, [restore the previous CA](./cli/ca.md#restore-the-previous-ca).
+Gordon v3.10.0 and earlier cannot read an ML-DSA CA. Follow [Downgrade Gordon](./cli/ca.md#downgrade-gordon) before going back to one of them.
 
 ## v3.0.0: Declarative Apps (breaking)
 

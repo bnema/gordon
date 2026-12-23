@@ -19,7 +19,7 @@ All subcommands require Gordon to have TLS-capable HTTPS fallback configured on 
 
 `export` and `info` target a remote with the same rules as other commands: `--remote`, then `GORDON_REMOTE`, then the active remote saved with `gordon remotes`. When a remote is targeted, they fetch the CA through the authenticated admin API (`GET /admin/ca`, scope `admin:status:read`). The remote answers `404` when its internal TLS is disabled.
 
-The fetched certificate is checked locally: it must be a single self-signed CA certificate, and the displayed common name and fingerprint are computed from it. If the server reports a different fingerprint, the command fails. These checks prove the certificate is well formed, not where it came from: over an `insecure_tls` or `http://` remote the response can be replaced in transit. `export` prints the fingerprint on stderr; compare it with `gordon ca info` on the Gordon host before trusting the certificate.
+The fetched certificate is checked locally: it must be a single self-signed CA certificate, and the displayed common name, key algorithm, and fingerprint are computed from it. If the server reports a different fingerprint, the command fails. These checks prove the certificate is well formed, not where it came from: over an `insecure_tls` or `http://` remote the response can be replaced in transit. `export` prints the fingerprint on stderr; compare it with `gordon ca info` on the Gordon host before trusting the certificate.
 
 With no remote targeted, `export` and `info` read the local server config (`gordon.toml` in `/etc/gordon`, `~/.config/gordon`, or the current directory) and its data directory. If that config has no TLS-capable entrypoint, the error names the config file that was read.
 
@@ -105,10 +105,10 @@ ca install only works on the Gordon host; from another machine run `gordon ca ex
 
 Replace the root and intermediate CA with new ML-DSA-65 ones. Devices that trust the old root reject Gordon's internal certificates until the new root is installed on them. Check [Client compatibility](#client-compatibility) first.
 
-1. If the current root was installed on this host with `gordon ca install`, remove it while Gordon is still running. After the rotation, this command only knows the new root.
+1. If the current root was installed on this host with `gordon ca install`, remove it first. After the rotation, this command only knows the new root. Run it from the account that runs Gordon: `HOME` lets the command find that account's `gordon.toml` and data directory.
 
    ```bash
-   sudo gordon ca install --uninstall
+   sudo env HOME="$HOME" gordon ca install --uninstall
    ```
 
 2. Rotate, as the user that runs Gordon. The command refuses to run as another user, including root through `sudo`, because Gordon could not read the new keys.
@@ -141,7 +141,16 @@ Replace the root and intermediate CA with new ML-DSA-65 ones. Devices that trust
 
 ### Restore the previous CA
 
-The previous certificates and private keys are kept in `{data_dir}/pki/backup-<timestamp>/`. To go back, stop Gordon, copy the files from that directory over the ones in `{data_dir}/pki/`, and start Gordon. Do the same before downgrading to a Gordon version without ML-DSA support (v3.10.0 or earlier): it cannot read the new keys and fails to start. Once all devices trust the new root, delete the backup: anyone who holds its `root.key` can issue certificates that devices still trusting the old root accept.
+The previous certificates and private keys are kept in `{data_dir}/pki/backup-<timestamp>/`. To go back, stop Gordon, copy the files from that directory over the ones in `{data_dir}/pki/`, and start Gordon.
+
+Once all devices trust the new root, remove the old root from them and delete the backup: anyone who holds its `root.key` can issue certificates that devices still trusting the old root accept.
+
+### Downgrade Gordon
+
+Gordon v3.10.0 and earlier cannot read an ML-DSA CA and fail to start. Before downgrading, stop Gordon, then:
+
+- If a backup holds an ECDSA P-256 root, restore it as described above. `openssl x509 -in root.crt -noout -text` shows the key algorithm.
+- Otherwise, move `{data_dir}/pki/` out of the data directory. The older version creates a new P-256 root when it starts, and you must install that root on each device.
 
 ---
 
@@ -160,15 +169,16 @@ Clients that connect directly to Gordon's HTTPS port need the root CA certificat
 | curl and other OpenSSL clients | OpenSSL 3.5 or later |
 | Go programs | Built with Go 1.27 or later |
 
-Other clients fail during the TLS handshake, even with the root installed. Test one device of each kind before rotating an ECDSA P-256 root. For a host that must serve older clients, use a [static or public ACME certificate](../config/server.md#custom-certificates).
+Other clients fail during the TLS handshake, even with the root installed. Test one device of each kind before rotating an ECDSA P-256 root. For a host that must serve older clients, use a [static certificate](../config/server.md#custom-certificates) or a [public ACME certificate](../config/server.md#public-acme-certificates).
 
 ### Firefox / Zen (NSS certificate store)
 
 Firefox and Zen use their own certificate store, separate from the OS.
 
-1. Open `https://<gordon-host>/.well-known/gordon/ca.crt` — Firefox will prompt to import the certificate.
-2. Check **Trust this CA to identify websites** and confirm.
-3. With an ML-DSA-65 root, open `about:config` and set `security.tls.enable_mldsa` to `true`. Without it, Firefox reports `SSL_ERROR_NO_CYPHER_OVERLAP`.
+1. With an ML-DSA-65 root, open `about:config` and set `security.tls.enable_mldsa` to `true`. Without it, Firefox reports `SSL_ERROR_NO_CYPHER_OVERLAP`.
+2. Open `http://<gordon-host>/.well-known/gordon/ca.crt` — Firefox will prompt to import the certificate.
+3. Compare the certificate's SHA-256 fingerprint with `gordon ca info` on the Gordon host.
+4. Check **Trust this CA to identify websites** and confirm.
 
 Alternatively, import manually: **Settings > Privacy & Security > Certificates > View Certificates > Import**.
 
@@ -176,7 +186,10 @@ Alternatively, import manually: **Settings > Privacy & Security > Certificates >
 
 ```bash
 # Download the certificate
-curl -k https://<gordon-host>/.well-known/gordon/ca.crt -o gordon-ca.pem
+curl http://<gordon-host>/.well-known/gordon/ca.crt -o gordon-ca.pem
+
+# Compare with `gordon ca info` on the Gordon host before trusting it
+openssl x509 -in gordon-ca.pem -noout -fingerprint -sha256
 
 # Debian / Ubuntu
 sudo cp gordon-ca.pem /usr/local/share/ca-certificates/gordon-ca.crt

@@ -133,6 +133,7 @@ func (h *Handler) ServeOnboardingPage(w http.ResponseWriter, r *http.Request) {
   <h2>Firefox / Zen</h2>
   <p><a class="btn" href="/.well-known/gordon/ca.crt">Download Certificate</a></p>
   <p>Firefox and Zen use their own certificate store (NSS). Go to <strong>Settings → Privacy &amp; Security → Certificates → View Certificates → Authorities → Import</strong> and select the downloaded file. Check <strong>Trust this CA to identify websites</strong>.</p>
+  <p>If the site then fails with <code>SSL_ERROR_NO_CYPHER_OVERLAP</code>, open <code>about:config</code> and set <code>security.tls.enable_mldsa</code> to <code>true</code>.</p>
 </div>
 
 %s
