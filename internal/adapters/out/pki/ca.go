@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"bnema.dev/zerowrap"
@@ -98,45 +99,57 @@ func NewCA(dataDir string, log zerowrap.Logger) (*CA, error) {
 }
 
 // RotateRoot replaces the existing root CA with a new ML-DSA-65 root and
-// intermediate, after copying the current files to a backup directory.
-func RotateRoot(dataDir string, log zerowrap.Logger) (*CA, error) {
+// intermediate, after copying the current files to a backup directory, whose
+// path it returns. It must run as the user that owns the current root key.
+func RotateRoot(dataDir string, log zerowrap.Logger) (*CA, string, error) {
 	dir := filepath.Join(dataDir, pkiDir)
 
 	previous, err := readRootPair(dir)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer clear(previous.key)
 
+	if err := checkKeyOwner(filepath.Join(dir, "root.key"), os.Geteuid()); err != nil {
+		return nil, "", err
+	}
+
 	root, inter, err := generateHierarchy(log)
 	if err != nil {
-		return nil, fmt.Errorf("generate new CA: %w", err)
+		return nil, "", fmt.Errorf("generate new CA: %w", err)
 	}
 	defer clear(root.key)
 	defer clear(inter.key)
 
 	backupDir, err := backupCA(dir)
 	if err != nil {
-		return nil, fmt.Errorf("back up current CA: %w", err)
+		return nil, "", fmt.Errorf("back up current CA: %w", err)
 	}
 	log.Info().Str("path", backupDir).Msg("backed up current CA")
 
 	if err := installHierarchy(dir, root, inter, previous); err != nil {
-		return nil, fmt.Errorf("install new CA (previous files are in %s): %w", backupDir, err)
+		return nil, "", fmt.Errorf("install new CA (previous files are in %s): %w", backupDir, err)
 	}
 
 	ca, err := NewCA(dataDir, log)
 	if err != nil {
-		return nil, fmt.Errorf("load new CA (previous files are in %s): %w", backupDir, err)
+		return nil, "", fmt.Errorf("load new CA (previous files are in %s): %w", backupDir, err)
 	}
-	return ca, nil
+	return ca, backupDir, nil
 }
 
 // RootKeyAlgorithm returns the key algorithm of the root CA,
 // either "ML-DSA-65" or "ECDSA P-256".
 func (ca *CA) RootKeyAlgorithm() string {
-	// The algorithm was validated when the root was loaded or generated.
-	algorithm, _ := keyAlgorithm(ca.rootCert.PublicKey)
+	return CertKeyAlgorithm(ca.rootCert)
+}
+
+// CertKeyAlgorithm names the key algorithm of cert for display.
+func CertKeyAlgorithm(cert *x509.Certificate) string {
+	algorithm, err := keyAlgorithm(cert.PublicKey)
+	if err != nil {
+		return cert.PublicKeyAlgorithm.String()
+	}
 	return algorithm
 }
 
@@ -328,6 +341,23 @@ func readRootPair(dir string) (pemPair, error) {
 		return pemPair{}, fmt.Errorf("read root CA: %w", err)
 	}
 	return pemPair{cert: certPEM, key: keyPEM}, nil
+}
+
+// checkKeyOwner fails when euid does not own the key at path. Replacement keys
+// are 0600 and owned by their creator, so Gordon could not read them otherwise.
+func checkKeyOwner(path string, euid int) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat root key: %w", err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("cannot determine the owner of %s", path)
+	}
+	if int(stat.Uid) != euid {
+		return fmt.Errorf("%s is owned by uid %d: run this command as that user, not as uid %d", path, stat.Uid, euid)
+	}
+	return nil
 }
 
 // backupCA copies the existing CA files to a new timestamped directory.

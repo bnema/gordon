@@ -27,6 +27,7 @@ func newCACmd() *cobra.Command {
 	cmd.AddCommand(newCAExportCmd())
 	cmd.AddCommand(newCAInstallCmd())
 	cmd.AddCommand(newCAInfoCmd())
+	cmd.AddCommand(newCARotateCmd())
 
 	return cmd
 }
@@ -46,6 +47,7 @@ var caResolveRemote = func() (ControlPlane, error) {
 type caDetails struct {
 	rootPEM            []byte
 	rootCN             string
+	keyAlgorithm       string
 	fingerprint        string
 	intermediateExpiry time.Time
 	// remote is true when the CA was fetched over the network.
@@ -92,7 +94,7 @@ func newCAInstallCmd() *cobra.Command {
 		Short: "Install/uninstall the root CA in the system trust store",
 		Long:  "Install Gordon's root CA certificate into the system, Firefox, and Java trust stores. Requires running as root on the Gordon host.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := rejectRemoteForCAInstall(); err != nil {
+			if err := rejectRemoteCA(errCAInstallRemote); err != nil {
 				return err
 			}
 			dataDir, err := resolveCADataDir(false)
@@ -109,23 +111,136 @@ func newCAInstallCmd() *cobra.Command {
 	return cmd
 }
 
-// rejectRemoteForCAInstall refuses to run install/uninstall while a remote is
-// targeted: trusting a network-fetched root is unsafe (insecure or plain-http
-// remotes), sudo drops the user's remotes config, and uninstall would depend
-// on the remote still being reachable.
-func rejectRemoteForCAInstall() error {
+// rejectRemoteCA returns refusal while a remote is targeted, for the commands
+// that only work on the Gordon host. For install/uninstall, trusting a
+// network-fetched root is unsafe (insecure or plain-http remotes), sudo drops
+// the user's remotes config, and uninstall would depend on the remote still
+// being reachable. Rotation rewrites the key files of this host.
+func rejectRemoteCA(refusal error) error {
 	cp, err := caResolveRemote()
 	if err != nil {
 		return err
 	}
 	if cp != nil {
-		return errCAInstallRemote
+		return refusal
 	}
 	return nil
 }
 
 var errCAInstallRemote = errors.New("ca install only works on the Gordon host; from another machine run " +
 	"`gordon ca export --remote <name> --out gordon-ca.pem` and install that file with your OS trust tools")
+
+var errCARotateRemote = errors.New("ca rotate only works on the Gordon host; " +
+	"run it there without targeting a remote")
+
+// caRotateOptions carries the `ca rotate` flags. Interactive reports whether
+// stdin is a terminal that may answer the confirmation.
+type caRotateOptions struct {
+	Yes         bool
+	JSON        bool
+	Interactive bool
+}
+
+func newCARotateCmd() *cobra.Command {
+	var opts caRotateOptions
+
+	cmd := &cobra.Command{
+		Use:   "rotate",
+		Short: "Replace the root CA with a new ML-DSA-65 root",
+		Long: `Replace Gordon's root and intermediate CA with new ML-DSA-65 certificates.
+The current files are backed up first. Run it on the Gordon host, as the user
+that owns the CA key files, then restart Gordon.
+
+It asks for confirmation. Without a terminal, or with --json, it refuses unless
+--yes is given.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := rejectRemoteCA(errCARotateRemote); err != nil {
+				return err
+			}
+			dataDir, err := resolveCADataDir(false)
+			if err != nil {
+				return err
+			}
+			opts.Interactive = readerIsTerminal(cmd.InOrStdin())
+			if err := confirmCARotate(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr(), opts); err != nil {
+				return err
+			}
+			return runCARotate(cmd.OutOrStdout(), dataDir, opts.JSON)
+		},
+	}
+
+	cmd.Flags().BoolVar(&opts.Yes, "yes", false, "Rotate without asking for confirmation")
+	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Output as JSON (requires --yes)")
+
+	return cmd
+}
+
+const caRotateWarning = `Rotating replaces the root CA of this Gordon host.
+  - Every device that trusts the current root must install the new one.
+  - ML-DSA certificates need TLS 1.3 and clients that support ML-DSA.
+  - If the current root was installed on this host with "gordon ca install",
+    remove it from the trust stores BEFORE rotating, because afterwards that
+    command only knows the new root:
+      sudo gordon ca install --uninstall`
+
+// confirmCARotate returns nil only when the rotation is confirmed.
+func confirmCARotate(ctx context.Context, in io.Reader, errOut io.Writer, opts caRotateOptions) error {
+	if opts.Yes {
+		return nil
+	}
+	if opts.JSON {
+		return errors.New("rotation refused: --json never prompts, rerun with --yes to confirm")
+	}
+	if err := cliWriteLine(errOut, cliRenderWarning(caRotateWarning)); err != nil {
+		return err
+	}
+	if !opts.Interactive {
+		return errors.New("rotation refused: no terminal to confirm on, rerun with --yes")
+	}
+	confirmed, err := promptYesNo(ctx, in, errOut, "Continue? [y/N] ")
+	if err != nil {
+		return err
+	}
+	if !confirmed {
+		return errors.New("rotation cancelled: the CA is unchanged")
+	}
+	return nil
+}
+
+func runCARotate(out io.Writer, dataDir string, jsonOut bool) error {
+	ca, backupDir, err := pkiadapter.RotateRoot(dataDir, cliLogger())
+	if err != nil {
+		return fmt.Errorf("failed to rotate CA in %s: %w", dataDir, err)
+	}
+	fingerprint := "SHA256:" + ca.RootFingerprint()
+
+	if jsonOut {
+		return writeJSON(out, map[string]any{
+			"root_cn":          ca.RootCommonName(),
+			"key_algorithm":    ca.RootKeyAlgorithm(),
+			"fingerprint":      fingerprint,
+			"backup_dir":       backupDir,
+			"restart_required": true,
+		})
+	}
+
+	for _, line := range []string{
+		cliRenderSuccess("Root CA rotated"),
+		cliRenderMeta("Root CA:", ca.RootCommonName()),
+		cliRenderMeta("Key algorithm:", ca.RootKeyAlgorithm()),
+		cliRenderMeta("Fingerprint:", fingerprint),
+		cliRenderMeta("Backup:", backupDir),
+		"Next steps:",
+		"  1. Restart Gordon: a running server keeps the old CA in memory.",
+		"  2. Install the new root on each device (export it with `gordon ca export`).",
+	} {
+		if err := cliWriteLine(out, line); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func newCAInfoCmd() *cobra.Command {
 	var jsonOut bool
@@ -188,6 +303,7 @@ func fetchRemoteCADetails(ctx context.Context, cp ControlPlane) (*caDetails, err
 	return &caDetails{
 		rootPEM:            []byte(resp.RootPEM),
 		rootCN:             cert.Subject.CommonName,
+		keyAlgorithm:       pkiadapter.CertKeyAlgorithm(cert),
 		fingerprint:        fingerprint,
 		intermediateExpiry: resp.IntermediateExpiry,
 		remote:             true,
@@ -256,7 +372,12 @@ func loadLocalCADetails(dataDir string) (*caDetails, error) {
 	if err != nil {
 		return nil, err
 	}
+	cert, err := x509.ParseCertificate(ca.RootCertificateDER())
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse root CA: %w", err)
+	}
 	return &caDetails{
+		keyAlgorithm:       pkiadapter.CertKeyAlgorithm(cert),
 		rootPEM:            ca.RootCertificate(),
 		rootCN:             ca.RootCommonName(),
 		fingerprint:        ca.RootFingerprint(),
@@ -320,6 +441,7 @@ func runCAInfo(out io.Writer, details *caDetails, jsonOut bool) error {
 	if jsonOut {
 		return writeJSON(out, map[string]any{
 			"root_cn":             details.rootCN,
+			"key_algorithm":       details.keyAlgorithm,
 			"fingerprint":         "SHA256:" + details.fingerprint,
 			"intermediate_expiry": details.intermediateExpiry.Format(time.RFC3339),
 			"intermediate_ttl":    remaining.String(),
@@ -327,6 +449,9 @@ func runCAInfo(out io.Writer, details *caDetails, jsonOut bool) error {
 	}
 
 	if err := cliWriteLine(out, cliRenderMeta("Root CA:", details.rootCN)); err != nil {
+		return err
+	}
+	if err := cliWriteLine(out, cliRenderMeta("Key algorithm:", details.keyAlgorithm)); err != nil {
 		return err
 	}
 	if err := cliWriteLine(out, cliRenderMeta("Fingerprint:", "SHA256:"+details.fingerprint)); err != nil {

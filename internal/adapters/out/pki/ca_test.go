@@ -294,7 +294,7 @@ func TestRotateRoot_FromP256(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	rotated, err := pki.RotateRoot(dir, testLogger())
+	rotated, backupDir, err := pki.RotateRoot(dir, testLogger())
 	require.NoError(t, err)
 	assert.NotEqual(t, old.RootFingerprint(), rotated.RootFingerprint())
 	assertMLDSAHierarchy(t, dir, rotated)
@@ -302,6 +302,7 @@ func TestRotateRoot_FromP256(t *testing.T) {
 	backups, err := filepath.Glob(filepath.Join(dir, "pki", "backup-*"))
 	require.NoError(t, err)
 	require.Len(t, backups, 1)
+	assert.Equal(t, backups[0], backupDir)
 	info, err := os.Stat(backups[0])
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0700), info.Mode().Perm())
@@ -322,7 +323,7 @@ func TestRotateRoot_FromP256(t *testing.T) {
 	assert.Equal(t, rotated.RootFingerprint(), reloaded.RootFingerprint())
 
 	// A second rotation works from an ML-DSA root and keeps the first backup.
-	again, err := pki.RotateRoot(dir, testLogger())
+	again, _, err := pki.RotateRoot(dir, testLogger())
 	require.NoError(t, err)
 	assert.NotEqual(t, rotated.RootFingerprint(), again.RootFingerprint())
 	backups, err = filepath.Glob(filepath.Join(dir, "pki", "backup-*"))
@@ -332,7 +333,7 @@ func TestRotateRoot_FromP256(t *testing.T) {
 
 func TestRotateRoot_WithoutRoot(t *testing.T) {
 	dir := t.TempDir()
-	_, err := pki.RotateRoot(dir, testLogger())
+	_, _, err := pki.RotateRoot(dir, testLogger())
 	require.ErrorContains(t, err, "nothing to rotate")
 
 	entries, err := os.ReadDir(dir)
@@ -349,7 +350,7 @@ func TestRotateRoot_BackupFailureLeavesFiles(t *testing.T) {
 	require.NoError(t, os.Remove(interPath))
 	require.NoError(t, os.Mkdir(interPath, 0700))
 
-	_, err = pki.RotateRoot(dir, testLogger())
+	_, _, err = pki.RotateRoot(dir, testLogger())
 	require.Error(t, err)
 	assert.Equal(t, ca.RootFingerprint(), pki.CertFingerprint(readCert(t, filepath.Join(dir, "pki", "root.crt"))))
 }
