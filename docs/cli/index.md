@@ -17,6 +17,7 @@ Commands are organized by where they run:
 | `gordon serve` | Start the Gordon server | [serve](./serve.md) |
 | `gordon auth` | Manage Gordon server authentication | [auth](./auth.md) |
 | `gordon ca install` | Install/uninstall the internal CA in the host trust stores | [ca](./ca.md#gordon-ca-install) |
+| `gordon ca rotate` | Replace the internal CA with a new ML-DSA-65 root | [ca](./ca.md#gordon-ca-rotate) |
 
 ## Management Commands (local or remote)
 

@@ -9,8 +9,9 @@ Manage Gordon's internal Certificate Authority.
 | Subcommand | Description |
 |------------|-------------|
 | `export` | Export the root CA certificate in PEM format |
-| `info` | Show CA status (root CN, fingerprint, intermediate expiry) |
+| `info` | Show CA status (root CN, key algorithm, fingerprint, intermediate expiry) |
 | `install` | Install/uninstall the root CA in system trust stores |
+| `rotate` | Replace the root CA with a new ML-DSA-65 root |
 
 All subcommands require Gordon to have TLS-capable HTTPS fallback configured on an entrypoint such as `entrypoints.edge` with `protocol = "smart_tcp"`.
 
@@ -22,7 +23,7 @@ The fetched certificate is checked locally: it must be a single self-signed CA c
 
 With no remote targeted, `export` and `info` read the local server config (`--config`, or `gordon.toml` in `/etc/gordon`, `~/.config/gordon`, or the current directory) and its data directory. If that config has no TLS-capable entrypoint, the error names the config file that was read.
 
-`install` is local-only and works on the Gordon host. It fails when a remote is targeted.
+`install` and `rotate` are local-only and work on the Gordon host. They fail when a remote is targeted.
 
 ---
 
@@ -46,7 +47,7 @@ gordon ca export --remote prod    # Fetch the CA from a remote Gordon
 
 ## gordon ca info
 
-Show CA status information: root common name, SHA-256 fingerprint, and intermediate certificate expiry.
+Show CA status information: root common name, key algorithm, SHA-256 fingerprint, and intermediate certificate expiry.
 
 ```bash
 gordon ca info
@@ -64,10 +65,11 @@ gordon ca info --remote prod
 
 ```json
 {
-  "root_cn": "Gordon Internal Root CA",
+  "root_cn": "Gordon Internal CA - 2026 ML-DSA Root",
+  "key_algorithm": "ML-DSA-65",
   "fingerprint": "SHA256:AB:CD:...",
   "intermediate_expiry": "2026-07-01T12:00:00Z",
-  "intermediate_ttl": "2160h0m0s"
+  "intermediate_ttl": "167h0m0s"
 }
 ```
 
@@ -99,9 +101,66 @@ ca install only works on the Gordon host; from another machine run `gordon ca ex
 
 ---
 
+## gordon ca rotate
+
+Replace the root and intermediate CA with new ML-DSA-65 ones. Devices that trust the old root reject Gordon's internal certificates until the new root is installed on them. Check [Client compatibility](#client-compatibility) first.
+
+1. If the current root was installed on this host with `gordon ca install`, remove it while Gordon is still running. After the rotation, this command only knows the new root.
+
+   ```bash
+   sudo gordon ca install --uninstall
+   ```
+
+2. Rotate, as the user that runs Gordon. The command refuses to run as another user, including root through `sudo`, because Gordon could not read the new keys.
+
+   ```bash
+   gordon ca rotate
+   ```
+
+3. Restart Gordon. A running server keeps the old CA in memory.
+4. Install the new root on each device. See [Client Trust Setup](#client-trust-setup).
+
+### Options
+
+| Option | Description |
+|--------|-------------|
+| `--yes` | Rotate without asking for confirmation. Skips the warning |
+| `--json` | Output as JSON. Requires `--yes` |
+
+### JSON Output
+
+```json
+{
+  "root_cn": "Gordon Internal CA - 2026 ML-DSA Root",
+  "key_algorithm": "ML-DSA-65",
+  "fingerprint": "SHA256:AB:CD:...",
+  "backup_dir": "/var/lib/gordon/pki/backup-20261223T142805.995213190Z",
+  "restart_required": true
+}
+```
+
+### Restore the previous CA
+
+The previous certificates and private keys are kept in `{data_dir}/pki/backup-<timestamp>/`. To go back, stop Gordon, copy the files from that directory over the ones in `{data_dir}/pki/`, and start Gordon. Once all devices trust the new root, delete the backup: anyone who holds its `root.key` can issue certificates that devices still trusting the old root accept.
+
+---
+
 ## Client Trust Setup
 
 Clients that connect directly to Gordon's HTTPS port need the root CA certificate in their trust store. Gordon provides the certificate through a browser-accessible onboarding page at `https://<gordon-host>/.well-known/gordon/ca`, or over plain HTTP at `http://<gordon-host>/.well-known/gordon/ca` for first-time setup.
+
+### Client compatibility
+
+`gordon ca info` shows the key algorithm of the root. With an ML-DSA-65 root, clients need TLS 1.3 and ML-DSA support:
+
+| Client | ML-DSA support |
+|--------|----------------|
+| Chromium-based browsers | Chrome 150 or later |
+| Firefox / Zen | Set `security.tls.enable_mldsa` to `true` in `about:config` |
+| curl and other OpenSSL clients | OpenSSL 3.5 or later |
+| Go programs | Built with Go 1.27 or later |
+
+Other clients fail during the TLS handshake, even with the root installed. Test one device of each kind before rotating an ECDSA P-256 root. For a host that must serve older clients, use a [static or public ACME certificate](../config/server.md#custom-certificates).
 
 ### Firefox / Zen (NSS certificate store)
 
@@ -109,6 +168,7 @@ Firefox and Zen use their own certificate store, separate from the OS.
 
 1. Open `https://<gordon-host>/.well-known/gordon/ca.crt` — Firefox will prompt to import the certificate.
 2. Check **Trust this CA to identify websites** and confirm.
+3. With an ML-DSA-65 root, open `about:config` and set `security.tls.enable_mldsa` to `true`. Without it, Firefox reports `SSL_ERROR_NO_CYPHER_OVERLAP`.
 
 Alternatively, import manually: **Settings > Privacy & Security > Certificates > View Certificates > Import**.
 

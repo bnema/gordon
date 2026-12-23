@@ -2,6 +2,10 @@
 
 This guide covers breaking changes and migration steps between major versions.
 
+## Post-quantum internal CA
+
+New installations create an ML-DSA-65 internal CA. An existing ECDSA P-256 root keeps working after the upgrade and does not change by itself. To replace it, follow [`gordon ca rotate`](./cli/ca.md#gordon-ca-rotate): every device must then trust the new root and support ML-DSA over TLS 1.3. Public ACME and static certificates are not affected.
+
 ## v3.0.0: Declarative Apps (breaking)
 
 Gordon v3 replaces route-container management with declarative apps. One standalone TOML file defines one app; `gordon apps apply` persists desired state and `gordon apps deploy` activates it. Push transfers OCI content only and never deploys.
