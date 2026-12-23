@@ -21,7 +21,7 @@ All subcommands require Gordon to have TLS-capable HTTPS fallback configured on 
 
 The fetched certificate is checked locally: it must be a single self-signed CA certificate, and the displayed common name and fingerprint are computed from it. If the server reports a different fingerprint, the command fails. These checks prove the certificate is well formed, not where it came from: over an `insecure_tls` or `http://` remote the response can be replaced in transit. `export` prints the fingerprint on stderr; compare it with `gordon ca info` on the Gordon host before trusting the certificate.
 
-With no remote targeted, `export` and `info` read the local server config (`--config`, or `gordon.toml` in `/etc/gordon`, `~/.config/gordon`, or the current directory) and its data directory. If that config has no TLS-capable entrypoint, the error names the config file that was read.
+With no remote targeted, `export` and `info` read the local server config (`gordon.toml` in `/etc/gordon`, `~/.config/gordon`, or the current directory) and its data directory. If that config has no TLS-capable entrypoint, the error names the config file that was read.
 
 `install` and `rotate` are local-only and work on the Gordon host. They fail when a remote is targeted.
 
@@ -141,7 +141,7 @@ Replace the root and intermediate CA with new ML-DSA-65 ones. Devices that trust
 
 ### Restore the previous CA
 
-The previous certificates and private keys are kept in `{data_dir}/pki/backup-<timestamp>/`. To go back, stop Gordon, copy the files from that directory over the ones in `{data_dir}/pki/`, and start Gordon. Once all devices trust the new root, delete the backup: anyone who holds its `root.key` can issue certificates that devices still trusting the old root accept.
+The previous certificates and private keys are kept in `{data_dir}/pki/backup-<timestamp>/`. To go back, stop Gordon, copy the files from that directory over the ones in `{data_dir}/pki/`, and start Gordon. Do the same before downgrading to a Gordon version without ML-DSA support (v3.10.0 or earlier): it cannot read the new keys and fails to start. Once all devices trust the new root, delete the backup: anyone who holds its `root.key` can issue certificates that devices still trusting the old root accept.
 
 ---
 
