@@ -21,6 +21,26 @@ func TestGetLocalServicesDataDir(t *testing.T) {
 	}
 }
 
+func TestGetLocalServicesEntrypointProtocolEnv(t *testing.T) {
+	for _, tt := range []struct {
+		file, env string
+		want      bool
+	}{
+		{file: "tcp", env: "smart_tcp", want: true},
+		{file: "smart_tcp", env: "tcp", want: false},
+	} {
+		t.Run(tt.file+" overridden by "+tt.env, func(t *testing.T) {
+			cfg := filepath.Join(t.TempDir(), "gordon.toml")
+			require.NoError(t, os.WriteFile(cfg, []byte("[entrypoints.edge]\nprotocol = \""+tt.file+"\"\n"), 0600))
+			t.Setenv("GORDON_ENTRYPOINTS_EDGE_PROTOCOL", tt.env)
+
+			local, err := GetLocalServices(cfg)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, local.HasInternalTLS())
+		})
+	}
+}
+
 func TestHasLocalTLSCapableEntrypoint(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
@@ -35,7 +55,9 @@ func TestHasLocalTLSCapableEntrypoint(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			v := viper.New()
 			v.Set("entrypoints", tt.config)
-			require.Equal(t, tt.want, hasLocalTLSCapableEntrypoint(v))
+			got, err := hasLocalTLSCapableEntrypoint(v)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
 		})
 	}
 }

@@ -71,6 +71,10 @@ func replaceRoot(dataDir string, log zerowrap.Logger, load caLoader) (*CA, strin
 
 	install, err := stageInstall(dir, root, inter, previous)
 	if err != nil {
+		// No live file has changed, so the backup has no use.
+		if removeErr := os.RemoveAll(backupDir); removeErr != nil {
+			err = errors.Join(err, fmt.Errorf("remove unused backup: %w", removeErr))
+		}
 		return nil, "", fmt.Errorf("stage new CA: %w", err)
 	}
 	defer install.discard()
@@ -79,7 +83,7 @@ func replaceRoot(dataDir string, log zerowrap.Logger, load caLoader) (*CA, strin
 	if err == nil {
 		return ca, backupDir, nil
 	}
-	if restoreErr := commitFiles(install.previous); restoreErr != nil {
+	if restoreErr := install.restore(); restoreErr != nil {
 		return nil, "", fmt.Errorf("%w; restoring the previous root CA failed, copy root.crt and root.key from %s to %s: %w",
 			err, backupDir, dir, restoreErr)
 	}
@@ -97,6 +101,12 @@ func checkRotate(dir string, euid int) error {
 	info, keyErr := os.Lstat(keyPath)
 	certMissing := errors.Is(certErr, os.ErrNotExist)
 	keyMissing := errors.Is(keyErr, os.ErrNotExist)
+
+	for _, err := range []error{certErr, keyErr} {
+		if errors.Is(err, os.ErrPermission) {
+			return fmt.Errorf("cannot access %s: run this command as the user that runs Gordon: %w", dir, err)
+		}
+	}
 
 	switch {
 	case certMissing && keyMissing:
@@ -245,6 +255,16 @@ func (i *caInstall) apply(dataDir string, log zerowrap.Logger, load caLoader) (*
 		return nil, fmt.Errorf("load new CA: %w", err)
 	}
 	return ca, nil
+}
+
+// restore renames the previous root back. It attempts every file, so that one
+// failure cannot leave a mismatched key and certificate.
+func (i *caInstall) restore() error {
+	errs := make([]error, 0, len(i.previous))
+	for _, file := range i.previous {
+		errs = append(errs, commitFiles([]stagedFile{file}))
+	}
+	return errors.Join(errs...)
 }
 
 func (i *caInstall) discard() {

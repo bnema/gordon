@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"bnema.dev/zerowrap"
@@ -148,6 +149,93 @@ func TestRotateRoot_RefusesWhileLocked(t *testing.T) {
 	unlock()
 	_, _, err = RotateRoot(dir, zerowrap.Default())
 	require.NoError(t, err)
+}
+
+// stubSync replaces syncFile for the duration of the test.
+func stubSync(t *testing.T, fail func(f *os.File) error) {
+	t.Helper()
+	prev := syncFile
+	t.Cleanup(func() { syncFile = prev })
+	syncFile = func(f *os.File) error {
+		if err := fail(f); err != nil {
+			return &os.PathError{Op: "sync", Path: f.Name(), Err: err}
+		}
+		return prev(f)
+	}
+}
+
+func isDir(f *os.File) error {
+	info, err := f.Stat()
+	if err == nil && info.IsDir() {
+		return nil
+	}
+	return errors.New("not a directory")
+}
+
+func TestSyncDir_UnsupportedIsIgnored(t *testing.T) {
+	for _, tt := range []struct {
+		errno   syscall.Errno
+		wantErr bool
+	}{{syscall.EINVAL, false}, {syscall.ENOTSUP, false}, {syscall.EIO, true}} {
+		t.Run(tt.errno.Error(), func(t *testing.T) {
+			stubSync(t, func(f *os.File) error {
+				if isDir(f) == nil {
+					return tt.errno
+				}
+				return nil
+			})
+			_, err := NewCA(t.TempDir(), zerowrap.Default())
+			if tt.wantErr {
+				require.ErrorIs(t, err, tt.errno)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestRotateRoot_RestoresBothFilesWhenSyncFails(t *testing.T) {
+	dir := newTestCA(t)
+	before := pkiFiles(t, dir)
+
+	_, _, err := rotateRoot(dir, zerowrap.Default(), os.Geteuid(), func(string, zerowrap.Logger) (*CA, error) {
+		stubSync(t, func(*os.File) error { return syscall.EIO })
+		return nil, errors.New("boom")
+	})
+	require.ErrorContains(t, err, "restoring the previous root CA failed")
+	require.ErrorIs(t, err, syscall.EIO)
+	assertRestored(t, dir, before)
+}
+
+func TestRotateRoot_StagingFailureRemovesBackup(t *testing.T) {
+	dir := newTestCA(t)
+	before := pkiFiles(t, dir)
+	// Only staged files live directly in pki/; backup files live one level down.
+	stubSync(t, func(f *os.File) error {
+		if isDir(f) != nil && filepath.Dir(f.Name()) == filepath.Join(dir, pkiDir) {
+			return syscall.ENOSPC
+		}
+		return nil
+	})
+
+	_, _, err := RotateRoot(dir, zerowrap.Default())
+	require.ErrorContains(t, err, "stage new CA")
+	require.ErrorIs(t, err, syscall.ENOSPC)
+	assert.Equal(t, before, pkiFiles(t, dir))
+}
+
+func TestCheckRotate_PermissionDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := newTestCA(t)
+	pkiPath := filepath.Join(dir, pkiDir)
+	require.NoError(t, os.Chmod(pkiPath, 0))
+	t.Cleanup(func() { require.NoError(t, os.Chmod(pkiPath, 0700)) })
+
+	err := CheckRotate(dir)
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.ErrorContains(t, err, "cannot access "+pkiPath+": run this command as the user that runs Gordon")
 }
 
 func TestGenerateKey_RejectsUnknownAlgorithm(t *testing.T) {

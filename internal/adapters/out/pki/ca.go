@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"bnema.dev/zerowrap"
@@ -692,7 +693,7 @@ func stageFile(path string, data []byte, perm os.FileMode) (_ stagedFile, retErr
 	if _, err := tmp.Write(data); err != nil {
 		return stagedFile{}, fmt.Errorf("write temp file for %s: %w", path, err)
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := syncFile(tmp); err != nil {
 		return stagedFile{}, fmt.Errorf("sync temp file for %s: %w", path, err)
 	}
 	if err := tmp.Close(); err != nil {
@@ -721,14 +722,18 @@ func discardFiles(files []stagedFile) {
 	}
 }
 
-// syncDir makes the entries of dir durable.
+// syncFile is replaced by tests to simulate sync failures.
+var syncFile = (*os.File).Sync
+
+// syncDir makes the entries of dir durable, on filesystems that support it.
 func syncDir(dir string) error {
 	f, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("open dir %s: %w", dir, err)
 	}
 	defer f.Close()
-	if err := f.Sync(); err != nil {
+	err = syncFile(f)
+	if err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOTSUP) {
 		return fmt.Errorf("sync dir %s: %w", dir, err)
 	}
 	return nil

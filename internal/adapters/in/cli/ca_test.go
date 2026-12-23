@@ -395,7 +395,7 @@ func TestCARotateWithoutConfirmationChangesNothing(t *testing.T) {
 	_, stderr, err := runCA(t, "rotate")
 	require.ErrorContains(t, err, "rerun with --yes")
 	assert.Contains(t, stderr, "Data directory: "+dataDir+"\n")
-	assert.Contains(t, stderr, `sudo env HOME="$HOME" gordon ca install --uninstall`+"\n")
+	assert.Contains(t, stderr, `sudo env HOME="$HOME" "$(command -v gordon)" ca install --uninstall`+"\n")
 	for _, line := range strings.Split(stderr, "\n") {
 		assert.Equal(t, strings.TrimRight(line, " "), line, "no trailing padding")
 	}

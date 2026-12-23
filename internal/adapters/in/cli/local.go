@@ -70,24 +70,36 @@ func GetLocalServices(cliConfigPath string) (*LocalServices, error) {
 		return nil, fmt.Errorf("failed to load configuration: %w", err)
 	}
 
+	tlsEnabled, err := hasLocalTLSCapableEntrypoint(v)
+	if err != nil {
+		return nil, err
+	}
+
 	return &LocalServices{
 		configSvc:  configSvc,
 		dataDir:    app.ResolveDataDir(v.GetString("server.data_dir")),
-		tlsEnabled: hasLocalTLSCapableEntrypoint(v),
+		tlsEnabled: tlsEnabled,
 		configFile: v.ConfigFileUsed(),
 	}, nil
 }
 
-func hasLocalTLSCapableEntrypoint(v *viper.Viper) bool {
-	for _, rawEntryPoint := range v.GetStringMap("entrypoints") {
-		entryPoint, ok := rawEntryPoint.(map[string]any)
-		if !ok {
-			continue
-		}
-		switch strings.TrimSpace(fmt.Sprint(entryPoint["protocol"])) {
+// hasLocalTLSCapableEntrypoint decodes the entrypoints with Unmarshal, as the
+// server does, so that nested env overrides such as
+// GORDON_ENTRYPOINTS_EDGE_PROTOCOL apply. GetStringMap ignores them.
+func hasLocalTLSCapableEntrypoint(v *viper.Viper) (bool, error) {
+	var cfg struct {
+		EntryPoints map[string]struct {
+			Protocol string `mapstructure:"protocol"`
+		} `mapstructure:"entrypoints"`
+	}
+	if err := v.Unmarshal(&cfg); err != nil {
+		return false, fmt.Errorf("failed to read entrypoints: %w", err)
+	}
+	for _, entryPoint := range cfg.EntryPoints {
+		switch strings.TrimSpace(entryPoint.Protocol) {
 		case "smart_tcp", "tls_mux":
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }

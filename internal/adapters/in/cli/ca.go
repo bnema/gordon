@@ -194,7 +194,7 @@ const (
   - If the current root was installed on this host with "gordon ca install",
     remove it from the trust stores BEFORE rotating, because afterwards that
     command only knows the new root:
-      sudo env HOME="$HOME" gordon ca install --uninstall
+      sudo env HOME="$HOME" "$(command -v gordon)" ca install --uninstall
 `
 )
 
