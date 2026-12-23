@@ -15,7 +15,6 @@ import (
 	"github.com/spf13/cobra"
 
 	pkiadapter "github.com/bnema/gordon/internal/adapters/out/pki"
-	boundaryout "github.com/bnema/gordon/internal/boundaries/out"
 )
 
 func newCACmd() *cobra.Command {
@@ -41,6 +40,13 @@ var caResolveRemote = func() (ControlPlane, error) {
 	}
 	return client, nil
 }
+
+// caInstallRoot and caUninstallRoot allow tests to replace the system trust
+// store operations.
+var (
+	caInstallRoot   = pkiadapter.InstallRoot
+	caUninstallRoot = pkiadapter.UninstallRoot
+)
 
 // caDetails is the CA data the ca commands operate on, whether it was read
 // from the local data directory or fetched from a remote Gordon.
@@ -101,7 +107,7 @@ func newCAInstallCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runCAInstall(cmd.Context(), cmd.OutOrStdout(), dataDir, uninstall, jsonOut)
+			return runCAInstall(cmd.OutOrStdout(), dataDir, uninstall, jsonOut)
 		},
 	}
 
@@ -162,8 +168,12 @@ It asks for confirmation. Without a terminal, or with --json, it refuses unless
 			if err != nil {
 				return err
 			}
+			// Refuse before asking the user to confirm.
+			if err := pkiadapter.CheckRotate(dataDir); err != nil {
+				return fmt.Errorf("cannot rotate CA in %s: %w", dataDir, err)
+			}
 			opts.Interactive = readerIsTerminal(cmd.InOrStdin())
-			if err := confirmCARotate(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr(), opts); err != nil {
+			if err := confirmCARotate(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr(), dataDir, opts); err != nil {
 				return err
 			}
 			return runCARotate(cmd.OutOrStdout(), dataDir, opts.JSON)
@@ -176,16 +186,20 @@ It asks for confirmation. Without a terminal, or with --json, it refuses unless
 	return cmd
 }
 
-const caRotateWarning = `Rotating replaces the root CA of this Gordon host.
+const (
+	caRotateWarning = "Rotating replaces the root CA of this Gordon host."
+	caRotateDetails = `  Data directory: %s
   - Every device that trusts the current root must install the new one.
   - ML-DSA certificates need TLS 1.3 and clients that support ML-DSA.
   - If the current root was installed on this host with "gordon ca install",
     remove it from the trust stores BEFORE rotating, because afterwards that
     command only knows the new root:
-      sudo gordon ca install --uninstall`
+      sudo env HOME="$HOME" gordon ca install --uninstall
+`
+)
 
 // confirmCARotate returns nil only when the rotation is confirmed.
-func confirmCARotate(ctx context.Context, in io.Reader, errOut io.Writer, opts caRotateOptions) error {
+func confirmCARotate(ctx context.Context, in io.Reader, errOut io.Writer, dataDir string, opts caRotateOptions) error {
 	if opts.Yes {
 		return nil
 	}
@@ -193,6 +207,10 @@ func confirmCARotate(ctx context.Context, in io.Reader, errOut io.Writer, opts c
 		return errors.New("rotation refused: --json never prompts, rerun with --yes to confirm")
 	}
 	if err := cliWriteLine(errOut, cliRenderWarning(caRotateWarning)); err != nil {
+		return err
+	}
+	// Unstyled: styling a block pads its lines with trailing spaces.
+	if err := cliWritef(errOut, caRotateDetails, dataDir); err != nil {
 		return err
 	}
 	if !opts.Interactive {
@@ -356,32 +374,20 @@ func errLocalInternalTLSDisabled(configFile string, remoteHint bool) error {
 	return fmt.Errorf("internal TLS is disabled: %s and it has no TLS-capable entrypoint (smart_tcp or tls_mux)%s", source, hint)
 }
 
-// loadCAFromDataDir creates a CA adapter directly (bypassing the usecase layer).
-// This is intentional: CLI commands like 'ca export' and 'ca info' are standalone
-// admin utilities that run outside the server lifecycle and don't need business logic.
-func loadCAFromDataDir(dataDir string) (boundaryout.CertificateAuthority, error) {
-	ca, err := pkiadapter.NewCA(dataDir, cliLogger())
-	if err != nil {
-		return nil, fmt.Errorf("failed to load CA from %s: %w", dataDir, err)
-	}
-	return ca, nil
-}
-
+// loadLocalCADetails reads the public part of the local CA. It never writes:
+// these commands may run under sudo, and keys created by root would be
+// unreadable to the Gordon service user.
 func loadLocalCADetails(dataDir string) (*caDetails, error) {
-	ca, err := loadCAFromDataDir(dataDir)
+	root, err := pkiadapter.ReadRoot(dataDir)
 	if err != nil {
-		return nil, err
-	}
-	cert, err := x509.ParseCertificate(ca.RootCertificateDER())
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse root CA: %w", err)
+		return nil, fmt.Errorf("failed to read CA from %s: %w", dataDir, err)
 	}
 	return &caDetails{
-		keyAlgorithm:       pkiadapter.CertKeyAlgorithm(cert),
-		rootPEM:            ca.RootCertificate(),
-		rootCN:             ca.RootCommonName(),
-		fingerprint:        ca.RootFingerprint(),
-		intermediateExpiry: ca.IntermediateExpiresAt(),
+		rootPEM:            root.PEM,
+		rootCN:             root.Certificate.Subject.CommonName,
+		keyAlgorithm:       pkiadapter.CertKeyAlgorithm(root.Certificate),
+		fingerprint:        pkiadapter.CertFingerprint(root.Certificate),
+		intermediateExpiry: root.IntermediateExpiresAt,
 	}, nil
 }
 
@@ -400,24 +406,14 @@ func runCAExport(out io.Writer, details *caDetails, outPath string) error {
 	return err
 }
 
-func runCAInstall(_ context.Context, out io.Writer, dataDir string, uninstall, jsonOut bool) error {
-	ca, err := loadCAFromDataDir(dataDir)
+func runCAInstall(out io.Writer, dataDir string, uninstall, jsonOut bool) error {
+	root, err := pkiadapter.ReadRoot(dataDir)
 	if err != nil {
-		return err
-	}
-
-	rootPEM := ca.RootCertificate()
-	block, _ := pem.Decode(rootPEM)
-	if block == nil {
-		return fmt.Errorf("failed to decode root CA PEM")
-	}
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return fmt.Errorf("failed to parse root CA: %w", err)
+		return fmt.Errorf("failed to read CA from %s: %w", dataDir, err)
 	}
 
 	if uninstall {
-		if err := ca.UninstallRoot(cert); err != nil {
+		if err := caUninstallRoot(root.Certificate); err != nil {
 			return fmt.Errorf("failed to uninstall root CA: %w", err)
 		}
 		if jsonOut {
@@ -426,7 +422,7 @@ func runCAInstall(_ context.Context, out io.Writer, dataDir string, uninstall, j
 		return cliWriteLine(out, cliRenderSuccess("Root CA removed from system trust stores"))
 	}
 
-	if err := ca.InstallRoot(cert); err != nil {
+	if err := caInstallRoot(root.Certificate); err != nil {
 		return fmt.Errorf("failed to install root CA: %w", err)
 	}
 	if jsonOut {
@@ -436,26 +432,37 @@ func runCAInstall(_ context.Context, out io.Writer, dataDir string, uninstall, j
 }
 
 func runCAInfo(out io.Writer, details *caDetails, jsonOut bool) error {
-	remaining := time.Until(details.intermediateExpiry).Truncate(time.Minute)
+	var expiry, ttl string
+	intermediate := "expiry unavailable"
+	if !details.intermediateExpiry.IsZero() {
+		remaining := time.Until(details.intermediateExpiry).Truncate(time.Minute)
+		expiry = details.intermediateExpiry.Format(time.RFC3339)
+		ttl = remaining.String()
+		intermediate = fmt.Sprintf("expires in %s (auto-renews)", ttl)
+		if time.Until(details.intermediateExpiry) <= 0 {
+			intermediate = fmt.Sprintf("expired on %s (renewed when Gordon runs)", expiry)
+		}
+	}
 
 	if jsonOut {
 		return writeJSON(out, map[string]any{
 			"root_cn":             details.rootCN,
 			"key_algorithm":       details.keyAlgorithm,
 			"fingerprint":         "SHA256:" + details.fingerprint,
-			"intermediate_expiry": details.intermediateExpiry.Format(time.RFC3339),
-			"intermediate_ttl":    remaining.String(),
+			"intermediate_expiry": expiry,
+			"intermediate_ttl":    ttl,
 		})
 	}
 
-	if err := cliWriteLine(out, cliRenderMeta("Root CA:", details.rootCN)); err != nil {
-		return err
+	for _, line := range []string{
+		cliRenderMeta("Root CA:", details.rootCN),
+		cliRenderMeta("Key algorithm:", details.keyAlgorithm),
+		cliRenderMeta("Fingerprint:", "SHA256:"+details.fingerprint),
+		cliRenderMeta("Intermediate:", intermediate),
+	} {
+		if err := cliWriteLine(out, line); err != nil {
+			return err
+		}
 	}
-	if err := cliWriteLine(out, cliRenderMeta("Key algorithm:", details.keyAlgorithm)); err != nil {
-		return err
-	}
-	if err := cliWriteLine(out, cliRenderMeta("Fingerprint:", "SHA256:"+details.fingerprint)); err != nil {
-		return err
-	}
-	return cliWriteLine(out, cliRenderMeta("Intermediate:", fmt.Sprintf("expires in %s (auto-renews)", remaining)))
+	return nil
 }

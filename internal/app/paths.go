@@ -18,6 +18,20 @@ func DefaultDataDir() string {
 	return "/var/lib/gordon"
 }
 
+// EnableEnvOverrides makes GORDON_* environment variables override config
+// values, e.g. GORDON_SERVER_DATA_DIR for server.data_dir.
+func EnableEnvOverrides(v *viper.Viper) {
+	v.SetEnvPrefix("GORDON")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.AutomaticEnv()
+}
+
+// ResolveDataDir returns the data directory the server uses for the configured
+// server.data_dir value.
+func ResolveDataDir(dataDir string) string {
+	return resolveDataDir(dataDir)
+}
+
 // ConfigureViper sets up viper with standard config file search paths.
 // Config file: gordon.toml
 // Search paths (in order): /etc/gordon, ~/.config/gordon, current directory
