@@ -21,7 +21,7 @@ All subcommands require Gordon to have TLS-capable HTTPS fallback configured on 
 
 The fetched certificate is checked locally: it must be a single self-signed CA certificate, and the displayed common name, key algorithm, and fingerprint are computed from it. If the server reports a different fingerprint, the command fails. These checks prove the certificate is well formed, not where it came from: over an `insecure_tls` or `http://` remote the response can be replaced in transit. `export` prints the fingerprint on stderr; compare it with `gordon ca info` on the Gordon host before trusting the certificate.
 
-With no remote targeted, `export` and `info` read the local server config (`gordon.toml` in `/etc/gordon`, `~/.config/gordon`, or the current directory) and its data directory. If that config has no TLS-capable entrypoint, the error names the config file that was read.
+With no remote targeted, `export` and `info` read the local server config (`gordon.toml` in `/etc/gordon`, `~/.config/gordon`, or the current directory) and its data directory. `GORDON_*` environment variables override the config file, as they do for the server. If a variable such as `GORDON_SERVER_DATA_DIR` is set only in Gordon's service or container, set it for the `gordon ca` command too. If that config has no TLS-capable entrypoint, the error names the config file that was read.
 
 `install` and `rotate` are local-only and work on the Gordon host. They fail when a remote is targeted.
 
@@ -105,13 +105,13 @@ ca install only works on the Gordon host; from another machine run `gordon ca ex
 
 Replace the root and intermediate CA with new ML-DSA-65 ones. Devices that trust the old root reject Gordon's internal certificates until the new root is installed on them. Check [Client compatibility](#client-compatibility) first.
 
-1. If the current root was installed on this host with `gordon ca install`, remove it first. After the rotation, this command only knows the new root. Run it from the account that runs Gordon: `HOME` lets the command find that account's `gordon.toml` and data directory.
+1. If the current root was installed on this host with `gordon ca install`, remove it first. After the rotation, this command only knows the new root. Run it from the account that runs Gordon: `HOME` lets the command find that account's `gordon.toml` and data directory. `sudo` also drops `GORDON_*` variables: if you use `GORDON_SERVER_DATA_DIR`, add it after `env`.
 
    ```bash
    sudo env HOME="$HOME" gordon ca install --uninstall
    ```
 
-2. Rotate, as the user that runs Gordon. The command refuses to run as another user, including root through `sudo`, because Gordon could not read the new keys.
+2. Rotate, as the user that runs Gordon, and check the data directory shown in the warning before you confirm. The command refuses to run as another user, including root through `sudo`, because Gordon could not read the new keys.
 
    ```bash
    gordon ca rotate
