@@ -92,7 +92,7 @@ With TLS-capable edge traffic:
 - Gordon runs an internal CA (root + intermediate) stored in `{data_dir}/pki/`
 - Leaf certificates are issued on-demand per domain (SNI-based) and cached in memory
 - The intermediate CA auto-renews before expiry
-- An onboarding page at `https://<gordon-host>/.well-known/gordon/` lets clients download the root CA certificate
+- An onboarding page at `http://<gordon-host>/.well-known/gordon/` lets clients download the root CA certificate
 - The root CA is stable across restarts (generated once, persisted to disk) until you run [`gordon ca rotate`](../cli/ca.md#gordon-ca-rotate)
 - A new root uses ML-DSA-65, a post-quantum signature algorithm. Intermediate and leaf certificates use the same algorithm as the root, so an ECDSA P-256 root keeps issuing P-256 certificates until it is rotated
 

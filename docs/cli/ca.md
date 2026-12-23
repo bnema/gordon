@@ -73,6 +73,8 @@ gordon ca info --remote prod
 }
 ```
 
+`intermediate_expiry` and `intermediate_ttl` are empty strings when the intermediate certificate cannot be read. `intermediate_ttl` is negative once it has expired.
+
 ---
 
 ## gordon ca install
@@ -80,9 +82,11 @@ gordon ca info --remote prod
 Install or uninstall the root CA certificate in the system, Firefox, and Java trust stores of the **Gordon host machine**. Requires root privileges. The CA is read from the local Gordon data directory; the command never fetches it over the network.
 
 ```bash
-sudo gordon ca install
-sudo gordon ca install --uninstall
+sudo env HOME="$HOME" "$(command -v gordon)" ca install
+sudo env HOME="$HOME" "$(command -v gordon)" ca install --uninstall
 ```
+
+Run it from the account that runs Gordon. `HOME` lets the command find that account's `gordon.toml` and data directory, and `command -v` gives `sudo` the full path of the binary.
 
 If a remote is targeted (`--remote`, `GORDON_REMOTE`, or an active remote), the command fails with:
 
@@ -105,10 +109,10 @@ ca install only works on the Gordon host; from another machine run `gordon ca ex
 
 Replace the root and intermediate CA with new ML-DSA-65 ones. Devices that trust the old root reject Gordon's internal certificates until the new root is installed on them. Check [Client compatibility](#client-compatibility) first.
 
-1. If the current root was installed on this host with `gordon ca install`, remove it first. After the rotation, this command only knows the new root. Run it from the account that runs Gordon: `HOME` lets the command find that account's `gordon.toml` and data directory. `sudo` also drops `GORDON_*` variables: if you use `GORDON_SERVER_DATA_DIR`, add it after `env`.
+1. If the current root was installed on this host with `gordon ca install`, remove it first. After the rotation, this command only knows the new root. Run it from the account that runs Gordon. `sudo` drops `GORDON_*` variables: if you use `GORDON_SERVER_DATA_DIR`, add it after `env`.
 
    ```bash
-   sudo env HOME="$HOME" gordon ca install --uninstall
+   sudo env HOME="$HOME" "$(command -v gordon)" ca install --uninstall
    ```
 
 2. Rotate, as the user that runs Gordon, and check the data directory shown in the warning before you confirm. The command refuses to run as another user, including root through `sudo`, because Gordon could not read the new keys.
@@ -147,16 +151,18 @@ Once all devices trust the new root, remove the old root from them and delete th
 
 ### Downgrade Gordon
 
-Gordon v3.10.0 and earlier cannot read an ML-DSA CA and fail to start. Before downgrading, stop Gordon, then:
+Gordon v3.10.0 and earlier cannot read an ML-DSA CA and fail to start. If `gordon ca info` shows `ECDSA P-256`, there is nothing to do. Otherwise, stop Gordon before downgrading, then:
 
 - If a backup holds an ECDSA P-256 root, restore it as described above. `openssl x509 -in root.crt -noout -text` shows the key algorithm.
-- Otherwise, move `{data_dir}/pki/` out of the data directory. The older version creates a new P-256 root when it starts, and you must install that root on each device.
+- If there is no such backup, move `{data_dir}/pki/` out of the data directory. The older version creates a new P-256 root when it starts, and you must install that root on each device.
 
 ---
 
 ## Client Trust Setup
 
-Clients that connect directly to Gordon's HTTPS port need the root CA certificate in their trust store. Gordon provides the certificate through a browser-accessible onboarding page at `https://<gordon-host>/.well-known/gordon/ca`, or over plain HTTP at `http://<gordon-host>/.well-known/gordon/ca` for first-time setup.
+Clients that connect directly to Gordon's HTTPS port need the root CA certificate in their trust store. Gordon provides the certificate through an onboarding page at `http://<gordon-host>/.well-known/gordon/ca`. Clients that already trust the root can also open it over HTTPS.
+
+A browser that has already visited Gordon over HTTPS may refuse the `http://` address, because Gordon sends an HSTS header. On such a device, open `http://<gordon-ip>/.well-known/gordon/ca` instead, or copy over the file created by `gordon ca export --out gordon-ca.pem`. Always compare the fingerprint with `gordon ca info` on the Gordon host.
 
 ### Client compatibility
 
