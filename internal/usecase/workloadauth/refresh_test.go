@@ -116,21 +116,23 @@ func TestExpiredCacheWaitsForRefresh(t *testing.T) {
 				}
 				p.set(keySet(t, next), tc.fetchErr)
 				time.Sleep(CacheTTL)
+				// Signed here: sign uses require, which only the test goroutine may call.
+				forged := sign(t, jwt.SigningMethodRS256, otherKey, baseClaims(time.Now()), "forged")
+				forgedOld := sign(t, jwt.SigningMethodRS256, otherKey, baseClaims(time.Now()), "old")
+				valid := sign(t, jwt.SigningMethodRS256, oldKey, baseClaims(time.Now()), "old")
 
 				for range maxWaiters {
-					go func() {
-						_, _ = s.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, otherKey, baseClaims(time.Now()), "forged"))
-					}()
+					go func() { _, _ = s.Verify(t.Context(), forged) }()
 				}
 				synctest.Wait()
 
 				// A forged signature under a cached kid is refused without waiting.
-				_, err := s.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, otherKey, baseClaims(time.Now()), "old"))
+				_, err := s.Verify(t.Context(), forgedOld)
 				require.ErrorIs(t, err, domain.ErrInvalidToken)
 
 				result := make(chan error, 1)
 				go func() {
-					_, err := s.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, oldKey, baseClaims(time.Now()), "old"))
+					_, err := s.Verify(t.Context(), valid)
 					result <- err
 				}()
 				synctest.Wait()
