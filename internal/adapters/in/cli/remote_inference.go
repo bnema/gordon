@@ -62,7 +62,7 @@ func inferSavedRemote(ctx context.Context, targetKind, target string, probe remo
 	// A token given for this invocation belongs to one server. Probing would
 	// hand it to every candidate, and a candidate can claim any repository.
 	if len(remotes) > 1 && invocationToken() != "" {
-		return nil, fmt.Errorf("--token or GORDON_TOKEN is set but %d saved remotes could receive it; select one with --remote", len(remotes))
+		return nil, fmt.Errorf("--token-file or GORDON_TOKEN is set but %d saved remotes could receive it; select one with --remote", len(remotes))
 	}
 
 	names := sortedRemoteNames(remotes)

@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -182,7 +184,11 @@ func backupFailure(kind, id, message, diagnostics string) error {
 	if diagnostics != "" {
 		message += "\n" + diagnostics
 	}
-	return fmt.Errorf("%s %s failed: %s", kind, id, message)
+	lines := strings.Split(fmt.Sprintf("%s %s failed: %s", kind, id, message), "\n")
+	for i, line := range lines {
+		lines[i] = sanitizeTerminalLine(line)
+	}
+	return errors.New(strings.Join(lines, "\n"))
 }
 
 func printBackupRun(out io.Writer, job dto.BackupJob, jsonOut bool) error {

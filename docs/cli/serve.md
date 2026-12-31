@@ -39,12 +39,14 @@ The current directory is not searched. Pass `--config ./gordon.toml` to use a fi
 
 ### First Run
 
-On first run without a config file, Gordon creates a default configuration at `~/.config/gordon/gordon.toml`.
+Gordon does not create a config file, and the built-in defaults are not enough to start: authentication needs `auth.secrets_backend`. Before the first run, copy `gordon.toml.example` and edit it. This command replaces an existing file:
 
 ```bash
-# First run - creates default config
+mkdir -p ~/.config/gordon
+curl -fsSL --output ~/.config/gordon/gordon.toml \
+  https://raw.githubusercontent.com/bnema/gordon/main/gordon.toml.example
+nano ~/.config/gordon/gordon.toml
 gordon serve
-# Edit the config, then restart
 ```
 
 ### Examples

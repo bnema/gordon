@@ -166,6 +166,8 @@ When a remote is active, it's used automatically for most remote-capable command
 
 If no remote is active and you do not pass `--remote`, Gordon can also auto-infer a saved remote for `gordon images push` and `gordon images tags <repository>`. It only auto-selects when exactly one saved remote matches. Ambiguous matches and probe failures require an explicit `--remote`.
 
+A token given for one invocation with `--token-file` or `GORDON_TOKEN` belongs to one server. When several saved remotes could receive it, the command is refused. Select one with `--remote`.
+
 ```bash
 gordon remotes use prod
 gordon apps list        # Uses prod remote automatically

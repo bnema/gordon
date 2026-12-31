@@ -26,10 +26,7 @@ func checkUnknownFields(doc map[string]any) error {
 		if len(unknown) == maxUnknownFields {
 			return errTooManyUnknownFields
 		}
-		if len(path) > maxFieldNameBytes {
-			path = strings.ToValidUTF8(path[:maxFieldNameBytes], "") + "..."
-		}
-		unknown = append(unknown, path)
+		unknown = append(unknown, boundFieldName(path))
 		return nil
 	})
 	if len(unknown) == 0 {
@@ -40,6 +37,14 @@ func checkUnknownFields(doc map[string]any) error {
 		list += ", and more"
 	}
 	return fmt.Errorf("unknown TOML fields or tables: %s", list)
+}
+
+// boundFieldName cuts a name taken from the manifest before an error quotes it.
+func boundFieldName(name string) string {
+	if len(name) > maxFieldNameBytes {
+		return strings.ToValidUTF8(name[:maxFieldNameBytes], "") + "..."
+	}
+	return name
 }
 
 // walkFields reports each key of value that schema does not declare. It stops at

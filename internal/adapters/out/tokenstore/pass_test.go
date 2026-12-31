@@ -524,7 +524,7 @@ func TestPassStore_GetToken_PicksUpCrossProcessReplacement(t *testing.T) {
 	setupFakePass(t)
 	ctx := context.Background()
 	daemon, cli := newTestPassStore(), newTestPassStore()
-	daemon.tokenTTL = 10 * time.Millisecond
+	daemon.tokenTTL = time.Hour
 
 	require.NoError(t, cli.SaveToken(ctx, passToken("old"), "jwt-old"))
 	_, token, err := daemon.GetToken(ctx, "ci-bot")
@@ -532,7 +532,9 @@ func TestPassStore_GetToken_PicksUpCrossProcessReplacement(t *testing.T) {
 	assert.Equal(t, "old", token.ID)
 
 	require.NoError(t, cli.SaveToken(ctx, passToken("new"), "jwt-new"))
-	time.Sleep(30 * time.Millisecond)
+	daemon.cacheMu.Lock()
+	daemon.tokenCache["ci-bot"].loadedAt = time.Now().Add(-2 * daemon.tokenTTL)
+	daemon.cacheMu.Unlock()
 	jwt, token, err := daemon.GetToken(ctx, "ci-bot")
 	require.NoError(t, err)
 	assert.Equal(t, "new", token.ID)

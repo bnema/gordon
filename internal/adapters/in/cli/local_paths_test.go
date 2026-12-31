@@ -70,7 +70,7 @@ func TestTokenRevokeUsesServerDataDir(t *testing.T) {
 	t.Setenv(app.TokenSecretEnvVar, "test-token-secret-that-is-at-least-32-bytes-long")
 
 	var out bytes.Buffer
-	require.NoError(t, runTokenGenerate("ci", "push,pull", "1h", config, "web", &out, true, false))
+	require.NoError(t, runTokenGenerate(t.Context(), "ci", "push,pull", "1h", config, "web", &out, true, false))
 	raw := string(bytes.TrimSpace(out.Bytes()))
 
 	log := zerowrap.Default()
@@ -82,8 +82,8 @@ func TestTokenRevokeUsesServerDataDir(t *testing.T) {
 	claims, err := server.ValidateToken(t.Context(), raw)
 	require.NoError(t, err)
 
-	require.ErrorContains(t, runTokenRevoke("unknown-id", config), "holds no such token")
-	require.NoError(t, runTokenRevoke(claims.ID, config))
+	require.ErrorContains(t, runTokenRevoke(t.Context(), "unknown-id", config), "holds no such token")
+	require.NoError(t, runTokenRevoke(t.Context(), claims.ID, config))
 	server, err = createAuthServiceForCLI(settings, log)
 	require.NoError(t, err)
 	_, err = server.ValidateToken(t.Context(), raw)
@@ -91,4 +91,12 @@ func TestTokenRevokeUsesServerDataDir(t *testing.T) {
 	entries, err := os.ReadDir(configured)
 	require.NoError(t, err)
 	require.Empty(t, entries)
+
+	// An unreadable entry: the token may or may not exist.
+	require.NoError(t, os.WriteFile(filepath.Join(effective, "secrets", "gordon", "registry", "tokens", "broken.json"), []byte("{"), 0o600))
+	err = runTokenRevoke(t.Context(), "other-id", config)
+	require.ErrorContains(t, err, "other-id was revoked, but its presence")
+	require.ErrorContains(t, err, "broken.json")
+	require.NotContains(t, err.Error(), "holds no such token")
+	require.NoError(t, runTokenRevoke(t.Context(), claims.ID, config))
 }

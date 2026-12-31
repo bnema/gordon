@@ -19,13 +19,15 @@ This script automatically detects your OS and architecture, downloads the approp
 
 ## 2. Initialize Configuration
 
+Gordon does not create a config file. Copy the example. This command replaces an existing file:
+
 ```bash
-# First run creates the default config
-gordon serve
-# Press Ctrl+C to stop
+mkdir -p ~/.config/gordon
+curl -fsSL --output ~/.config/gordon/gordon.toml \
+  https://raw.githubusercontent.com/bnema/gordon/main/gordon.toml.example
 ```
 
-Config is created at `~/.config/gordon/gordon.toml`.
+The next steps edit `~/.config/gordon/gordon.toml`.
 
 ## 3. Set Up Authentication
 

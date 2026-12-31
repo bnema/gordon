@@ -117,7 +117,7 @@ Supports human-friendly durations:
 Examples: 1y, 30d, 2w, 6M, 1y6M, 2w3d
 Use --expiry=0 for a token that never expires (useful for CI).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTokenGenerate(subject, scopes, expiry, cliConfigPath, repo, cmd.OutOrStdout(), rawOut, jsonOut)
+			return runTokenGenerate(cmd.Context(), subject, scopes, expiry, cliConfigPath, repo, cmd.OutOrStdout(), rawOut, jsonOut)
 		},
 	}
 
@@ -147,7 +147,7 @@ func newTokenListCmd() *cobra.Command {
 		Short: "List all authentication tokens",
 		Long:  `List all stored authentication tokens with their subjects and expiry information.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTokenList(cliConfigPath, cmd.OutOrStdout(), jsonOut)
+			return runTokenList(cmd.Context(), cliConfigPath, cmd.OutOrStdout(), jsonOut)
 		},
 	}
 
@@ -175,12 +175,12 @@ Examples:
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if all {
-				return runTokenRevokeAll(cliConfigPath)
+				return runTokenRevokeAll(cmd.Context(), cliConfigPath)
 			}
 			if len(args) == 0 {
 				return fmt.Errorf("token ID required (or use --all to revoke all tokens)")
 			}
-			return runTokenRevoke(args[0], cliConfigPath)
+			return runTokenRevoke(cmd.Context(), args[0], cliConfigPath)
 		},
 	}
 
@@ -483,8 +483,8 @@ func parseAndConvertScopes(scopesStr, repo string) ([]string, error) {
 }
 
 // runTokenGenerate generates a new authentication token.
-func runTokenGenerate(subject, scopesStr, expiryStr, cliConfigPath, repo string, out io.Writer, rawOut, jsonOut bool) error {
-	cfg, err := app.LoadAuthSettings(context.Background(), cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
+func runTokenGenerate(ctx context.Context, subject, scopesStr, expiryStr, cliConfigPath, repo string, out io.Writer, rawOut, jsonOut bool) error {
+	cfg, err := app.LoadAuthSettings(ctx, cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
 	if err != nil {
 		return err
 	}
@@ -511,7 +511,6 @@ func runTokenGenerate(subject, scopesStr, expiryStr, cliConfigPath, repo string,
 	}
 
 	// Generate token
-	ctx := context.Background()
 	token, err := authSvc.GenerateToken(ctx, subject, scopes, expiry)
 	if err != nil {
 		return fmt.Errorf("failed to generate token: %w", err)
@@ -543,8 +542,8 @@ func runTokenGenerate(subject, scopesStr, expiryStr, cliConfigPath, repo string,
 }
 
 // runTokenList lists all stored tokens.
-func runTokenList(cliConfigPath string, out io.Writer, jsonOut bool) error {
-	cfg, err := app.LoadAuthSettings(context.Background(), cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
+func runTokenList(ctx context.Context, cliConfigPath string, out io.Writer, jsonOut bool) error {
+	cfg, err := app.LoadAuthSettings(ctx, cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
 	if err != nil {
 		return err
 	}
@@ -555,7 +554,6 @@ func runTokenList(cliConfigPath string, out io.Writer, jsonOut bool) error {
 		return err
 	}
 
-	ctx := context.Background()
 	tokens, err := authSvc.ListTokens(ctx)
 	if err != nil {
 		err = fmt.Errorf("the token list is incomplete: %w", err)
@@ -610,8 +608,8 @@ func runTokenList(cliConfigPath string, out io.Writer, jsonOut bool) error {
 }
 
 // runTokenRevoke revokes a token by ID.
-func runTokenRevoke(tokenID, cliConfigPath string) error {
-	cfg, err := app.LoadAuthSettings(context.Background(), cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
+func runTokenRevoke(ctx context.Context, tokenID, cliConfigPath string) error {
+	cfg, err := app.LoadAuthSettings(ctx, cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
 	if err != nil {
 		return err
 	}
@@ -622,7 +620,6 @@ func runTokenRevoke(tokenID, cliConfigPath string) error {
 		return err
 	}
 
-	ctx := context.Background()
 	if err := authSvc.RevokeToken(ctx, tokenID); err != nil {
 		return fmt.Errorf("failed to revoke token: %w", err)
 	}
@@ -631,8 +628,12 @@ func runTokenRevoke(tokenID, cliConfigPath string) error {
 	// token store must not look like a successful revocation.
 	tokens, err := authSvc.ListTokens(ctx)
 	if !slices.ContainsFunc(tokens, func(token domain.Token) bool { return token.ID == tokenID }) {
-		return errors.Join(fmt.Errorf("ID %s was added to the revocation list, but the token store (%s backend, data directory %s) holds no such token: check the ID and the config",
-			tokenID, cfg.Backend, cfg.DataDir), err)
+		if err != nil {
+			return fmt.Errorf("ID %s was revoked, but its presence in the token store (%s backend, data directory %s) could not be verified: %w",
+				tokenID, cfg.Backend, cfg.DataDir, err)
+		}
+		return fmt.Errorf("ID %s was added to the revocation list, but the token store (%s backend, data directory %s) holds no such token: check the ID and the config",
+			tokenID, cfg.Backend, cfg.DataDir)
 	}
 
 	fmt.Printf("Token %s has been revoked.\n", tokenID)
@@ -640,8 +641,8 @@ func runTokenRevoke(tokenID, cliConfigPath string) error {
 }
 
 // runTokenRevokeAll revokes all tokens.
-func runTokenRevokeAll(cliConfigPath string) error {
-	cfg, err := app.LoadAuthSettings(context.Background(), cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
+func runTokenRevokeAll(ctx context.Context, cliConfigPath string) error {
+	cfg, err := app.LoadAuthSettings(ctx, cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
 	if err != nil {
 		return err
 	}
@@ -652,7 +653,6 @@ func runTokenRevokeAll(cliConfigPath string) error {
 		return err
 	}
 
-	ctx := context.Background()
 	count, err := authSvc.RevokeAllTokens(ctx)
 	if err != nil {
 		return fmt.Errorf("revocation is incomplete, %d token(s) revoked: %w", count, err)
