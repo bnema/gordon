@@ -22,7 +22,7 @@ func (s *Store) AcceptSetImage(ctx context.Context, rev domain.AppDesiredRevisio
 	if !validSetImage(rev, op) {
 		return nil, false, fmt.Errorf("appstate: invalid set-image revision: %w", domain.ErrInvalidAppSpec)
 	}
-	err = s.db.Update(func(tx *bolt.Tx) error {
+	err = s.updateApp(rev.App, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, rev.App, false)
 		if err != nil {
 			return err
@@ -35,6 +35,9 @@ func (s *Store) AcceptSetImage(ctx context.Context, rev domain.AppDesiredRevisio
 		}
 		if bucket == nil {
 			return domain.ErrAppNotFound
+		}
+		if err := requireReadableLocked(bucket); err != nil {
+			return err
 		}
 		if err := verifySetImageBaseLocked(tx, bucket, rev); err != nil {
 			return err

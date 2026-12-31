@@ -225,10 +225,13 @@ func marshal(v any) ([]byte, error) {
 	return raw, nil
 }
 
+// checkpointRecord names the global checkpoint in corrupt-record errors.
+const checkpointRecord = "checkpoint"
+
 // unmarshal decodes JSON; broken payloads map to ErrAppStateCorrupt.
 func unmarshal(raw []byte, v any, what string) error {
 	if err := json.Unmarshal(raw, v); err != nil {
-		return fmt.Errorf("appstate: corrupt %s: %w", what, domain.ErrAppStateCorrupt)
+		return &corruptRecord{record: what}
 	}
 	return nil
 }
@@ -302,7 +305,7 @@ func ensureAppRecordLocked(bucket *bolt.Bucket, app string, create bool) (appRec
 		}
 		return record, nil
 	}
-	if err := unmarshal(raw, &record, "app"); err != nil {
+	if err := unmarshal(raw, &record, "app record"); err != nil {
 		return appRecord{}, err
 	}
 	if record.Name == "" {
@@ -385,25 +388,80 @@ func listKeys(parent *bolt.Bucket, name []byte, reverse bool) ([]string, error) 
 	return keys, nil
 }
 
-// Recover implements out.AppState.
+// Recover implements out.AppState: one transaction per app, so an app with an
+// unreadable record leaves no partial write and does not stop the others.
 func (s *Store) Recover(ctx context.Context) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
-		appsBucket := tx.Bucket(bucketApps)
-		if appsBucket == nil {
+	// The checkpoint is global: it must not be mistaken for one app's record.
+	if err := s.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(bucketCheckpoint) == nil {
 			return nil
 		}
-		return appsBucket.ForEach(func(app, _ []byte) error {
-			// Skip nested-bucket cursor noise: app entries are buckets.
-			bucket := appsBucket.Bucket(app)
-			if bucket == nil {
-				return nil
-			}
-			return materializeCommittedLocked(tx, bucket)
-		})
+		_, _, err := loadCheckpointLocked(tx)
+		return err
+	}); err != nil {
+		return err
+	}
+	apps, err := s.ListApps(ctx)
+	if err != nil {
+		return err
+	}
+	for _, app := range apps {
+		if err := checkCtx(ctx); err != nil {
+			return err
+		}
+		err := s.recoverApp(app)
+		if isAppCorrupt(err) {
+			s.log.Error().Err(err).Str("app", app).Msg("appstate: app not recovered, its state is corrupt")
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recoverApp materializes the committed intents of one app. It opens a write
+// transaction, which syncs the database, only when there is one to finish.
+func (s *Store) recoverApp(app string) error {
+	pending := false
+	if err := s.viewApp(app, func(tx *bolt.Tx) error {
+		bucket, err := appBucket(tx, app, false)
+		if err != nil {
+			return err
+		}
+		pending, err = hasCommittedIntentLocked(bucket)
+		return err
+	}); err != nil || !pending {
+		return err
+	}
+	return s.updateApp(app, func(tx *bolt.Tx) error {
+		bucket, err := appBucket(tx, app, false)
+		if err != nil || bucket == nil {
+			return err
+		}
+		return materializeCommittedLocked(tx, bucket)
 	})
+}
+
+func hasCommittedIntentLocked(bucket *bolt.Bucket) (bool, error) {
+	intents, err := subBucket(bucket, subIntents, false)
+	if err != nil || intents == nil {
+		return false, err
+	}
+	committed := false
+	err = intents.ForEach(func(id, raw []byte) error {
+		var intent domain.AppApplyIntent
+		if err := unmarshal(raw, &intent, applyIntentRecord(string(id))); err != nil {
+			return err
+		}
+		committed = committed || intent.State == domain.AppIntentCommitted
+		return nil
+	})
+	return committed, err
 }
 
 // LoadCheckpoint implements out.AppState.
@@ -423,7 +481,7 @@ func (s *Store) LoadCheckpoint(ctx context.Context) (domain.AppStoreCheckpoint, 
 			checkpoint = domain.AppStoreCheckpoint{Version: domain.AppStoreVersion}
 			return nil
 		}
-		return unmarshal(raw, &checkpoint, "store")
+		return unmarshal(raw, &checkpoint, checkpointRecord)
 	}); err != nil {
 		return domain.AppStoreCheckpoint{}, err
 	}
@@ -464,7 +522,7 @@ func (s *Store) LoadDesired(ctx context.Context, app string) (domain.AppDesiredR
 	}
 	var desired domain.AppDesiredRevision
 	var ok bool
-	if err := s.db.View(func(tx *bolt.Tx) error {
+	if err := s.viewApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil {
 			return err
@@ -487,7 +545,7 @@ func (s *Store) LoadRevision(ctx context.Context, app, revision string) (domain.
 		return domain.AppDesiredRevision{}, err
 	}
 	var rev domain.AppDesiredRevision
-	if err := s.db.View(func(tx *bolt.Tx) error {
+	if err := s.viewApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil {
 			return err
@@ -503,7 +561,7 @@ func (s *Store) LoadRevision(ctx context.Context, app, revision string) (domain.
 		if raw == nil {
 			return fmt.Errorf("appstate: revision %s not found: %w", revision, domain.ErrAppRevisionNotFound)
 		}
-		return unmarshal(raw, &rev, "revision")
+		return unmarshal(raw, &rev, "revision "+revision)
 	}); err != nil {
 		return domain.AppDesiredRevision{}, err
 	}
@@ -516,7 +574,7 @@ func (s *Store) ListRevisions(ctx context.Context, app string) ([]string, error)
 		return nil, err
 	}
 	var revs []string
-	if err := s.db.View(func(tx *bolt.Tx) error {
+	if err := s.viewApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil {
 			return err
@@ -540,7 +598,7 @@ func (s *Store) LoadActive(ctx context.Context, app string) (domain.AppActive, b
 	}
 	var active domain.AppActive
 	var ok bool
-	if err := s.db.View(func(tx *bolt.Tx) error {
+	if err := s.viewApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil {
 			return err
@@ -563,12 +621,12 @@ func (s *Store) LoadIntent(ctx context.Context, app string) (domain.AppStopInten
 		return domain.AppStopIntent{}, err
 	}
 	var intent domain.AppStopIntent
-	if err := s.db.View(func(tx *bolt.Tx) error {
+	if err := s.viewApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil {
 			return err
 		}
-		found, err := getRecord(bucket, keyIntent, &intent, "intent")
+		found, err := getRecord(bucket, keyIntent, &intent, "stop intent")
 		if err != nil {
 			return err
 		}
@@ -587,7 +645,7 @@ func (s *Store) SaveIntent(ctx context.Context, intent domain.AppStopIntent) err
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(intent.App, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, intent.App, true)
 		if err != nil {
 			return err
@@ -605,7 +663,7 @@ func (s *Store) LoadOwnership(ctx context.Context, app string) (domain.AppOwners
 		return domain.AppOwnership{}, err
 	}
 	var ownership domain.AppOwnership
-	if err := s.db.View(func(tx *bolt.Tx) error {
+	if err := s.viewApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil {
 			return err
@@ -638,7 +696,7 @@ func (s *Store) LoadRecoveryInhibitions(ctx context.Context, app string) ([]doma
 		return nil, err
 	}
 	var inhibitions []domain.AppRecoveryInhibition
-	if err := s.db.View(func(tx *bolt.Tx) error {
+	if err := s.viewApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil {
 			return err
@@ -656,7 +714,7 @@ func (s *Store) SaveRecoveryInhibition(ctx context.Context, inhibition domain.Ap
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(inhibition.App, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, inhibition.App, true)
 		if err != nil {
 			return err
@@ -694,7 +752,7 @@ func (s *Store) ClearRecoveryInhibition(ctx context.Context, app, service, conta
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil || bucket == nil {
 			return err
@@ -723,7 +781,7 @@ func (s *Store) SaveOwnership(ctx context.Context, ownership domain.AppOwnership
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(ownership.App, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, ownership.App, true)
 		if err != nil {
 			return err
@@ -782,7 +840,7 @@ func (s *Store) StageApply(ctx context.Context, intent domain.AppApplyIntent) er
 		return err
 	}
 	intent.State = domain.AppIntentStaged
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(intent.App, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, intent.App, true)
 		if err != nil {
 			return err
@@ -792,6 +850,9 @@ func (s *Store) StageApply(ctx context.Context, intent domain.AppApplyIntent) er
 		}
 		intents, err := subBucket(bucket, subIntents, true)
 		if err != nil {
+			return err
+		}
+		if err := requireReadableLocked(bucket); err != nil {
 			return err
 		}
 		return putRecord(intents, []byte(intent.Intent), intent)
@@ -804,7 +865,7 @@ func (s *Store) CommitApply(ctx context.Context, app, intentID string) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, true)
 		if err != nil {
 			return err
@@ -834,7 +895,7 @@ func (s *Store) MaterializeApply(ctx context.Context, app, intentID string) erro
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, true)
 		if err != nil {
 			return err
@@ -955,7 +1016,8 @@ func runningNameClaimsLocked(bucket *bolt.Bucket, active domain.AppActive) ([]do
 	var claims []domain.AppListenerReservation
 	for _, service := range slices.Sorted(maps.Keys(active.Services)) {
 		var rev domain.AppDesiredRevision
-		found, err := getRecord(revisions, []byte(active.Services[service].EffectiveRevision), &rev, "revision")
+		id := active.Services[service].EffectiveRevision
+		found, err := getRecord(revisions, []byte(id), &rev, "revision "+id)
 		if err != nil {
 			return nil, err
 		}
@@ -984,7 +1046,7 @@ func materializeCommittedLocked(tx *bolt.Tx, bucket *bolt.Bucket) error {
 	var committed []pending
 	if err := intents.ForEach(func(k, v []byte) error {
 		var intent domain.AppApplyIntent
-		if err := unmarshal(v, &intent, "intent"); err != nil {
+		if err := unmarshal(v, &intent, applyIntentRecord(string(k))); err != nil {
 			return err
 		}
 		if intent.State == domain.AppIntentCommitted {
@@ -1041,7 +1103,7 @@ func (s *Store) LoadApplyIntent(ctx context.Context, app, intentID string) (doma
 		return domain.AppApplyIntent{}, err
 	}
 	var intent domain.AppApplyIntent
-	if err := s.db.View(func(tx *bolt.Tx) error {
+	if err := s.viewApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil {
 			return err
@@ -1074,7 +1136,7 @@ func loadApplyIntentLocked(bucket *bolt.Bucket, app, intentID string) (domain.Ap
 	if raw == nil {
 		return domain.AppApplyIntent{}, fmt.Errorf("appstate: intent %s not found: %w", intentID, domain.ErrAppIntentNotFound)
 	}
-	if err := unmarshal(raw, &intent, "intent"); err != nil {
+	if err := unmarshal(raw, &intent, applyIntentRecord(intentID)); err != nil {
 		return domain.AppApplyIntent{}, err
 	}
 	_ = app
@@ -1087,7 +1149,7 @@ func (s *Store) ListIntents(ctx context.Context, app string) ([]string, error) {
 		return nil, err
 	}
 	var ids []string
-	if err := s.db.View(func(tx *bolt.Tx) error {
+	if err := s.viewApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil {
 			return err
@@ -1111,7 +1173,7 @@ func (s *Store) CollectGarbage(ctx context.Context, app string, inFlight []strin
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, true)
 		if err != nil {
 			return err
@@ -1152,9 +1214,9 @@ func protectedRevisionsLocked(bucket *bolt.Bucket, app string, inFlight []string
 		return nil, err
 	}
 	if intents != nil {
-		if err := intents.ForEach(func(_, v []byte) error {
+		if err := intents.ForEach(func(k, v []byte) error {
 			var intent domain.AppApplyIntent
-			if err := unmarshal(v, &intent, "intent"); err != nil {
+			if err := unmarshal(v, &intent, applyIntentRecord(string(k))); err != nil {
 				return err
 			}
 			// Only unfinished work pins its revision: staged orphans
@@ -1195,7 +1257,7 @@ func sweepIntentsLocked(bucket *bolt.Bucket, inFlight []string) error {
 			return nil
 		}
 		var intent domain.AppApplyIntent
-		if err := unmarshal(v, &intent, "intent"); err != nil {
+		if err := unmarshal(v, &intent, applyIntentRecord(string(k))); err != nil {
 			return err
 		}
 		if intent.State == domain.AppIntentApplied || intent.State == domain.AppIntentStaged {
@@ -1252,13 +1314,24 @@ func (s *Store) SaveOperation(ctx context.Context, op domain.AppOperation) error
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(op.App, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, op.App, true)
 		if err != nil {
 			return err
 		}
 		if _, err := ensureAppRecordLocked(bucket, op.App, true); err != nil {
 			return err
+		}
+		// A new journal starts an operation; updates of a stored one must
+		// still be recorded.
+		ops, err := subBucket(bucket, subOps, false)
+		if err != nil {
+			return err
+		}
+		if ops == nil || ops.Get([]byte(op.Op)) == nil {
+			if err := requireReadableLocked(bucket); err != nil {
+				return err
+			}
 		}
 		return putOperationLocked(bucket, op)
 	})
@@ -1331,7 +1404,7 @@ func (s *Store) AppExists(ctx context.Context, app string) (bool, error) {
 		return false, err
 	}
 	exists := false
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.viewApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil {
 			return err
@@ -1363,7 +1436,7 @@ func (s *Store) ClaimOperation(ctx context.Context, candidate domain.AppOperatio
 	}
 	var existing domain.AppOperation
 	claimed := false
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.updateApp(candidate.App, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, candidate.App, false)
 		if err != nil {
 			return err
@@ -1383,6 +1456,9 @@ func (s *Store) ClaimOperation(ctx context.Context, candidate domain.AppOperatio
 		}
 		if !known {
 			return fmt.Errorf("appstate: app %q has no live identity: %w", candidate.App, domain.ErrAppNotFound)
+		}
+		if err := requireReadableLocked(bucket); err != nil {
+			return err
 		}
 		writeBucket, err := appBucket(tx, candidate.App, true)
 		if err != nil {
@@ -1455,7 +1531,7 @@ func (s *Store) LoadOperation(ctx context.Context, app, opID string) (domain.App
 		return domain.AppOperation{}, err
 	}
 	var op domain.AppOperation
-	if err := s.db.View(func(tx *bolt.Tx) error {
+	if err := s.viewApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil {
 			return err
@@ -1485,7 +1561,7 @@ func (s *Store) LoadLatestOperation(ctx context.Context, app string) (domain.App
 	}
 	var latest domain.AppOperation
 	found := false
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.viewApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
 		if err != nil {
 			return err
@@ -1522,7 +1598,7 @@ func (s *Store) RetireApp(ctx context.Context, app string) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, true)
 		if err != nil {
 			return err
@@ -1590,7 +1666,7 @@ func (s *Store) SaveActive(ctx context.Context, active domain.AppActive) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(active.App, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, active.App, true)
 		if err != nil {
 			return err
@@ -1638,7 +1714,12 @@ func (s *Store) ReplaceBackendBinds(ctx context.Context, live []domain.AppBacken
 			return err
 		}
 		for _, name := range names {
-			if err := replaceActiveBindsLocked(tx, name, live); err != nil {
+			err := nameApp(name, replaceActiveBindsLocked(tx, name, live))
+			if isAppCorrupt(err) {
+				s.log.Error().Err(err).Str("app", name).Msg("appstate: app state is corrupt, its reservations are kept as they are")
+				continue
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -1667,6 +1748,9 @@ func withoutSharedPorts(live []domain.AppBackendBinds) []domain.AppBackendBinds 
 	})
 }
 
+// replaceActiveBindsLocked rewrites the binds of one app whenever ACTIVE can
+// be read. It returns a corrupt-record error, with the app's public
+// reservations untouched, when any record of the app cannot be.
 func replaceActiveBindsLocked(tx *bolt.Tx, app string, live []domain.AppBackendBinds) error {
 	bucket, err := appBucket(tx, app, true)
 	if err != nil {
@@ -1691,6 +1775,10 @@ func replaceActiveBindsLocked(tx *bolt.Tx, app string, live []domain.AppBackendB
 			return err
 		}
 	}
+	if err := requireReadableLocked(bucket); err != nil {
+		return err
+	}
+	// Reads every record it needs before it writes the checkpoint.
 	return syncReservationsLocked(tx, bucket, app)
 }
 
@@ -1774,7 +1862,7 @@ func loadCheckpointLocked(tx *bolt.Tx) (domain.AppStoreCheckpoint, *bolt.Bucket,
 	if raw == nil {
 		return domain.AppStoreCheckpoint{Version: domain.AppStoreVersion}, bucket, nil
 	}
-	if err := unmarshal(raw, &checkpoint, "store"); err != nil {
+	if err := unmarshal(raw, &checkpoint, checkpointRecord); err != nil {
 		return domain.AppStoreCheckpoint{}, nil, err
 	}
 	return checkpoint, bucket, nil
@@ -1831,7 +1919,7 @@ func (s *Store) ReleaseBackendBinds(ctx context.Context, app, containerID string
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(app, func(tx *bolt.Tx) error {
 		checkpoint, bucket, err := loadCheckpointLocked(tx)
 		if err != nil {
 			return err
@@ -1854,7 +1942,7 @@ func (s *Store) ReleaseBackendClaim(ctx context.Context, claim domain.AppListene
 	if err := validateBackendClaims([]domain.AppListenerReservation{claim}); err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateApp(claim.App, func(tx *bolt.Tx) error {
 		checkpoint, bucket, err := loadCheckpointLocked(tx)
 		if err != nil {
 			return err

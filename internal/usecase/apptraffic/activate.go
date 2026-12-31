@@ -2,6 +2,7 @@ package apptraffic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -181,6 +182,10 @@ func (a *Activator) RebuildHostIndex(
 	actives := make(map[string]domain.AppActive, len(apps))
 	for _, app := range apps {
 		intent, err := state.LoadIntent(ctx, app)
+		if errors.Is(err, domain.ErrAppStateCorrupt) {
+			a.log.Warn().Err(err).Str("app", app).Msg("apptraffic: app is not routed, its state is corrupt")
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("apptraffic: load intent for host index: %w", err)
 		}
@@ -188,6 +193,10 @@ func (a *Activator) RebuildHostIndex(
 			continue
 		}
 		active, ok, err := state.LoadActive(ctx, app)
+		if errors.Is(err, domain.ErrAppStateCorrupt) {
+			a.log.Warn().Err(err).Str("app", app).Msg("apptraffic: app is not routed, its state is corrupt")
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("apptraffic: load active for host index: %w", err)
 		}

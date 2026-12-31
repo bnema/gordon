@@ -20,7 +20,10 @@ type AppState interface {
 	Close() error
 
 	// Recover completes committed-but-unmaterialized apply intents
-	// before any new mutation is accepted (recovery-before-mutation).
+	// before any new mutation is accepted (recovery-before-mutation). An app
+	// with a corrupt record is logged and left untouched; the others are
+	// recovered. New operations on that app then fail with
+	// ErrAppStateCorrupt.
 	Recover(ctx context.Context) error
 
 	// LoadRecoveryInhibitions returns every durable recovery-inhibition
@@ -58,7 +61,9 @@ type AppState interface {
 	// transaction it replaces every Gordon-generated claim and every bind
 	// recorded in ACTIVE. A service absent from live keeps no bind. Ports
 	// claimed twice in live are dropped for both services. Only boot recovery
-	// calls it, before anything is published.
+	// calls it, before anything is published. An app with a corrupt record
+	// keeps its public reservations as they are; its binds are still replaced
+	// when ACTIVE can be read.
 	ReplaceBackendBinds(ctx context.Context, live []domain.AppBackendBinds) error
 
 	// ReleaseBackendBinds drops the Gordon-generated loopback claims of one
