@@ -21,6 +21,10 @@ Gordon v3.10.0 and earlier cannot read an ML-DSA CA. Follow [Downgrade Gordon](.
 - An app that uses a host or an entrypoint owned by the installation config is refused at apply and deploy. If it is already active, only that interface loses its route.
 - External routes reach public addresses only. See [Allowed Targets](./config/external-routes.md#allowed-targets).
 
+## Local-only registry credentials
+
+With `auth.enabled = false`, the registry requires the internal credentials of the instance, even from loopback. Before you push, run `gordon auth internal` and log in with `docker login localhost:5000`. The credentials change at each start.
+
 ## v3.0.0: Declarative Apps (breaking)
 
 Gordon v3 replaces route-container management with declarative apps. One standalone TOML file defines one app; `gordon apps apply` persists desired state and `gordon apps deploy` activates it. Push transfers OCI content only and never deploys.

@@ -224,6 +224,24 @@ func isInternalRegistryAuth(r *http.Request, internalAuth InternalRegistryAuth) 
 	return usernameMatch && passwordMatch
 }
 
+// RequireInternalRegistryAuth accepts only the credentials of this instance. It
+// protects the registry when token authentication is off: any local user or
+// process can open a loopback connection.
+func RequireInternalRegistryAuth(internalAuth InternalRegistryAuth) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !isInternalRegistryAuth(r, internalAuth) {
+				w.Header().Set("WWW-Authenticate", `Basic realm="Gordon Registry"`)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(dto.ErrorResponse{Error: "Unauthorized"})
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 // actionFromMethod returns the registry action for an HTTP method.
 func actionFromMethod(method string) string {
 	switch method {

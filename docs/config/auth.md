@@ -142,7 +142,7 @@ gordon auth token generate --subject temp --expiry 30d
 Authentication is enabled by default. If you set `auth.enabled=false`, Gordon switches to local-only mode:
 
 - `/admin/*` endpoints are not registered on the TCP listener.
-- `/v2/*` registry endpoints are restricted to loopback (`127.0.0.1` / `::1`).
+- `/v2/*` registry endpoints accept only loopback connections (`127.0.0.1` / `::1`) with the internal credentials of this instance. Run `gordon auth internal` to show them, then `docker login localhost:5000`. They change at each start.
 - Remote registry and remote admin access are disabled.
 
 Local `gordon apps` commands keep working through an owner-only administration socket:
@@ -158,7 +158,7 @@ Use this only when Gordon is intended for local machine usage.
 
 ## Internal Registry Auth
 
-Gordon generates internal credentials when auth is enabled. These are used for loopback pulls during deploys and are regenerated on each restart.
+Gordon generates internal credentials at each start. These are used for loopback pulls during deploys and are regenerated on each restart.
 
 Gordon also generates a separate service token for its own registry-domain pulls. This token is managed internally and is not exposed via configuration or CLI.
 

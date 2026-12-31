@@ -110,6 +110,37 @@ func TestCreateHTTPHandlers_LocalMode_RestrictsRegistryToLoopback(t *testing.T) 
 	}
 }
 
+func TestCreateHTTPHandlers_LocalMode_RequiresInstanceCredentials(t *testing.T) {
+	t.Parallel()
+
+	svc := &services{internalRegUser: "gordon-internal", internalRegPass: "instance-password"}
+	registryHandler, _, _ := createHTTPHandlers(svc, Config{}, zerowrap.Default(), nil)
+	request := func(user, password string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		if user != "" {
+			req.SetBasicAuth(user, password)
+		}
+		rec := httptest.NewRecorder()
+		registryHandler.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, credentials := range [][2]string{{"", ""}, {"gordon-internal", "wrong"}, {"other", "instance-password"}} {
+		rec := request(credentials[0], credentials[1])
+		require.Equal(t, http.StatusUnauthorized, rec.Code)
+		require.Contains(t, rec.Header().Get("WWW-Authenticate"), "Basic")
+	}
+	require.Equal(t, http.StatusOK, request("gordon-internal", "instance-password").Code)
+
+	unset, _, _ := createHTTPHandlers(&services{}, Config{}, zerowrap.Default(), nil)
+	req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.SetBasicAuth("", "")
+	rec := httptest.NewRecorder()
+	unset.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusUnauthorized, rec.Code, "empty credentials never match")
+}
+
 // newTestCA creates a temporary CA adapter for integration tests.
 func newTestCA(t *testing.T) *pkiadapter.CA {
 	t.Helper()

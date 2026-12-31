@@ -346,7 +346,7 @@ func parseCIDRAllowlist(ips []string, label string, log zerowrap.Logger) ([]*net
 	if len(allowedNets) == 0 {
 		log.Error().
 			Strs(label, ips).
-			Msgf("%s is set but no valid entries were parsed; will deny all traffic (fail-closed)", label)
+			Msgf("%s is set but no valid entries were parsed; every request it covers will be denied", label)
 		return nil, true // allInvalid
 	}
 
@@ -410,11 +410,11 @@ func buildRegistryRateLimitMiddleware(cfg Config, log zerowrap.Logger) func(http
 }
 
 func appendRegistryAuthMiddleware(registryMiddlewares *[]func(http.Handler) http.Handler, svc *services, cfg Config, trustedNets []*net.IPNet, log zerowrap.Logger) {
+	internalAuth := middleware.InternalRegistryAuth{
+		Username: svc.internalRegUser,
+		Password: svc.internalRegPass,
+	}
 	if svc.authSvc != nil {
-		internalAuth := middleware.InternalRegistryAuth{
-			Username: svc.internalRegUser,
-			Password: svc.internalRegPass,
-		}
 		*registryMiddlewares = append(*registryMiddlewares, middleware.RegistryAuthV2(svc.authSvc, internalAuth, trustedNets, log))
 		return
 	}
@@ -428,7 +428,9 @@ func appendRegistryAuthMiddleware(registryMiddlewares *[]func(http.Handler) http
 				_ = json.NewEncoder(w).Encode(dto.ErrorResponse{Error: "authentication service unavailable"})
 			})
 		})
+		return
 	}
+	*registryMiddlewares = append(*registryMiddlewares, middleware.RequireInternalRegistryAuth(internalAuth))
 }
 
 func registerAuthRoutes(
