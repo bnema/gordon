@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // App manifest validation is owned by the domain.
@@ -341,6 +342,17 @@ func IsSensitiveBindDestination(dest string) bool {
 	return false
 }
 
+// ValidateMountDestination refuses characters a container engine reads as
+// mount syntax. Engines parse "name:path:options" and comma-separated option
+// lists, so a ':' or ',' in a destination would let a manifest choose mount
+// options; with Podman that includes an overlay upper directory on the host.
+func ValidateMountDestination(dest string) error {
+	if strings.ContainsFunc(dest, func(r rune) bool { return r == ':' || r == ',' || unicode.IsControl(r) }) {
+		return fmt.Errorf("%w: mount destination must not contain ':', ',' or control characters", ErrInvalidAppSpec)
+	}
+	return nil
+}
+
 // ValidateBindDestination checks one bind destination: absolute, clean,
 // normalized, and never a sensitive container path. It is pure and reusable
 // by manifest validation and by server-side source policy.
@@ -353,6 +365,9 @@ func ValidateBindDestination(dest string) error {
 	}
 	if path.Clean(dest) != dest {
 		return fmt.Errorf("%w: bind destination %q must be a normalized clean path", ErrInvalidAppSpec, dest)
+	}
+	if err := ValidateMountDestination(dest); err != nil {
+		return err
 	}
 	if IsSensitiveBindDestination(dest) {
 		return fmt.Errorf("%w: bind destination %q is a sensitive container path", ErrInvalidAppSpec, dest)
@@ -457,10 +472,22 @@ func (s AppSpec) validateFull() error {
 	if err := checkVolumeOwnership(s); err != nil {
 		return err
 	}
+	return s.validateNetworks()
+}
+
+// validateNetworks checks every shared-network declaration. An app declares
+// one block per network: memberships and diffs are keyed by network name.
+func (s AppSpec) validateNetworks() error {
+	seen := map[string]struct{}{}
 	for i := range s.Networks {
 		if err := s.Networks[i].validate(s); err != nil {
 			return err
 		}
+		name := s.Networks[i].Network
+		if _, ok := seen[name]; ok {
+			return fmt.Errorf("%w: shared network %q is declared more than once", ErrInvalidAppSpec, name)
+		}
+		seen[name] = struct{}{}
 	}
 	return nil
 }
@@ -733,6 +760,9 @@ func (s *AppService) validateVolumes() (map[string]struct{}, error) {
 		seenVolumes[vol.Name] = struct{}{}
 		if !path.IsAbs(vol.Path) || path.Clean(vol.Path) != vol.Path {
 			return nil, fmt.Errorf("%w: service %q volume %q path must be absolute and normalized", ErrInvalidAppSpec, s.Name, vol.Name)
+		}
+		if err := ValidateMountDestination(vol.Path); err != nil {
+			return nil, fmt.Errorf("%w: service %q volume %q: %v", ErrInvalidAppSpec, s.Name, vol.Name, err)
 		}
 	}
 	return seenVolumes, nil
@@ -1064,10 +1094,31 @@ func (n AppSharedNetwork) validate(s AppSpec) error {
 			return fmt.Errorf("%w: shared network %q references unknown service %q", ErrInvalidAppSpec, n.Network, name)
 		}
 	}
+	return n.validateAliases(s)
+}
+
+// validateAliases checks the declared aliases of one membership.
+func (n AppSharedNetwork) validateAliases(s AppSpec) error {
+	if len(n.Aliases) > 0 && len(n.Services) > 1 {
+		return fmt.Errorf("%w: shared network %q aliases need a membership with one service, got %d", ErrInvalidAppSpec, n.Network, len(n.Services))
+	}
+	seen := map[string]struct{}{}
 	for _, alias := range n.Aliases {
 		if !dnsLabelPattern.MatchString(alias) {
 			return fmt.Errorf("%w: shared network %q alias %q must be a DNS label", ErrInvalidAppSpec, n.Network, alias)
 		}
+		if strings.Contains(alias, "--") {
+			return fmt.Errorf("%w: shared network %q alias %q must not contain -- (reserved for generated names)", ErrInvalidAppSpec, n.Network, alias)
+		}
+		if slices.ContainsFunc(s.Services, func(svc AppService) bool {
+			return svc.Name == alias && !slices.Contains(n.Services, svc.Name)
+		}) {
+			return fmt.Errorf("%w: shared network %q alias %q is the name of another service", ErrInvalidAppSpec, n.Network, alias)
+		}
+		if _, ok := seen[alias]; ok {
+			return fmt.Errorf("%w: shared network %q duplicate alias %q", ErrInvalidAppSpec, n.Network, alias)
+		}
+		seen[alias] = struct{}{}
 	}
 	return nil
 }

@@ -90,7 +90,7 @@ In your project: Settings > CI/CD > Variables
 
 #### 3. Create Pipeline
 
-Create `.gitlab-ci.yml`:
+Create `.gitlab-ci.yml`. `gordon images push` reads `GORDON_TOKEN` from the environment, so the token stays out of the process list:
 
 ```yaml
 deploy:
@@ -105,7 +105,6 @@ deploy:
   script:
     - gordon images push --build
         --remote "$GORDON_REMOTE"
-        --token "$GORDON_TOKEN"
 
   only:
     - tags
@@ -133,7 +132,6 @@ deploy:
   script:
     - gordon images push --build
         --remote "$GORDON_REMOTE"
-        --token "$GORDON_TOKEN"
 
   rules:
     - if: $CI_COMMIT_TAG
@@ -156,7 +154,6 @@ deploy:
   script:
     - gordon images push --build
         --remote "$GORDON_REMOTE"
-        --token "$GORDON_TOKEN"
 
   rules:
     - if: $CI_COMMIT_BRANCH == "main"
@@ -177,7 +174,6 @@ deploy:
   script:
     - gordon images push --build
         --remote "$GORDON_REMOTE"
-        --token "$GORDON_TOKEN"
 
   when: manual
 ```
@@ -197,7 +193,6 @@ deploy:
   script:
     - gordon images push --build
         --remote "$GORDON_REMOTE"
-        --token "$GORDON_TOKEN"
         --build-arg NODE_ENV=production
         --build-arg API_URL=https://api.example.com
 

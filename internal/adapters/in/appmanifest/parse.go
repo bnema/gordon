@@ -6,7 +6,6 @@
 package appmanifest
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"maps"
@@ -175,13 +174,23 @@ type rawSharedNetwork struct {
 // Parse decodes manifest TOML bytes into a validated, normalized AppSpec.
 // sourceName is used for mismatch warnings only; the name field is authoritative.
 func Parse(data []byte, sourceName string) (domain.AppSpec, []string, error) {
+	// The library's strict mode copies the source line for every unknown field,
+	// which costs far more memory than the manifest itself. Unknown fields are
+	// checked separately instead.
 	var raw rawManifest
-	decoder := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields()
-	if err := decoder.Decode(&raw); err != nil {
-		if hint := legacyKeyedSchemaHint(data); hint != "" {
-			return domain.AppSpec{}, nil, fmt.Errorf("%w: %s", domain.ErrInvalidAppSpec, hint)
-		}
-		return domain.AppSpec{}, nil, fmt.Errorf("%w: %s", domain.ErrInvalidAppSpec, formatDecodeError(err))
+	decodeErr := toml.Unmarshal(data, &raw)
+	var doc map[string]any
+	if err := toml.Unmarshal(data, &doc); err != nil {
+		return domain.AppSpec{}, nil, fmt.Errorf("%w: %w", domain.ErrInvalidAppSpec, err)
+	}
+	if hint := legacyKeyedSchemaHint(doc); hint != "" {
+		return domain.AppSpec{}, nil, fmt.Errorf("%w: %s", domain.ErrInvalidAppSpec, hint)
+	}
+	if decodeErr != nil {
+		return domain.AppSpec{}, nil, fmt.Errorf("%w: %w", domain.ErrInvalidAppSpec, decodeErr)
+	}
+	if err := checkUnknownFields(doc); err != nil {
+		return domain.AppSpec{}, nil, fmt.Errorf("%w: %w", domain.ErrInvalidAppSpec, err)
 	}
 	spec, err := toDomain(raw)
 	if err != nil {
@@ -197,33 +206,10 @@ func Parse(data []byte, sourceName string) (domain.AppSpec, []string, error) {
 	return spec, warnings, nil
 }
 
-func formatDecodeError(err error) string {
-	var strictErr *toml.StrictMissingError
-	if !errors.As(err, &strictErr) {
-		return err.Error()
-	}
-	unknown := make([]string, 0, len(strictErr.Errors))
-	for i := range strictErr.Errors {
-		key := strictErr.Errors[i].Key()
-		if len(key) > 0 {
-			unknown = append(unknown, strings.Join(key, "."))
-		}
-	}
-	if len(unknown) == 0 {
-		return strictErr.Error()
-	}
-	return "unknown TOML fields or tables: " + strings.Join(unknown, ", ")
-}
-
 // legacyKeyedSchemaHint recognizes the retired array-of-tables app shapes
 // ([[service]] and [[services]]) and returns a stable, actionable
-// diagnostic. It inspects the loosely decoded document rather than
-// matching go-toml error wording, which is not a stable contract.
-func legacyKeyedSchemaHint(data []byte) string {
-	var doc map[string]any
-	if err := toml.Unmarshal(data, &doc); err != nil {
-		return ""
-	}
+// diagnostic.
+func legacyKeyedSchemaHint(doc map[string]any) string {
 	const fix = "array-of-tables is a retired app shape; use one [services.<name>] table per service (keyed schema), e.g. [services.web]"
 	switch {
 	case isArrayTable(doc["service"]):
@@ -422,7 +408,7 @@ func toDomainSecrets(service string, raw map[string]any) (map[string]string, []s
 	for _, key := range slices.Sorted(maps.Keys(raw)) {
 		name, asFile, err := toDomainSecret(raw[key])
 		if err != nil {
-			return nil, nil, fmt.Errorf("%w: service %q secret %q: %s", domain.ErrInvalidAppSpec, service, key, err)
+			return nil, nil, fmt.Errorf("%w: service %q secret %q: %s", domain.ErrInvalidAppSpec, boundFieldName(service), boundFieldName(key), err)
 		}
 		secrets[key] = name
 		if asFile {
@@ -448,7 +434,7 @@ func toDomainSecret(value any) (string, bool, error) {
 func toDomainSecretTable(table map[string]any) (string, bool, error) {
 	for _, key := range slices.Sorted(maps.Keys(table)) {
 		if key != "name" && key != "as" {
-			return "", false, fmt.Errorf("unknown key %q (allowed: name, as)", key)
+			return "", false, fmt.Errorf("unknown key %q (allowed: name, as)", boundFieldName(key))
 		}
 	}
 	name, ok := table["name"].(string)

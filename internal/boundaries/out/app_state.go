@@ -20,7 +20,10 @@ type AppState interface {
 	Close() error
 
 	// Recover completes committed-but-unmaterialized apply intents
-	// before any new mutation is accepted (recovery-before-mutation).
+	// before any new mutation is accepted (recovery-before-mutation). An app
+	// with a corrupt record is logged and left untouched; the others are
+	// recovered. New operations on that app then fail with
+	// ErrAppStateCorrupt.
 	Recover(ctx context.Context) error
 
 	// LoadRecoveryInhibitions returns every durable recovery-inhibition
@@ -54,9 +57,42 @@ type AppState interface {
 	// verified withdrawal; same-app claims never self-conflict.
 	RegisterBackendBinds(ctx context.Context, binds []domain.AppListenerReservation) error
 
-	// ReleaseBackendBinds drops Gordon-generated loopback claims for one
-	// retired container. Unknown claims are ignored.
+	// ReplaceBackendBinds makes live the only trusted backend binds: in one
+	// transaction it replaces every Gordon-generated claim and every bind
+	// recorded in ACTIVE. A service absent from live keeps no bind. Ports
+	// claimed twice in live are dropped for both services. Only boot recovery
+	// calls it, before anything is published. An app with a corrupt record
+	// keeps its public reservations as they are; its binds are still replaced
+	// when ACTIVE can be read.
+	ReplaceBackendBinds(ctx context.Context, live []domain.AppBackendBinds) error
+
+	// ReleaseBackendBinds drops the Gordon-generated loopback claims of one
+	// container that no longer holds them, and the binds ACTIVE records for
+	// that container. Unknown claims are ignored.
 	ReleaseBackendBinds(ctx context.Context, app, containerID string) error
+
+	// ReleaseBackendClaim drops one Gordon-generated loopback claim and, in
+	// the same transaction, the bind ACTIVE records for its container,
+	// protocol and host port. A claim no longer recorded changes nothing.
+	// Other claims and binds of the container stay.
+	ReleaseBackendClaim(ctx context.Context, claim domain.AppListenerReservation) error
+
+	// ClearServiceBinds drops the backend binds ACTIVE records for one
+	// service and changes nothing else: reservations and claims stay. It
+	// reads no other record, so traffic of an app with an unreadable one can
+	// still be withdrawn. A service without binds is not an error.
+	ClearServiceBinds(ctx context.Context, app, service string) error
+
+	// SetServiceBinds records the backend binds of one service in ACTIVE, only
+	// while ACTIVE names that container and effective revision; otherwise it
+	// fails with ErrAppStateConflict. Like ClearServiceBinds it changes nothing
+	// else, so an app with an unreadable record can stay routed. Claims are
+	// registered separately, before.
+	SetServiceBinds(ctx context.Context, app, service, containerID, revision string, tcp, udp map[int]int) error
+
+	// CheckReadable fails with ErrAppStateCorrupt when a record that new
+	// work on the app depends on cannot be decoded. An unknown app passes.
+	CheckReadable(ctx context.Context, app string) error
 
 	// ListApps returns normalized names of apps with any state.
 	ListApps(ctx context.Context) ([]string, error)
@@ -84,13 +120,12 @@ type AppState interface {
 	// SaveOwnership persists the ownership record.
 	SaveOwnership(ctx context.Context, ownership domain.AppOwnership) error
 
-	// AcceptApply durably accepts one apply intent: it stages the full
-	// candidate, commits it (the single atomic commit point), and
-	// materializes the revision, desired pointer, and reservation
-	// checkpoint. Each step is its own transaction, so a crash after the
-	// commit is finished by Recover and a staged orphan is swept by GC.
-	// A garbage-collection failure after materialization is logged and
-	// does not fail the accepted apply.
+	// AcceptApply durably accepts one apply intent in one transaction: the
+	// revision, desired pointer, and reservation checkpoint are written
+	// together or not at all. That transaction checks the claims against
+	// the checkpoint it reads and fails with ErrAppReservationConflict when
+	// another app holds one. A garbage-collection failure afterwards is
+	// logged and does not fail the accepted apply.
 	AcceptApply(ctx context.Context, intent domain.AppApplyIntent) error
 
 	// AcceptSetImage atomically checks the request key, desired revision and
@@ -153,6 +188,9 @@ type AppCatalogReader interface {
 // before mutation, conflict inputs, and one durable accept.
 type AppApplyStore interface {
 	Recover(ctx context.Context) error
+	// CheckReadable fails with ErrAppStateCorrupt when a record that new
+	// work on the app depends on cannot be decoded.
+	CheckReadable(ctx context.Context, app string) error
 	LoadCheckpoint(ctx context.Context) (domain.AppStoreCheckpoint, error)
 	LoadDesired(ctx context.Context, app string) (domain.AppDesiredRevision, bool, error)
 	LoadActive(ctx context.Context, app string) (domain.AppActive, bool, error)

@@ -196,6 +196,30 @@ func TestCAInstallRejectsRemote(t *testing.T) {
 	}
 }
 
+// Go's PEM decoder skips blocks other TLS libraries accept. The exported file
+// must hold only the certificate whose fingerprint the user verifies.
+func TestCARemoteNeverExportsUnparsedPEM(t *testing.T) {
+	goodPEM, fp := testCertPEM(t, true)
+	second := testRootPEM(t)
+	dashed := strings.Replace(second, "-----END", "-\n-----END", 1)
+	firstLine := strings.Index(second, "\n") + 65
+	verticalTab := second[:firstLine] + "\v" + second[firstLine:]
+	for name, extra := range map[string]string{"dash line": dashed, "vertical tab": verticalTab, "text": "trailing text\n"} {
+		t.Run(name, func(t *testing.T) {
+			cp := mocks.NewMockControlPlane(t)
+			cp.EXPECT().GetCA(context.Background()).Return(&dto.CAResponse{RootPEM: goodPEM + extra, Fingerprint: fp}, nil).Once()
+			_, err := fetchRemoteCADetails(context.Background(), cp)
+			require.ErrorContains(t, err, "unexpected data")
+		})
+		t.Run(name+" before", func(t *testing.T) {
+			cp := mocks.NewMockControlPlane(t)
+			cp.EXPECT().GetCA(context.Background()).Return(&dto.CAResponse{RootPEM: extra + goodPEM, Fingerprint: fp}, nil).Once()
+			_, err := fetchRemoteCADetails(context.Background(), cp)
+			require.ErrorContains(t, err, "unexpected data")
+		})
+	}
+}
+
 func TestCARemoteRejectsInvalidRoot(t *testing.T) {
 	nonCAPEM, nonCAFP := testCertPEM(t, false)
 	goodPEM, _ := testCertPEM(t, true)

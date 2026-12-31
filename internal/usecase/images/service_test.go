@@ -209,6 +209,13 @@ type fakeManifestStorage struct {
 	deleteErr             error
 	modTimeErrs           map[string]error
 	getErrs               map[string]error
+	reads                 map[string]int
+	tagFiles              map[string][]string
+	tagFilesErr           error
+}
+
+func (f *fakeManifestStorage) ListTagFiles(name string) ([]string, error) {
+	return f.tagFiles[name], f.tagFilesErr
 }
 
 type fakeBlobStorage struct {
@@ -230,6 +237,7 @@ func newFakeManifestStorage() *fakeManifestStorage {
 		tagsByRepo: make(map[string][]string),
 		modTimes:   make(map[string]time.Time),
 		manifests:  make(map[string][]byte),
+		reads:      make(map[string]int),
 	}
 }
 
@@ -321,6 +329,7 @@ func (f *fakeManifestStorage) DeleteManifest(name, reference string) error {
 }
 
 func (f *fakeManifestStorage) GetManifest(name, reference string) ([]byte, string, error) {
+	f.reads[manifestRefKey(name, reference)]++
 	if err := f.getErrs[manifestRefKey(name, reference)]; err != nil {
 		return nil, "", err
 	}

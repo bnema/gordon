@@ -371,6 +371,11 @@ func (s *Service) runJob(ctx context.Context, target domain.DatabaseTarget, job 
 		done.Status = domain.BackupStatusFailed
 		done.CompletedAt = time.Now().UTC()
 		done.Error = err.Error()
+		done.Diagnostics = domain.CommandOutput(err)
+		if done.Diagnostics != "" {
+			s.log.Error().Str("app", target.App).Str("service", target.Service).Str("job_id", job.ID).
+				Str("output", done.Diagnostics).Msg("database backup command failed")
+		}
 	}
 	if s.metrics != nil {
 		s.metrics.RecordBackupRun(ctx, domain.BackupRunRecord{
@@ -401,7 +406,7 @@ func (s *Service) dumpTarget(ctx context.Context, target domain.DatabaseTarget, 
 		return job, err
 	}
 	if execResult.ExitCode != 0 {
-		return job, fmt.Errorf("pg_dump failed with exit code %d: %s", execResult.ExitCode, string(execResult.Stderr))
+		return job, domain.NewCommandOutputError(fmt.Sprintf("pg_dump failed with exit code %d", execResult.ExitCode), execResult.Stderr)
 	}
 
 	// The copy stream is read by the upload, so both share one deadline.

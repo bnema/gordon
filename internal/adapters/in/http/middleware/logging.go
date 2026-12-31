@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bnema/gordon/internal/adapters/dto"
+	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 )
 
 // ResponseWriter wraps http.ResponseWriter to capture status code and bytes written.
@@ -23,6 +24,7 @@ type ResponseWriter struct {
 	http.ResponseWriter
 	statusCode int
 	bytes      int
+	responded  bool
 }
 
 // NewResponseWriter creates a new wrapped response writer.
@@ -36,11 +38,13 @@ func NewResponseWriter(w http.ResponseWriter) *ResponseWriter {
 // WriteHeader captures the status code.
 func (rw *ResponseWriter) WriteHeader(code int) {
 	rw.statusCode = code
+	rw.responded = rw.responded || code >= http.StatusOK || code == http.StatusSwitchingProtocols
 	rw.ResponseWriter.WriteHeader(code)
 }
 
 // Write captures bytes written.
 func (rw *ResponseWriter) Write(b []byte) (int, error) {
+	rw.responded = true
 	n, err := rw.ResponseWriter.Write(b)
 	rw.bytes += n
 	return n, err
@@ -49,6 +53,24 @@ func (rw *ResponseWriter) Write(b []byte) (int, error) {
 // StatusCode returns the captured status code.
 func (rw *ResponseWriter) StatusCode() int {
 	return rw.statusCode
+}
+
+// statusNoResponse is logged when a handler aborted the connection before it
+// sent any response. It is never sent to a client.
+const statusNoResponse = 499
+
+// loggedStatus returns the status to log for a handler that ended with the
+// given panic value, or nil. PanicRecovery answers 500 to any panic other than
+// an abort.
+func (rw *ResponseWriter) loggedStatus(panicked any) int {
+	switch {
+	case panicked == nil || rw.responded:
+		return rw.statusCode
+	case isAbortHandlerPanic(panicked):
+		return statusNoResponse
+	default:
+		return http.StatusInternalServerError
+	}
 }
 
 // BytesWritten returns the number of bytes written.
@@ -68,12 +90,26 @@ func (rw *ResponseWriter) Unwrap() http.ResponseWriter {
 	return rw.ResponseWriter
 }
 
-// ensureRequestID returns the X-Request-ID from the request if present, or generates
-// a new one. It sets X-Request-ID on both the request and response headers and returns
+const maxRequestIDBytes = 128
+
+func validRequestID(id string) bool {
+	if id == "" || len(id) > maxRequestIDBytes {
+		return false
+	}
+	for i := range len(id) {
+		if id[i] <= ' ' || id[i] > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+// ensureRequestID returns the X-Request-ID from the request if it is short
+// printable text, or generates a new one. It sets X-Request-ID on both the request and response headers and returns
 // the ID along with the (potentially updated) request.
 func ensureRequestID(w http.ResponseWriter, r *http.Request) (string, *http.Request) {
 	requestID := r.Header.Get("X-Request-ID")
-	if requestID == "" {
+	if !validRequestID(requestID) {
 		requestID = generateRequestID()
 		r.Header.Set("X-Request-ID", requestID)
 	}
@@ -118,31 +154,37 @@ func RequestLogger(log zerowrap.Logger, trustedNets ...[]*net.IPNet) func(http.H
 			ctx := zerowrap.WithCtx(r.Context(), reqLog)
 			r = r.WithContext(ctx)
 
-			// Call the next handler
+			// A handler that aborts the connection panics. That request must be
+			// logged too, and the panic must continue.
+			defer func() {
+				panicked := recover()
+				logRequest(reqLog, r, rw, requestID, clientIP, rw.loggedStatus(panicked), time.Since(start))
+				if panicked != nil {
+					panic(panicked)
+				}
+			}()
 			next.ServeHTTP(rw, r)
-
-			// Calculate duration
-			duration := time.Since(start)
-
-			// Log the request (use reqLog to include trace_id/span_id)
-			reqLog.Info().
-				Str(zerowrap.FieldLayer, "adapter").
-				Str(zerowrap.FieldAdapter, "http").
-				Str("request_id", requestID).
-				Str(zerowrap.FieldMethod, r.Method).
-				Str(zerowrap.FieldPath, r.URL.Path).
-				Str("query", sanitizeLoggedQuery(r.URL.RawQuery)).
-				Str(zerowrap.FieldHost, r.Host).
-				Str("user_agent", r.UserAgent()).
-				Str("referer", sanitizeLoggedReferer(r.Referer())).
-				Str(zerowrap.FieldClientIP, clientIP).
-				Int(zerowrap.FieldStatus, rw.StatusCode()).
-				Int("bytes", rw.BytesWritten()).
-				Dur(zerowrap.FieldDuration, duration).
-				Str("proto", r.Proto).
-				Msg("HTTP request")
 		})
 	}
+}
+
+func logRequest(log zerowrap.Logger, r *http.Request, rw *ResponseWriter, requestID, clientIP string, status int, duration time.Duration) {
+	log.Info().
+		Str(zerowrap.FieldLayer, "adapter").
+		Str(zerowrap.FieldAdapter, "http").
+		Str("request_id", requestID).
+		Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+		Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
+		Str("query", httphelper.LogValue(sanitizeLoggedQuery(r.URL.RawQuery))).
+		Str(zerowrap.FieldHost, httphelper.LogValue(r.Host)).
+		Str("user_agent", httphelper.LogValue(r.UserAgent())).
+		Str("referer", httphelper.LogValue(sanitizeLoggedReferer(r.Referer()))).
+		Str(zerowrap.FieldClientIP, clientIP).
+		Int(zerowrap.FieldStatus, status).
+		Int("bytes", rw.BytesWritten()).
+		Dur(zerowrap.FieldDuration, duration).
+		Str("proto", r.Proto).
+		Msg("HTTP request")
 }
 
 // fallbackCounter ensures uniqueness when crypto/rand is unavailable.
@@ -171,10 +213,10 @@ func PanicRecovery(log zerowrap.Logger) func(http.Handler) http.Handler {
 					log.Error().
 						Str(zerowrap.FieldLayer, "adapter").
 						Str(zerowrap.FieldAdapter, "http").
-						Interface("panic", err).
-						Str(zerowrap.FieldMethod, r.Method).
-						Str(zerowrap.FieldPath, r.URL.Path).
-						Str(zerowrap.FieldHost, r.Host).
+						Str("panic", httphelper.LogValue(fmt.Sprint(err))).
+						Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+						Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
+						Str(zerowrap.FieldHost, httphelper.LogValue(r.Host)).
 						Msg("panic recovered")
 
 					w.Header().Set("Content-Type", "application/json")

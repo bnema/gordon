@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	gordonhttp "github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	"github.com/bnema/gordon/internal/boundaries/in"
 	inmocks "github.com/bnema/gordon/internal/boundaries/in/mocks"
 	"github.com/bnema/gordon/internal/domain"
@@ -24,52 +25,40 @@ func testLogger() zerowrap.Logger {
 	return zerowrap.Default()
 }
 
-func TestHandler_ConcurrentConnectionLimit_503WhenFull(t *testing.T) {
+// The registry domain is answered in-process, so its handlers see the real
+// peer and TLS state instead of a loopback connection from Gordon itself.
+func TestHandler_ServesRegistryDomainInProcess(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
-
-	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{
-		MaxConcurrentConns: 1,
-	})
-
-	handler := NewHandler(proxySvc, nil, testLogger())
-
-	// Simulate an in-flight connection.
-	handler.activeConns.Add(1)
-	defer handler.activeConns.Add(-1)
-
-	req := httptest.NewRequest(http.MethodGet, "http://example.com/test", nil)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
-}
-
-func TestHandler_RoutesToRegistry(t *testing.T) {
-	proxySvc := inmocks.NewMockProxyService(t)
-
-	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{
-		RegistryPort: 5000,
-	})
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
+	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("registry.example.com").Return(true)
 	proxySvc.EXPECT().TrackRegistryRequest().Return()
 	proxySvc.EXPECT().ReleaseRegistryRequest().Return()
 
-	handler := NewHandler(proxySvc, nil, testLogger()).WithRegistryForwarding(true)
+	registry := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "203.0.113.10:4242", r.RemoteAddr)
+		host, public := gordonhttp.PublicEdgeHost(r)
+		assert.True(t, public)
+		assert.Equal(t, "registry.example.com", host)
+		w.WriteHeader(http.StatusTeapot)
+	})
+	handler := NewHandler(proxySvc, nil, testLogger()).WithRegistryHandler(registry)
 
 	req := httptest.NewRequest(http.MethodGet, "http://registry.example.com/v2/", nil)
-	req.Host = "registry.example.com"
+	req.RemoteAddr = "203.0.113.10:4242"
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 
-	assert.True(t, w.Code == http.StatusBadGateway || w.Code == http.StatusServiceUnavailable)
+	assert.Equal(t, http.StatusTeapot, w.Code)
 }
 
-// TestHandler_DeniesRegistryForwardingWhenAuthDisabled proves a public
+// TestHandler_DeniesRegistryDomainWhenAuthDisabled proves a public
 // registry-domain request cannot reach the internal registry unless
-// forwarding was explicitly enabled (auth on).
-func TestHandler_DeniesRegistryForwardingWhenAuthDisabled(t *testing.T) {
+// a registry handler was wired (auth on).
+func TestHandler_DeniesRegistryDomainWhenAuthDisabled(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
-	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{RegistryPort: 5000})
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
+	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("registry.example.com").Return(true)
 
 	handler := NewHandler(proxySvc, nil, testLogger())
@@ -90,7 +79,8 @@ func TestHandler_CIHostServedInProcess(t *testing.T) {
 	for _, host := range []string{"ci.example.com", "CI.example.com:443", "ci.example.com."} {
 		t.Run(host, func(t *testing.T) {
 			proxySvc := inmocks.NewMockProxyService(t)
-			proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{RegistryPort: 5000})
+			proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
+			proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 			proxySvc.EXPECT().IsCIDomain("ci.example.com").Return(true)
 
 			var gotHost string
@@ -98,7 +88,7 @@ func TestHandler_CIHostServedInProcess(t *testing.T) {
 				gotHost = r.Host
 				w.WriteHeader(http.StatusTeapot)
 			})
-			handler := NewHandler(proxySvc, nil, testLogger()).WithRegistryForwarding(true).WithCIHandler(ci)
+			handler := NewHandler(proxySvc, nil, testLogger()).WithRegistryHandler(http.NotFoundHandler()).WithCIHandler(ci)
 
 			req := httptest.NewRequest(http.MethodGet, "http://ci.example.com/v2/", nil)
 			req.Host = host
@@ -122,6 +112,7 @@ func TestHandler_NonCIHostsNeverReachCIRouter(t *testing.T) {
 	})
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsCIDomain("registry.example.com").Return(false)
 	proxySvc.EXPECT().IsRegistryDomain("registry.example.com").Return(true)
@@ -153,6 +144,7 @@ func TestHandler_NormalizesRequestHostForLookup(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			proxySvc := inmocks.NewMockProxyService(t)
+			proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 			proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 			proxySvc.EXPECT().IsRegistryDomain(tt.wantHost).Return(false)
 			proxySvc.EXPECT().GetTarget(mock.Anything, tt.wantHost).Return(nil, domain.ErrNoTargetAvailable)
@@ -174,6 +166,7 @@ func TestHandler_NormalizesRequestHostForLookup(t *testing.T) {
 
 func TestHandler_RejectsInvalidRequestHost(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 
 	handler := NewHandler(proxySvc, nil, testLogger())
@@ -193,6 +186,7 @@ func TestHandler_RejectsInvalidRequestHost(t *testing.T) {
 
 func TestHandler_Returns404WhenNoTarget(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("unknown.example.com").Return(false)
@@ -216,6 +210,7 @@ func TestHandler_ProxiesToTarget(t *testing.T) {
 	defer backend.Close()
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("app.example.com").Return(false)
@@ -251,6 +246,7 @@ func TestHandler_ReadsMaxBodySizeConfig(t *testing.T) {
 	defer backend.Close()
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{
@@ -279,6 +275,7 @@ func TestHandler_ReadsMaxBodySizeConfig(t *testing.T) {
 
 func TestHandler_UpdatedConfigReflected(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{
 		MaxConcurrentConns: 0,
@@ -315,6 +312,7 @@ func TestHandler_NoConcurrencyLimitWhenZero(t *testing.T) {
 	defer backend.Close()
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{
@@ -353,6 +351,7 @@ func TestHandler_TargetErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := inmocks.NewMockProxyService(t)
+			svc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 			svc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 			svc.EXPECT().IsRegistryDomain("example.com").Return(false)
 			svc.EXPECT().GetTarget(mock.Anything, "example.com").Return(nil, fmt.Errorf("wrapped: %w", tc.err))

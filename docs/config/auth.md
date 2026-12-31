@@ -67,9 +67,14 @@ docker login -u ci-bot -p <token> registry.mydomain.com
 Store a token for remote CLI access:
 
 ```bash
-gordon auth login --token <token>
+# Paste the token, press Enter, then Ctrl-D
+mkdir -p ~/.config/gordon
+install -m 600 /dev/null ~/.config/gordon/token
+cat > ~/.config/gordon/token
+
+gordon auth login --token-file ~/.config/gordon/token
 # or
-gordon remotes set-token prod <token>
+gordon remotes set-token prod --token-file ~/.config/gordon/token
 ```
 
 ## Token Scopes
@@ -142,7 +147,7 @@ gordon auth token generate --subject temp --expiry 30d
 Authentication is enabled by default. If you set `auth.enabled=false`, Gordon switches to local-only mode:
 
 - `/admin/*` endpoints are not registered on the TCP listener.
-- `/v2/*` registry endpoints are restricted to loopback (`127.0.0.1` / `::1`).
+- `/v2/*` registry endpoints accept only loopback connections (`127.0.0.1` / `::1`) with the internal credentials of this instance. Run `gordon auth internal` to show them, then `docker login localhost:5000`. They change at each start.
 - Remote registry and remote admin access are disabled.
 
 Local `gordon apps` commands keep working through an owner-only administration socket:
@@ -158,7 +163,7 @@ Use this only when Gordon is intended for local machine usage.
 
 ## Internal Registry Auth
 
-Gordon generates internal credentials when auth is enabled. These are used for loopback pulls during deploys and are regenerated on each restart.
+Gordon generates internal credentials at each start. These are used for loopback pulls during deploys and are regenerated on each restart.
 
 Gordon also generates a separate service token for its own registry-domain pulls. This token is managed internally and is not exposed via configuration or CLI.
 
@@ -201,7 +206,8 @@ on connection. Enable private network access only for a provider you control.
 
 Tokens must use RS256 or ES256 and contain `sub`, `iat`, and `exp`;
 `nbf`, when present, is checked. A `kid` is required with multiple keys.
-Keys are cached for 1 hour. Before an issuer's first successful fetch, failed
+Keys are cached for 1 hour; after that, the next request waits for a refresh
+before Gordon trusts them again. Before an issuer's first successful fetch, failed
 attempts back off for 2 seconds, doubling up to 60 seconds; requests trigger
 retries and concurrent requests share one fetch. A changed issuer policy resets
 this state on reload. After success, at most one fetch per issuer per minute

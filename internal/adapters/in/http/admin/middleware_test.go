@@ -25,7 +25,8 @@ func TestAuthMiddleware_GlobalRateLimitHit(t *testing.T) {
 	globalLimiter := outmocks.NewMockRateLimiter(t)
 	ipLimiter := outmocks.NewMockRateLimiter(t)
 
-	// Global limiter returns false (rate limited)
+	// The client is within its own limit, the shared one is exhausted
+	ipLimiter.EXPECT().Allow(context.Background(), "ip:192.0.2.1").Return(true)
 	globalLimiter.EXPECT().Allow(context.Background(), "global").Return(false)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -50,8 +51,8 @@ func TestAuthMiddleware_PerIPRateLimitHit(t *testing.T) {
 	globalLimiter := outmocks.NewMockRateLimiter(t)
 	ipLimiter := outmocks.NewMockRateLimiter(t)
 
-	// Global limiter allows, per-IP limiter denies
-	globalLimiter.EXPECT().Allow(context.Background(), "global").Return(true)
+	// The per-IP limiter denies first: a refused client must not spend the
+	// global budget the other clients need (no global expectation).
 	ipLimiter.EXPECT().Allow(context.Background(), "ip:192.168.1.100").Return(false)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

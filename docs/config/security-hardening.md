@@ -15,6 +15,8 @@ max_blob_size = "1GB"
 - `max_blob_chunk_size` limits a single upload chunk.
 - `max_blob_size` limits the cumulative blob/layer upload size.
 - Exceeding either limit returns an OCI-compatible size error and the failed upload is cleaned up.
+- At most 100 unfinished uploads per repository and 1000 in total are kept. Further uploads get `429` until one finishes or is canceled. An unfinished upload becomes eligible for cleanup after 24 hours without activity. Capacity returns once cleanup removes it.
+- Only Docker and OCI image manifests and indexes are accepted. Repository path components `manifests` and `tags.json` (after the first component) and tags ending in `.contenttype` are reserved.
 
 ## Admin logs permission
 
@@ -25,7 +27,7 @@ gordon auth token generate --subject ops --scopes "admin:logs:read" --expiry 30d
 ```
 
 - `/admin/logs`, app failure diagnostics, and deploy failure logs require `admin:logs:read`.
-- `admin:status:read` does not grant log access.
+- `admin:status:read` does not grant log access. A failed backup shows it a stable error; the output of the backup command is a separate, redacted `diagnostics` field that also requires `admin:logs:read`.
 - Operation errors returned to `admin:apps:read` callers are stable and log-free. Application diagnostics are a separate field, redacted of the affected service's resolved secret values before storage, and returned only to callers holding `admin:logs:read`. If a declared secret cannot be resolved for redaction, Gordon drops the diagnostics instead of storing unredacted output. Mutation responses never include application output.
 - Process and container log sources remain operator-owned data. Gordon redacts common credential patterns when serving logs through its API, but this is defense in depth rather than proof that arbitrary application output is secret-free. Restrict filesystem, journal, runtime, backup, and `admin:logs:read` access accordingly.
 
@@ -201,6 +203,8 @@ enabled = true
 internal = true
 ```
 
+Networks that already exist keep their egress. See [Network Isolation](./network-isolation.md#enabling-internal-networks) before enabling this on an installation with running apps.
+
 `internal = false` remains the compatibility default because some applications need direct egress during startup.
 
 Every app container joins an incarnation-owned private network derived from the app's internal UUID; shared memberships come only from explicit `[[network.shared]]` declarations, and memory/CPU/PID limits apply on every create and recovery path.
@@ -236,7 +240,9 @@ security_profile = "compat" # or "strict"
 - `compat` preserves broad image compatibility while retaining `no-new-privileges` and default capability restrictions.
 - `strict` enables a read-only root filesystem, drops all capabilities, and only adds `NET_BIND_SERVICE`.
 
-Use `strict` for images designed to write only to mounted volumes and run without extra Linux capabilities.
+Use `strict` for images designed to write only to mounted volumes and run without extra Linux capabilities. [Administrative capability grants](./apps.md) are added on top. Any other value stops Gordon at startup.
+
+Profile and installation limit changes need a restart of Gordon and apply to each app on its next `gordon apps deploy`, which replaces containers created with other settings. An in-place restart keeps the existing container.
 
 ## Runtime guard
 

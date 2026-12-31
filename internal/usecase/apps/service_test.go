@@ -33,6 +33,7 @@ func testSpec(name string) domain.AppSpec {
 // applySuccess wires a full accept path on the store mock.
 func applySuccess(store *outmocks.MockAppState, spec domain.AppSpec) {
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, spec.Name).Return(domain.AppDesiredRevision{}, false, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, spec.Name).Return(domain.AppActive{}, false, nil).Once()
@@ -98,6 +99,7 @@ func TestApply_DryRunFollowsPublishedImagePolicy(t *testing.T) {
 	digest := "@sha256:" + strings.Repeat("a", 64)
 	store := outmocks.NewMockAppState(t)
 	store.EXPECT().Recover(mock.Anything).Return(nil)
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil)
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil)
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(domain.AppDesiredRevision{}, false, nil)
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{}, false, nil)
@@ -185,6 +187,7 @@ func TestApply_NoopIsIdempotent(t *testing.T) {
 	// Second apply with identical content is a no-op: no writes.
 	desired := domain.AppDesiredRevision{Revision: first.ResultingRevision, App: "blog", Spec: spec}
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(desired, true, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{}, false, nil).Once()
@@ -201,6 +204,7 @@ func TestApply_DryRunWritesNothing(t *testing.T) {
 	spec := testSpec("blog")
 
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(domain.AppDesiredRevision{}, false, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{}, false, nil).Once()
@@ -223,6 +227,7 @@ func TestApply_ImageOnlyDiffPreservesActiveNetworks(t *testing.T) {
 	spec.Services[0].Image = "img:2"
 
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	previousDesired := spec
 	previousDesired.Services = append([]domain.AppService(nil), spec.Services...)
@@ -252,6 +257,7 @@ func TestApply_RejectsCrossAppConflict(t *testing.T) {
 	other := testSpec("shop")
 	other.Services[0].HTTP[0].Host = "blog.example.com"
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{
 		Reservations: []domain.AppListenerReservation{{Proto: "http", Host: "blog.example.com", Service: "web", App: "blog"}},
 	}, nil).Once()
@@ -275,6 +281,7 @@ func TestApply_RejectsDuplicateClaimInCandidate(t *testing.T) {
 	spec.Services = append(spec.Services, dup)
 
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(domain.AppDesiredRevision{}, false, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{}, false, nil).Once()
@@ -304,6 +311,7 @@ func TestApply_RejectsOverlappingWildcardClaimInCandidate(t *testing.T) {
 	}
 
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, spec.Name).Return(domain.AppDesiredRevision{}, false, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, spec.Name).Return(domain.AppActive{}, false, nil).Once()
@@ -323,15 +331,31 @@ func TestApply_InvalidSpecFailsBeforeStore(t *testing.T) {
 	store.AssertNotCalled(t, "Recover", mock.Anything)
 }
 
+func installed(listeners map[string]domain.EntryPointListener) func() *domain.InstallationInterfaces {
+	interfaces := domain.NewInstallationInterfaces(listeners)
+	interfaces.OwnHost("ci.example.com", "server.ci_domain")
+	return func() *domain.InstallationInterfaces { return interfaces }
+}
+
+func TestApply_RejectsInstallationHostBeforeStore(t *testing.T) {
+	store := outmocks.NewMockAppState(t)
+	svc := apps.NewService(store, zerowrap.Default()).WithInstallation(installed(nil))
+	spec := testSpec("blog")
+	spec.Services[0].HTTP[0].Host = "ci.example.com"
+	_, _, err := svc.Apply(context.Background(), spec, []byte("m"), apps.ApplyOptions{DryRun: true})
+	require.ErrorIs(t, err, domain.ErrAppReservationConflict)
+	require.ErrorContains(t, err, "server.ci_domain")
+}
+
 // TestApply_RejectsPublishMismatchBeforeStore proves an L4 publish that does
 // not match the entrypoint listener is refused before any persistence or
 // workload effect, so the runtime can never widen a narrower declaration.
 func TestApply_RejectsPublishMismatchBeforeStore(t *testing.T) {
 	ctx := context.Background()
 	store := outmocks.NewMockAppState(t)
-	svc := apps.NewService(store, zerowrap.Default()).WithEntrypoints(map[string]domain.EntryPointListener{
+	svc := apps.NewService(store, zerowrap.Default()).WithInstallation(installed(map[string]domain.EntryPointListener{
 		"tcp": {Address: "0.0.0.0:25432", Protocol: domain.EntryPointProtocolTCP},
-	})
+	}))
 
 	spec := testSpec("game")
 	spec.Services[0].HTTP = nil
@@ -347,7 +371,7 @@ func TestApply_RejectsPublishMismatchBeforeStore(t *testing.T) {
 func TestApply_RejectsUnknownEntrypointBeforeStore(t *testing.T) {
 	ctx := context.Background()
 	store := outmocks.NewMockAppState(t)
-	svc := apps.NewService(store, zerowrap.Default()).WithEntrypoints(map[string]domain.EntryPointListener{})
+	svc := apps.NewService(store, zerowrap.Default()).WithInstallation(installed(map[string]domain.EntryPointListener{}))
 
 	spec := testSpec("game")
 	spec.Services[0].HTTP = nil
@@ -425,6 +449,7 @@ func TestApply_ImageOnlyDiffWithAppEnv(t *testing.T) {
 	spec.Services[0].Image = "img:2"
 
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(domain.AppDesiredRevision{Revision: "rev-1", App: "blog", Spec: previous}, true, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{
@@ -437,4 +462,20 @@ func TestApply_ImageOnlyDiffWithAppEnv(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, dry)
 	assert.Equal(t, []string{"service/web/image"}, dry.Diff.Changed)
+}
+
+// Stored revisions with two blocks for one network still deploy, but apply and
+// image change, which share ValidateSpec, must not create new ones.
+func TestApply_RejectsDuplicateNetworkBlocks(t *testing.T) {
+	store := outmocks.NewMockAppState(t)
+	svc := apps.NewService(store, zerowrap.Default())
+	spec := testSpec("blog")
+	block := domain.AppSharedNetwork{Network: "backend", Services: []string{"web"}}
+	spec.Networks = []domain.AppSharedNetwork{block, block}
+
+	_, _, err := svc.Apply(context.Background(), spec, []byte("manifest"), apps.ApplyOptions{})
+
+	require.ErrorIs(t, err, domain.ErrInvalidAppSpec)
+	assert.ErrorContains(t, err, `shared network "backend" is declared more than once`)
+	require.ErrorIs(t, svc.ValidateSpec(spec), domain.ErrInvalidAppSpec)
 }

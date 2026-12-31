@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,6 +20,8 @@ import (
 
 // Config holds the application configuration.
 type Config struct {
+	// candidate is set on a reloaded config until its values are published.
+	candidate *reloadCandidate
 	// Handover is parsed at startup for deployment and proxy wiring.
 	Handover         HandoverConfig          `mapstructure:"-"`
 	TrustedIssuers   []TrustedIssuerConfig   `mapstructure:"trusted_issuers"`
@@ -41,6 +44,8 @@ type Config struct {
 		MaxBlobSize           string   `mapstructure:"max_blob_size"`           // e.g., "1GB", "2GB"
 		MaxProxyResponseSize  string   `mapstructure:"max_proxy_response_size"` // e.g., "1GB", "0" for no limit
 		MaxConcurrentConns    int      `mapstructure:"max_concurrent_connections"`
+		MaxRequestsPerClient  int      `mapstructure:"max_concurrent_requests_per_client"`
+		MaxRequestsPerHost    int      `mapstructure:"max_concurrent_requests_per_host"`
 		RegistryAllowedIPs    []string `mapstructure:"registry_allowed_ips"`
 		ProxyAllowedIPs       []string `mapstructure:"proxy_allowed_ips"`
 		RegistryListenAddr    string   `mapstructure:"registry_listen_address"`
@@ -238,9 +243,12 @@ func initConfig(configPath string) (*viper.Viper, Config, error) {
 		return nil, Config{}, fmt.Errorf("failed to load config: %w", err)
 	}
 
+	if err := checkUnexpandedBackupDirs(v); err != nil {
+		return nil, Config{}, err
+	}
 	var cfg Config
-	if err := v.Unmarshal(&cfg); err != nil {
-		return nil, Config{}, fmt.Errorf("failed to unmarshal config: %w", err)
+	if err := decodeConfig(v, &cfg); err != nil {
+		return nil, Config{}, err
 	}
 	if err := validateEntrypointMigration(v, cfg); err != nil {
 		return nil, Config{}, err
@@ -249,6 +257,9 @@ func initConfig(configPath string) (*viper.Viper, Config, error) {
 		return nil, Config{}, err
 	}
 	if err := validateHTTPTimeouts(cfg); err != nil {
+		return nil, Config{}, err
+	}
+	if err := validateImagePrune(cfg); err != nil {
 		return nil, Config{}, err
 	}
 	handover, err := parseHandoverConfig(cfg)
@@ -270,6 +281,16 @@ func initConfig(configPath string) (*viper.Viper, Config, error) {
 		return nil, Config{}, err
 	}
 	return v, cfg, nil
+}
+
+// decodeConfig decodes v into cfg as consumers must see it. Startup and reload
+// use it, so that both compare and apply the same values. The paths are not
+// overridden in v, which would hide later edits of the file.
+func decodeConfig(v *viper.Viper, cfg *Config) error {
+	if err := v.Unmarshal(cfg); err != nil {
+		return fmt.Errorf("failed to unmarshal config: %w", err)
+	}
+	return expandConfigPaths(cfg)
 }
 
 // retiredAppConfigKeys are pre-v3 application keys removed with the
@@ -365,10 +386,12 @@ func resolveRuntimeConfig(value string) string {
 		return "/var/run/docker.sock"
 	}
 	// Explicit socket path — strip URI scheme if present.
-	if socketPath, ok := strings.CutPrefix(value, "unix://"); ok {
-		return socketPath
+	socketPath := strings.TrimPrefix(value, "unix://")
+	expanded, err := expandHome("server.runtime", socketPath)
+	if err != nil {
+		return socketPath // Connecting to it fails and names the path.
 	}
-	return value
+	return expanded
 }
 
 func resolveDataDir(dataDir string) string {
@@ -384,6 +407,25 @@ func resolveRegistryDomains(cfg Config) (string, []string) {
 		registryDomain = cfg.Server.GordonDomain
 	}
 	return registryDomain, append([]string{}, cfg.Server.LegacyRegistryDomains...)
+}
+
+// RedactParseError replaces a config parse error, whose text quotes the file and
+// so possibly a secret, by the file and the position of the fault. Any other
+// error is returned unchanged.
+func RedactParseError(err error, path string) error {
+	var parse viper.ConfigParseError
+	if !errors.As(err, &parse) {
+		return err
+	}
+	if path == "" {
+		path = "config file"
+	}
+	var at interface{ Position() (int, int) }
+	if errors.As(err, &at) {
+		line, column := at.Position()
+		return fmt.Errorf("%s: syntax error at line %d, column %d", path, line, column)
+	}
+	return fmt.Errorf("%s: syntax error", path)
 }
 
 // loadConfig loads configuration from file and sets defaults.
@@ -475,7 +517,9 @@ func loadConfig(v *viper.Viper, configPath string) error {
 	v.SetDefault("telemetry.logs", true)
 	v.SetDefault("telemetry.trace_sample_rate", 1.0)
 
-	v.SetDefault("server.max_concurrent_connections", -1) // -1 = use default (10000), 0 = no limit
+	v.SetDefault("server.max_concurrent_connections", -1)         // -1 = use default (10000), 0 = no limit
+	v.SetDefault("server.max_concurrent_requests_per_client", -1) // -1 = 5% of the total, at least 50, 0 = no limit
+	v.SetDefault("server.max_concurrent_requests_per_host", -1)   // -1 = 80% of the total, 0 = no limit
 	v.SetDefault("server.registry_allowed_ips", []string{})
 	v.SetDefault("server.proxy_allowed_ips", []string{})
 	v.SetDefault("server.registry_listen_address", "")
@@ -498,17 +542,31 @@ func loadConfig(v *viper.Viper, configPath string) error {
 	v.SetDefault("traffic.udp.drain_timeout", "30s")
 	v.SetDefault("traffic.tcp.max_connections", 0) // 0 = runtime default
 	v.SetDefault("traffic.udp.max_sessions", 0)    // 0 = runtime default
+	v.SetDefault("traffic.tcp.max_connections_per_source", 0)
+	v.SetDefault("traffic.udp.max_sessions_per_source", 0)
+	v.SetDefault("traffic.source_limit_exempt", []string{})
 
-	ConfigureViper(v, configPath)
+	if err := ConfigureViper(v, configPath); err != nil {
+		return err
+	}
 
 	if err := v.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
-			return fmt.Errorf("failed to read config file: %w", err)
+			return fmt.Errorf("failed to read config file: %w", RedactParseError(err, v.ConfigFileUsed()))
 		}
 	}
 
 	EnableEnvOverrides(v)
 
+	_, err := ApplyDataDir(v)
+	return err
+}
+
+// validateImagePrune rejects a negative retention, at startup and reload.
+func validateImagePrune(cfg Config) error {
+	if cfg.Images.Prune.KeepLast < 0 {
+		return fmt.Errorf("invalid images.prune.keep_last: must not be negative")
+	}
 	return nil
 }
 

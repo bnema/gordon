@@ -16,6 +16,8 @@ type BackupJob struct {
 	CompletedAt *time.Time `json:"completed_at,omitempty"`
 	SizeBytes   int64      `json:"size_bytes"`
 	Error       string     `json:"error,omitempty"`
+	// Diagnostics is command output, returned only with admin:logs:read.
+	Diagnostics string `json:"diagnostics,omitempty"`
 }
 
 // BackupsResponse is returned by backup listing endpoints.
@@ -56,6 +58,8 @@ type VolumeBackupJob struct {
 	SizeBytes         int64      `json:"size_bytes"`
 	ArtifactRef       string     `json:"artifact_ref,omitempty"`
 	Error             string     `json:"error,omitempty"`
+	// Diagnostics is command output, returned only with admin:logs:read.
+	Diagnostics string `json:"diagnostics,omitempty"`
 }
 
 // VolumeBackupsResponse is returned by volume backup listing endpoints.

@@ -68,9 +68,34 @@ func NewClient(baseURL string, opts ...ClientOption) *Client {
 		opt(c)
 	}
 
+	// Work on a copy: the client may be shared by the caller.
+	httpClient := *c.httpClient
+	c.httpClient = &httpClient
+	if c.httpClient.CheckRedirect == nil {
+		c.httpClient.CheckRedirect = sameOriginRedirect
+	}
 	c.applyTLSConfig()
 
 	return c
+}
+
+// ErrCrossOriginRedirect is returned when a server redirects an authenticated
+// request to another origin.
+var ErrCrossOriginRedirect = errors.New("refusing to follow a redirect to another origin")
+
+// sameOriginRedirect follows redirects only within the original scheme, host
+// and port, or from http to https on the same host. net/http would forward credentials to subdomains and to plain
+// HTTP on the same host, and replay request bodies such as secrets anywhere.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	from, to := via[0].URL, req.URL
+	upgrade := from.Scheme == "http" && to.Scheme == "https" && from.Hostname() == to.Hostname()
+	if !upgrade && (to.Scheme != from.Scheme || to.Host != from.Host) {
+		return fmt.Errorf("%w: %s://%s", ErrCrossOriginRedirect, req.URL.Scheme, req.URL.Host)
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
 }
 
 // WithToken sets the authentication token.
@@ -793,13 +818,18 @@ func (c *Client) GetHealth(ctx context.Context) (map[string]*RouteHealth, error)
 	return result.Health, nil
 }
 
-// Reload triggers a configuration reload.
-func (c *Client) Reload(ctx context.Context) error {
+// Reload triggers a configuration reload. It returns the changed config keys
+// that stay at their previous value until the server restarts.
+func (c *Client) Reload(ctx context.Context) ([]string, error) {
 	resp, err := c.requestWithRetry(ctx, http.MethodPost, "/reload", nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return parseResponse(resp, nil)
+	var result dto.ReloadResponse
+	if err := parseResponse(resp, &result); err != nil {
+		return nil, err
+	}
+	return result.RestartRequired, nil
 }
 
 // Config API

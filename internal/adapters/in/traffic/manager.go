@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -57,6 +59,9 @@ type Manager struct {
 	snapshot     atomic.Pointer[domain.TrafficGraph]
 	listeners    map[string]*entryPointRuntime
 	udpListeners map[string]*udpEntryPointRuntime
+	// retiring holds removed entrypoints that still drain, so that Shutdown
+	// applies its own deadline to them. Guarded by mu.
+	retiring map[stoppableRuntime]struct{}
 
 	lastReloadStatus string
 	lastReloadError  string
@@ -71,6 +76,7 @@ func NewManager() *Manager {
 		changed:          make(chan struct{}),
 		listeners:        map[string]*entryPointRuntime{},
 		udpListeners:     map[string]*udpEntryPointRuntime{},
+		retiring:         map[stoppableRuntime]struct{}{},
 		lastReloadStatus: reloadStatusOK,
 	}
 	manager.tlsHTTPServers.Store(tlsHTTPServers{})
@@ -126,33 +132,74 @@ func (m *Manager) Apply(ctx context.Context, graph *domain.TrafficGraph) error {
 	oldListeners, oldUDPListeners := m.listeners, m.udpListeners
 	m.commitGraph(&nextGraph, newListeners, newUDPListeners, createdListeners, createdUDPListeners, tcpUpdates, udpUpdates)
 	m.bindMu.Unlock()
+	// Registered before mu is released: a Shutdown from here on waits for them.
+	removedTCP, removedUDP := m.markRetiring(oldListeners, oldUDPListeners)
 	m.mu.Unlock()
 
 	tcpDrainTimeout := effectiveTCPOptions(snapshotTCPOptions(&nextGraph)).DrainTimeout
-	stoppedTCP := 0
-	for _, runtime := range oldListeners {
-		if tcpRuntimeRetained(newListeners, runtime) {
-			continue
-		}
-		stoppedTCP++
-		runtime.stop(ctx, tcpDrainTimeout)
+	for _, runtime := range removedTCP {
+		_ = runtime.listener.Close()
+		m.retire(ctx, runtime, tcpDrainTimeout)
 	}
 	udpDrainTimeout := effectiveUDPOptions(snapshotUDPOptions(&nextGraph)).DrainTimeout
-	stoppedUDP := 0
+	drainRetainedUDPSessions(oldUDPListeners, newUDPListeners, udpDrainTimeout)
+	for _, runtime := range removedUDP {
+		_ = runtime.packetConn.Close()
+		m.retire(ctx, runtime, udpDrainTimeout)
+	}
+	logAppliedTrafficGraph(ctx, newListeners, newUDPListeners, createdListeners, createdUDPListeners, len(removedTCP), len(removedUDP))
+	return nil
+}
+
+type stoppableRuntime interface {
+	stop(ctx context.Context, drainTimeout time.Duration)
+}
+
+// markRetiring records the entrypoints the committed graph no longer has and
+// returns them. The caller holds mu and must retire each of them.
+func (m *Manager) markRetiring(oldListeners map[string]*entryPointRuntime, oldUDPListeners map[string]*udpEntryPointRuntime) ([]*entryPointRuntime, []*udpEntryPointRuntime) {
+	var removed []*entryPointRuntime
+	for _, runtime := range oldListeners {
+		if !tcpRuntimeRetained(m.listeners, runtime) {
+			removed = append(removed, runtime)
+			m.retiring[runtime] = struct{}{}
+		}
+	}
+	var removedUDP []*udpEntryPointRuntime
 	for _, runtime := range oldUDPListeners {
-		if udpRuntimeRetained(newUDPListeners, runtime) {
-			if backend, ok := runtime.resolveUDPBackend(); ok {
-				runtime.drainSessionsNotMatchingAfter(backend, udpDrainTimeout)
-			} else {
-				runtime.drainSessionsAfter(udpDrainTimeout)
-			}
+		if !udpRuntimeRetained(m.udpListeners, runtime) {
+			removedUDP = append(removedUDP, runtime)
+			m.retiring[runtime] = struct{}{}
+		}
+	}
+	return removed, removedUDP
+}
+
+// drainRetainedUDPSessions ends the sessions that no longer match the backend
+// of an entrypoint that stayed.
+func drainRetainedUDPSessions(oldListeners, newListeners map[string]*udpEntryPointRuntime, drainTimeout time.Duration) {
+	for _, runtime := range oldListeners {
+		if !udpRuntimeRetained(newListeners, runtime) {
 			continue
 		}
-		stoppedUDP++
-		runtime.stop(ctx, udpDrainTimeout)
+		if backend, ok := runtime.resolveUDPBackend(); ok {
+			runtime.drainSessionsNotMatchingAfter(backend, drainTimeout)
+		} else {
+			runtime.drainSessionsAfter(drainTimeout)
+		}
 	}
-	logAppliedTrafficGraph(ctx, newListeners, newUDPListeners, createdListeners, createdUDPListeners, stoppedTCP, stoppedUDP)
-	return nil
+}
+
+// retire drains a removed entrypoint in the background: its clients must not
+// delay the reload that removed it. The caller has closed its socket and
+// marked it as retiring.
+func (m *Manager) retire(ctx context.Context, runtime stoppableRuntime, drainTimeout time.Duration) {
+	go func() {
+		runtime.stop(context.WithoutCancel(ctx), drainTimeout)
+		m.mu.Lock()
+		delete(m.retiring, runtime)
+		m.mu.Unlock()
+	}()
 }
 
 func tcpRuntimeRetained(listeners map[string]*entryPointRuntime, runtime *entryPointRuntime) bool {
@@ -208,6 +255,7 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	udpListeners := m.udpListeners
 	m.listeners = map[string]*entryPointRuntime{}
 	m.udpListeners = map[string]*udpEntryPointRuntime{}
+	retiring := slices.Collect(maps.Keys(m.retiring))
 	graph := m.snapshot.Load()
 	m.snapshot.Store(nil)
 	m.mu.Unlock()
@@ -232,6 +280,9 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	for _, runtime := range udpListeners {
 		_ = runtime.packetConn.Close()
 		wg.Go(func() { runtime.stop(ctx, udpDrainTimeout) })
+	}
+	for _, runtime := range retiring {
+		wg.Go(func() { runtime.stop(ctx, tcpDrainTimeout) })
 	}
 	wg.Wait()
 	trafficInfo(ctx).Int("tcp_listeners", len(listeners)).Int("udp_listeners", len(udpListeners)).Msg("traffic manager shut down")
@@ -628,6 +679,13 @@ func snapshotTCPOptions(graph *domain.TrafficGraph) domain.TCPOptions {
 	return graph.Options.TCP
 }
 
+func (m *Manager) sourceLimitExempt() []netip.Prefix {
+	if graph := m.snapshot.Load(); graph != nil {
+		return graph.Options.SourceLimitExempt
+	}
+	return nil
+}
+
 func snapshotUDPOptions(graph *domain.TrafficGraph) domain.UDPOptions {
 	if graph == nil {
 		return domain.UDPOptions{}
@@ -695,6 +753,8 @@ func defaultTCPOptions() domain.TCPOptions {
 		IdleTimeout:    5 * time.Minute,
 		DrainTimeout:   30 * time.Second,
 		MaxConnections: 1024,
+
+		MaxConnectionsPerSource: defaultMaxConnectionsPerSource,
 	}
 }
 
@@ -712,11 +772,14 @@ func effectiveTCPOptions(options domain.TCPOptions) domain.TCPOptions {
 	if options.MaxConnections <= 0 {
 		options.MaxConnections = defaults.MaxConnections
 	}
+	if options.MaxConnectionsPerSource <= 0 {
+		options.MaxConnectionsPerSource = defaults.MaxConnectionsPerSource
+	}
 	return options
 }
 
 func defaultUDPOptions() domain.UDPOptions {
-	return domain.UDPOptions{IdleTimeout: 30 * time.Second, DrainTimeout: 30 * time.Second, MaxSessions: 4096}
+	return domain.UDPOptions{IdleTimeout: 30 * time.Second, DrainTimeout: 30 * time.Second, MaxSessions: 4096, MaxSessionsPerSource: defaultMaxSessionsPerSource}
 }
 
 func effectiveUDPOptions(options domain.UDPOptions) domain.UDPOptions {
@@ -729,6 +792,9 @@ func effectiveUDPOptions(options domain.UDPOptions) domain.UDPOptions {
 	}
 	if options.MaxSessions <= 0 {
 		options.MaxSessions = defaults.MaxSessions
+	}
+	if options.MaxSessionsPerSource <= 0 {
+		options.MaxSessionsPerSource = defaults.MaxSessionsPerSource
 	}
 	return options
 }

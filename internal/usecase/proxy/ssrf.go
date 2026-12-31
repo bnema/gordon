@@ -4,62 +4,15 @@ package proxy
 import (
 	"fmt"
 	"net"
-	"sync"
 
 	"github.com/bnema/gordon/internal/domain"
 )
 
-// blockedCIDRStrings contains CIDR blocks that should never be proxied to.
-// This prevents SSRF attacks targeting internal services or cloud metadata endpoints.
-var blockedCIDRStrings = []string{
-	// IPv4 loopback
-	"127.0.0.0/8",
-	// IPv4 private networks (RFC 1918)
-	"10.0.0.0/8",
-	"172.16.0.0/12",
-	"192.168.0.0/16",
-	// IPv4 link-local (cloud metadata endpoints like AWS/GCP/Azure)
-	"169.254.0.0/16",
-	// IPv4 localhost alternative
-	"0.0.0.0/8",
-	// IPv6 loopback
-	"::1/128",
-	// IPv6 unique local addresses (RFC 4193)
-	"fc00::/7",
-	// IPv6 link-local
-	"fe80::/10",
-}
-
-var (
-	blockedCIDRs     []*net.IPNet
-	blockedCIDRsOnce sync.Once
-)
-
-// initBlockedCIDRs parses the blocked CIDR strings into net.IPNet.
-// Called lazily on first use.
-func initBlockedCIDRs() {
-	blockedCIDRsOnce.Do(func() {
-		blockedCIDRs = make([]*net.IPNet, 0, len(blockedCIDRStrings))
-		for _, cidr := range blockedCIDRStrings {
-			_, network, err := net.ParseCIDR(cidr)
-			if err != nil {
-				// This should never happen with our hardcoded CIDRs
-				panic(fmt.Sprintf("invalid blocked CIDR: %s: %v", cidr, err))
-			}
-			blockedCIDRs = append(blockedCIDRs, network)
-		}
-	})
-}
-
-// isBlockedIP checks if an IP address is in any of the blocked CIDR ranges.
+// isBlockedIP reports whether an external route must not reach ip: anything
+// that is not a public unicast address, including the unspecified address
+// (which dials the local host) and IPv6 forms embedding a non-public IPv4.
 func isBlockedIP(ip net.IP) bool {
-	initBlockedCIDRs()
-	for _, network := range blockedCIDRs {
-		if network.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return !domain.IsPublicIP(ip)
 }
 
 // IsBlockedTarget checks if a target host is in a blocked network range.
@@ -69,8 +22,6 @@ func isBlockedIP(ip net.IP) bool {
 // SECURITY: This function is used to prevent SSRF attacks by blocking
 // requests to internal networks, localhost, and cloud metadata endpoints.
 func IsBlockedTarget(host string) (bool, error) {
-	initBlockedCIDRs()
-
 	// First, try to parse as IP directly
 	if ip := net.ParseIP(host); ip != nil {
 		return isBlockedIP(ip), nil
@@ -117,7 +68,7 @@ func ValidateExternalRouteTarget(host string) error {
 }
 
 // ResolveAndValidateHost resolves DNS for a hostname and returns the first
-// resolved IP that is not in a blocked CIDR range. If all resolved IPs are
+// resolved IP that is a public address. If all resolved IPs are
 // blocked, returns ErrSSRFBlocked. For raw IP addresses, validates and returns
 // them directly.
 //
@@ -125,8 +76,6 @@ func ValidateExternalRouteTarget(host string) error {
 // attacks where a hostname resolves to a public IP during validation but to a
 // private IP when the proxy actually connects.
 func ResolveAndValidateHost(host string) (string, error) {
-	initBlockedCIDRs()
-
 	// If already an IP address, validate and return directly
 	if ip := net.ParseIP(host); ip != nil {
 		if isBlockedIP(ip) {

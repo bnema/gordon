@@ -13,6 +13,7 @@ type Container struct {
 	Image        string
 	ImageID      string // Docker image ID (sha256 digest) used to detect redundant deploys
 	Name         string
+	Hostname     string // hostname the container was created with
 	Status       string
 	ExitCode     int
 	Ports        []int
@@ -31,6 +32,12 @@ type Container struct {
 	// by the engine (names may carry a CAP_ prefix). Nil when the engine
 	// reports none. Reuse paths compare it with the current authorization.
 	CapAdd []string
+	// Configured resource limits and root filesystem mode, zero when unset.
+	MemoryLimit    int64
+	MemorySwap     int64
+	NanoCPUs       int64
+	PidsLimit      int64
+	ReadOnlyRootFS bool
 }
 
 // ContainerVolumeMount describes a mounted volume-like resource on a container.
@@ -49,6 +56,8 @@ type NetworkInfo struct {
 	Driver     string
 	Containers []string
 	Labels     map[string]string
+	// Internal reports that the network blocks external egress.
+	Internal bool
 }
 
 // NetworkConfig holds options for creating a container network.
@@ -154,12 +163,15 @@ type ContainerConfig struct {
 type ContainerStatus string
 
 const (
-	ContainerStatusRunning ContainerStatus = "running"
-	ContainerStatusStopped ContainerStatus = "stopped"
-	ContainerStatusCreated ContainerStatus = "created"
-	ContainerStatusExited  ContainerStatus = "exited"
-	ContainerStatusPaused  ContainerStatus = "paused"
-	ContainerStatusUnknown ContainerStatus = "unknown"
+	ContainerStatusRunning    ContainerStatus = "running"
+	ContainerStatusStopped    ContainerStatus = "stopped"
+	ContainerStatusCreated    ContainerStatus = "created"
+	ContainerStatusExited     ContainerStatus = "exited"
+	ContainerStatusPaused     ContainerStatus = "paused"
+	ContainerStatusRestarting ContainerStatus = "restarting"
+	ContainerStatusRemoving   ContainerStatus = "removing"
+	ContainerStatusDead       ContainerStatus = "dead"
+	ContainerStatusUnknown    ContainerStatus = "unknown"
 )
 
 // RestartPolicy is the native runtime restart policy name.

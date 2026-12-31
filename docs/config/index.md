@@ -212,31 +212,55 @@ Gordon watches the configuration file and reloads automatically when changes are
 gordon daemon reload
 ```
 
+A refused file changes nothing, external routes included. The running configuration stays in force, the Gordon log says why, and the next valid file applies normally.
+
+`gordon daemon reload` waits for the reload that covers its request and reports the result of that reload. Gordon groups reloads requested in quick succession into one.
+
+Reloads requested during startup run once the servers are ready. `gordon daemon reload` waits at most 5 seconds. If it times out, the reload can still run later.
+
+A reload takes effect without waiting for open requests: they finish on the previous configuration within `traffic.tcp.drain_timeout`.
+
 ### Hot-reloaded (no restart needed)
 
 | Setting |
 |---------|
-| `server.gordon_domain` (registry domain) |
-| `server.registry_port` |
-| `server.max_proxy_body_size` |
-| `server.max_proxy_response_size` |
-| `server.max_concurrent_conns` |
+| `server.gordon_domain` (in part, see below), `server.legacy_registry_domains` |
 | `server.ci_domain` (adding or removing it enables or disables the CI router) |
-| `images.allowed_registries` |
-| `images.require_digest` |
-| `traffic.http.*` (new connections after the traffic graph is applied) |
-
+| `server.max_proxy_body_size`, `server.max_proxy_response_size` |
+| `server.max_concurrent_connections`, `server.max_concurrent_requests_per_client`, `server.max_concurrent_requests_per_host` |
+| `server.max_blob_size`, `server.max_blob_chunk_size` |
+| `images.allowed_registries`, `images.require_digest` |
+| `images.prune.keep_last` (at the next scheduled prune) |
+| `app_mounts`, `app_devices`, `app_capabilities` |
+| `set_image_policies`, `trusted_issuers` |
+| `external_routes` |
+| `entrypoints.*` (except a change of the public HTTP or HTTPS port, see below) and `traffic.*`, except `traffic.handover` |
 
 ### Requires restart
 
+`gordon daemon reload` and the Gordon log name these settings when their value changed. The previous value stays in force until Gordon restarts, with these exceptions:
+
+- `server.gordon_domain` and `server.registry_domain`: what they control, such as registry routing, the image source policy, reserved hosts and (`gordon_domain` only) certificates, changes at once. The registry name under which `set-image` records images, and the host of the HTTPS CA onboarding pages (`gordon_domain` only), change at restart.
+- `entrypoints.*`: the listeners change at once. HTTPS redirects, CA onboarding, the internal CA, and public ACME keep the startup ports until restart.
+- `server.tls_key_file`: the new key is served at once, but it is protected against app bind mounts only after restart.
+- `api.rate_limit.trusted_proxies` and `server.proxy_allowed_ips`: the exemption of these addresses from the `traffic.*` per-source limits changes at once.
+
 | Setting |
 |---------|
-| `entrypoints.edge.address` |
-| `server.data_dir` |
-| `server.max_blob_chunk_size` |
-| `server.max_blob_size` |
-| `server.http.*` |
+| `server.data_dir`, `server.runtime` (not reported by reload) |
+| `server.gordon_domain`, `server.registry_domain`, `server.tls_key_file` (in part) |
+| `entrypoints.*`, only a change of the public HTTP or HTTPS port |
+| `volumes.*` |
+| `server.registry_port`, `server.registry_listen_address` |
+| `server.registry_allowed_ips`, `server.proxy_allowed_ips` |
+| `server.force_https_redirect`, `server.http.*`, `server.shutdown_drain_timeout` |
+| `api.rate_limit.*` (including `trusted_proxies`) |
 | `auth.*` |
+| `containers.*`, `network_isolation.*`, `apps.*` |
+| `images.prune.enabled`, `images.prune.schedule`, `backups.*` |
+| `tls.acme.*`, `dns.*` |
+| `traffic.handover.*` |
+| `logging.*`, `telemetry.*` |
 
 ## Environment Variable Override
 

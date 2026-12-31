@@ -210,6 +210,13 @@ func TestIsBlockedIP(t *testing.T) {
 		{"192.168.1.1", true},
 		{"169.254.169.254", true},
 		{"0.0.0.0", true},
+		{"::", true},
+		{"100.64.0.1", true},
+		{"64:ff9b::a9fe:a9fe", true},
+		{"2002:a9fe:a9fe::1", true},
+		{"::ffff:0:169.254.169.254", true},
+		{"::127.0.0.1", true},
+		{"224.0.0.1", true},
 
 		// Should allow
 		{"8.8.8.8", false},

@@ -1,9 +1,11 @@
 package traffic
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +24,9 @@ type Input struct {
 	ExternalRoutes  map[string]string
 	NetworkServices []NetworkServiceConfig
 	Services        []domain.StandaloneService
+	// ManagementHosts are the served registry and CI hosts. They must be
+	// served somewhere, never on every entrypoint by default.
+	ManagementHosts []string
 }
 
 type EntryPointConfig struct {
@@ -31,6 +36,8 @@ type EntryPointConfig struct {
 	RawFallback             string                    `mapstructure:"raw_fallback"`
 	RawFallbackTrustedCIDRs []string                  `mapstructure:"raw_fallback_trusted_cidrs"`
 	AllowPublicRawFallback  bool                      `mapstructure:"allow_public_raw_fallback"`
+	// HTTPRoutes makes an additional entrypoint serve every HTTP host too.
+	HTTPRoutes bool `mapstructure:"http_routes"`
 }
 
 // Config holds traffic router and option configuration.
@@ -41,6 +48,9 @@ type Config struct {
 	TLS      TLSConfig      `mapstructure:"tls"`
 	// HTTP configures the HTTP servers behind traffic entrypoints.
 	HTTP HTTPConfig `mapstructure:"http"`
+	// SourceLimitExempt lists addresses and networks without a per-source
+	// connection or session limit.
+	SourceLimitExempt []string `mapstructure:"source_limit_exempt"`
 }
 
 // HandoverConfig bounds process-local traffic holding, read at startup.
@@ -63,6 +73,8 @@ type TCPConfig struct {
 	IdleTimeout    string         `mapstructure:"idle_timeout"`
 	DrainTimeout   string         `mapstructure:"drain_timeout"`
 	MaxConnections int            `mapstructure:"max_connections"`
+	// MaxConnectionsPerSource bounds one client address, or one IPv6 /64.
+	MaxConnectionsPerSource int `mapstructure:"max_connections_per_source"`
 }
 
 type UDPConfig struct {
@@ -70,6 +82,8 @@ type UDPConfig struct {
 	IdleTimeout  string         `mapstructure:"idle_timeout"`
 	DrainTimeout string         `mapstructure:"drain_timeout"`
 	MaxSessions  int            `mapstructure:"max_sessions"`
+	// MaxSessionsPerSource bounds one client address, or one IPv6 /64.
+	MaxSessionsPerSource int `mapstructure:"max_sessions_per_source"`
 }
 
 type TLSConfig struct {
@@ -101,6 +115,9 @@ func Build(input Input) (domain.TrafficGraph, error) {
 	b := builder{input: input, services: map[string]domain.TrafficService{}}
 	graph := domain.TrafficGraph{}
 
+	if err := checkManagementEntryPoint(input); err != nil {
+		return domain.TrafficGraph{}, err
+	}
 	options, err := buildOptions(input.Traffic)
 	if err != nil {
 		return domain.TrafficGraph{}, fmt.Errorf("build traffic options: %w", err)
@@ -162,7 +179,7 @@ func (b *builder) addHTTPRoutes(graph *domain.TrafficGraph) error {
 	if len(routes) == 0 {
 		return nil
 	}
-	entryPoint, err := b.routeEntryPoint()
+	entryPoint, err := RouteEntryPoint(b.input.EntryPoints)
 	if err != nil {
 		return err
 	}
@@ -180,7 +197,7 @@ func (b *builder) addExternalRoutes(graph *domain.TrafficGraph) error {
 	if len(hostNames) == 0 {
 		return nil
 	}
-	entryPoint, err := b.routeEntryPoint()
+	entryPoint, err := RouteEntryPoint(b.input.EntryPoints)
 	if err != nil {
 		return err
 	}
@@ -197,14 +214,29 @@ func (b *builder) addExternalRoutes(graph *domain.TrafficGraph) error {
 	return nil
 }
 
-func (b *builder) routeEntryPoint() (string, error) {
-	if cfg, ok := b.input.EntryPoints[DefaultEdgeEntryPointName]; ok && routeCapableEntryPoint(cfg.Protocol) {
+// checkManagementEntryPoint refuses management hosts that no entrypoint
+// serves because several are route-capable and none is chosen.
+func checkManagementEntryPoint(input Input) error {
+	if !slices.ContainsFunc(input.ManagementHosts, func(host string) bool { return host != "" }) {
+		return nil
+	}
+	if _, err := RouteEntryPoint(input.EntryPoints); err != nil {
+		return fmt.Errorf("server.registry_domain (or server.gordon_domain) and server.ci_domain need an entrypoint: %w; name one %q or set http_routes = true", err, DefaultEdgeEntryPointName)
+	}
+	return nil
+}
+
+// RouteEntryPoint returns the entrypoint app and external hosts belong to.
+// With several route-capable entrypoints and none named edge, it is the first
+// by name that sets http_routes; without one the choice is ambiguous.
+func RouteEntryPoint(entryPoints map[string]EntryPointConfig) (string, error) {
+	if cfg, ok := entryPoints[DefaultEdgeEntryPointName]; ok && routeCapableEntryPoint(cfg.Protocol) {
 		return DefaultEdgeEntryPointName, nil
 	}
 
 	candidates := make([]string, 0)
-	for _, name := range sortedKeys(b.input.EntryPoints) {
-		if routeCapableEntryPoint(b.input.EntryPoints[name].Protocol) {
+	for _, name := range sortedKeys(entryPoints) {
+		if routeCapableEntryPoint(entryPoints[name].Protocol) {
 			candidates = append(candidates, name)
 		}
 	}
@@ -214,8 +246,35 @@ func (b *builder) routeEntryPoint() (string, error) {
 	case 1:
 		return candidates[0], nil
 	default:
+		for _, name := range candidates {
+			if entryPoints[name].HTTPRoutes {
+				return name, nil
+			}
+		}
 		return "", fmt.Errorf("multiple route-capable entrypoints configured without %q: %s", DefaultEdgeEntryPointName, strings.Join(candidates, ", "))
 	}
+}
+
+// AppHostEntryPoint returns the entrypoint that serves app hosts. Unlike
+// RouteEntryPoint it fails when that entrypoint is absent or cannot route HTTP,
+// and the error says how to fix the configuration.
+func AppHostEntryPoint(entryPoints map[string]EntryPointConfig) (string, error) {
+	name, err := RouteEntryPoint(entryPoints)
+	if err == nil && !routeCapableEntryPoint(entryPoints[name].Protocol) {
+		err = errors.New("no smart_tcp or tls_mux entrypoint")
+	}
+	if err != nil {
+		return "", fmt.Errorf("no entrypoint serves app hosts: %w; name a smart_tcp or tls_mux entrypoint %q, or set http_routes = true on one", err, DefaultEdgeEntryPointName)
+	}
+	return name, nil
+}
+
+// ServesHTTPRoutes reports whether an entrypoint serves HTTP hosts. Only the
+// route entrypoint does, unless another one opts in. When the choice is
+// ambiguous only those that opt in do.
+func ServesHTTPRoutes(entryPoints map[string]EntryPointConfig, name string) bool {
+	routeEntryPoint, err := RouteEntryPoint(entryPoints)
+	return entryPoints[name].HTTPRoutes || (err == nil && name == routeEntryPoint)
 }
 
 func routeCapableEntryPoint(protocol domain.EntryPointProtocol) bool {
@@ -497,7 +556,32 @@ func buildOptions(cfg Config) (domain.TrafficOptions, error) {
 	if err != nil {
 		return domain.TrafficOptions{}, err
 	}
-	return domain.TrafficOptions{TCP: domain.TCPOptions{DialTimeout: tcpDial, IdleTimeout: tcpIdle, DrainTimeout: tcpDrain, MaxConnections: cfg.TCP.MaxConnections}, UDP: domain.UDPOptions{IdleTimeout: udpIdle, DrainTimeout: udpDrain, MaxSessions: cfg.UDP.MaxSessions}, HTTP: httpOptions}, nil
+	exempt, err := parseSourceLimitExempt(cfg.SourceLimitExempt)
+	if err != nil {
+		return domain.TrafficOptions{}, err
+	}
+	return domain.TrafficOptions{SourceLimitExempt: exempt, TCP: domain.TCPOptions{DialTimeout: tcpDial, IdleTimeout: tcpIdle, DrainTimeout: tcpDrain, MaxConnections: cfg.TCP.MaxConnections, MaxConnectionsPerSource: cfg.TCP.MaxConnectionsPerSource}, UDP: domain.UDPOptions{IdleTimeout: udpIdle, DrainTimeout: udpDrain, MaxSessions: cfg.UDP.MaxSessions, MaxSessionsPerSource: cfg.UDP.MaxSessionsPerSource}, HTTP: httpOptions}, nil
+}
+
+func parseSourceLimitExempt(values []string) ([]netip.Prefix, error) {
+	var exempt []netip.Prefix
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(value); err == nil {
+			addr = addr.Unmap().WithZone("")
+			exempt = append(exempt, netip.PrefixFrom(addr, addr.BitLen()))
+			continue
+		}
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil {
+			return nil, fmt.Errorf("invalid traffic.source_limit_exempt entry %q: %w", value, err)
+		}
+		exempt = append(exempt, prefix.Masked())
+	}
+	return exempt, nil
 }
 
 // ParseHTTPOptions converts traffic.http duration strings into validated

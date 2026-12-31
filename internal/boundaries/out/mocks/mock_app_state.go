@@ -250,6 +250,63 @@ func (_c *MockAppState_AppExists_Call) RunAndReturn(run func(ctx context.Context
 	return _c
 }
 
+// CheckReadable provides a mock function for the type MockAppState
+func (_mock *MockAppState) CheckReadable(ctx context.Context, app string) error {
+	ret := _mock.Called(ctx, app)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CheckReadable")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) error); ok {
+		r0 = returnFunc(ctx, app)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockAppState_CheckReadable_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CheckReadable'
+type MockAppState_CheckReadable_Call struct {
+	*mock.Call
+}
+
+// CheckReadable is a helper method to define mock.On call
+//   - ctx context.Context
+//   - app string
+func (_e *MockAppState_Expecter) CheckReadable(ctx any, app any) *MockAppState_CheckReadable_Call {
+	return &MockAppState_CheckReadable_Call{Call: _e.mock.On("CheckReadable", ctx, app)}
+}
+
+func (_c *MockAppState_CheckReadable_Call) Run(run func(ctx context.Context, app string)) *MockAppState_CheckReadable_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *MockAppState_CheckReadable_Call) Return(err error) *MockAppState_CheckReadable_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockAppState_CheckReadable_Call) RunAndReturn(run func(ctx context.Context, app string) error) *MockAppState_CheckReadable_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ClaimOperation provides a mock function for the type MockAppState
 func (_mock *MockAppState) ClaimOperation(ctx context.Context, candidate domain.AppOperation) (domain.AppOperation, bool, error) {
 	ret := _mock.Called(ctx, candidate)
@@ -387,6 +444,69 @@ func (_c *MockAppState_ClearRecoveryInhibition_Call) Return(err error) *MockAppS
 }
 
 func (_c *MockAppState_ClearRecoveryInhibition_Call) RunAndReturn(run func(ctx context.Context, app string, service string, containerID string) error) *MockAppState_ClearRecoveryInhibition_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ClearServiceBinds provides a mock function for the type MockAppState
+func (_mock *MockAppState) ClearServiceBinds(ctx context.Context, app string, service string) error {
+	ret := _mock.Called(ctx, app, service)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ClearServiceBinds")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) error); ok {
+		r0 = returnFunc(ctx, app, service)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockAppState_ClearServiceBinds_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ClearServiceBinds'
+type MockAppState_ClearServiceBinds_Call struct {
+	*mock.Call
+}
+
+// ClearServiceBinds is a helper method to define mock.On call
+//   - ctx context.Context
+//   - app string
+//   - service string
+func (_e *MockAppState_Expecter) ClearServiceBinds(ctx any, app any, service any) *MockAppState_ClearServiceBinds_Call {
+	return &MockAppState_ClearServiceBinds_Call{Call: _e.mock.On("ClearServiceBinds", ctx, app, service)}
+}
+
+func (_c *MockAppState_ClearServiceBinds_Call) Run(run func(ctx context.Context, app string, service string)) *MockAppState_ClearServiceBinds_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *MockAppState_ClearServiceBinds_Call) Return(err error) *MockAppState_ClearServiceBinds_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockAppState_ClearServiceBinds_Call) RunAndReturn(run func(ctx context.Context, app string, service string) error) *MockAppState_ClearServiceBinds_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1288,6 +1408,120 @@ func (_c *MockAppState_ReleaseBackendBinds_Call) RunAndReturn(run func(ctx conte
 	return _c
 }
 
+// ReleaseBackendClaim provides a mock function for the type MockAppState
+func (_mock *MockAppState) ReleaseBackendClaim(ctx context.Context, claim domain.AppListenerReservation) error {
+	ret := _mock.Called(ctx, claim)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ReleaseBackendClaim")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, domain.AppListenerReservation) error); ok {
+		r0 = returnFunc(ctx, claim)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockAppState_ReleaseBackendClaim_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ReleaseBackendClaim'
+type MockAppState_ReleaseBackendClaim_Call struct {
+	*mock.Call
+}
+
+// ReleaseBackendClaim is a helper method to define mock.On call
+//   - ctx context.Context
+//   - claim domain.AppListenerReservation
+func (_e *MockAppState_Expecter) ReleaseBackendClaim(ctx any, claim any) *MockAppState_ReleaseBackendClaim_Call {
+	return &MockAppState_ReleaseBackendClaim_Call{Call: _e.mock.On("ReleaseBackendClaim", ctx, claim)}
+}
+
+func (_c *MockAppState_ReleaseBackendClaim_Call) Run(run func(ctx context.Context, claim domain.AppListenerReservation)) *MockAppState_ReleaseBackendClaim_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 domain.AppListenerReservation
+		if args[1] != nil {
+			arg1 = args[1].(domain.AppListenerReservation)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *MockAppState_ReleaseBackendClaim_Call) Return(err error) *MockAppState_ReleaseBackendClaim_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockAppState_ReleaseBackendClaim_Call) RunAndReturn(run func(ctx context.Context, claim domain.AppListenerReservation) error) *MockAppState_ReleaseBackendClaim_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ReplaceBackendBinds provides a mock function for the type MockAppState
+func (_mock *MockAppState) ReplaceBackendBinds(ctx context.Context, live []domain.AppBackendBinds) error {
+	ret := _mock.Called(ctx, live)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ReplaceBackendBinds")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, []domain.AppBackendBinds) error); ok {
+		r0 = returnFunc(ctx, live)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockAppState_ReplaceBackendBinds_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ReplaceBackendBinds'
+type MockAppState_ReplaceBackendBinds_Call struct {
+	*mock.Call
+}
+
+// ReplaceBackendBinds is a helper method to define mock.On call
+//   - ctx context.Context
+//   - live []domain.AppBackendBinds
+func (_e *MockAppState_Expecter) ReplaceBackendBinds(ctx any, live any) *MockAppState_ReplaceBackendBinds_Call {
+	return &MockAppState_ReplaceBackendBinds_Call{Call: _e.mock.On("ReplaceBackendBinds", ctx, live)}
+}
+
+func (_c *MockAppState_ReplaceBackendBinds_Call) Run(run func(ctx context.Context, live []domain.AppBackendBinds)) *MockAppState_ReplaceBackendBinds_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 []domain.AppBackendBinds
+		if args[1] != nil {
+			arg1 = args[1].([]domain.AppBackendBinds)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *MockAppState_ReplaceBackendBinds_Call) Return(err error) *MockAppState_ReplaceBackendBinds_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockAppState_ReplaceBackendBinds_Call) RunAndReturn(run func(ctx context.Context, live []domain.AppBackendBinds) error) *MockAppState_ReplaceBackendBinds_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // RetireApp provides a mock function for the type MockAppState
 func (_mock *MockAppState) RetireApp(ctx context.Context, app string) error {
 	ret := _mock.Called(ctx, app)
@@ -1626,6 +1860,93 @@ func (_c *MockAppState_SaveRecoveryInhibition_Call) Return(err error) *MockAppSt
 }
 
 func (_c *MockAppState_SaveRecoveryInhibition_Call) RunAndReturn(run func(ctx context.Context, inhibition domain.AppRecoveryInhibition) error) *MockAppState_SaveRecoveryInhibition_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// SetServiceBinds provides a mock function for the type MockAppState
+func (_mock *MockAppState) SetServiceBinds(ctx context.Context, app string, service string, containerID string, revision string, tcp map[int]int, udp map[int]int) error {
+	ret := _mock.Called(ctx, app, service, containerID, revision, tcp, udp)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SetServiceBinds")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string, string, map[int]int, map[int]int) error); ok {
+		r0 = returnFunc(ctx, app, service, containerID, revision, tcp, udp)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockAppState_SetServiceBinds_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SetServiceBinds'
+type MockAppState_SetServiceBinds_Call struct {
+	*mock.Call
+}
+
+// SetServiceBinds is a helper method to define mock.On call
+//   - ctx context.Context
+//   - app string
+//   - service string
+//   - containerID string
+//   - revision string
+//   - tcp map[int]int
+//   - udp map[int]int
+func (_e *MockAppState_Expecter) SetServiceBinds(ctx any, app any, service any, containerID any, revision any, tcp any, udp any) *MockAppState_SetServiceBinds_Call {
+	return &MockAppState_SetServiceBinds_Call{Call: _e.mock.On("SetServiceBinds", ctx, app, service, containerID, revision, tcp, udp)}
+}
+
+func (_c *MockAppState_SetServiceBinds_Call) Run(run func(ctx context.Context, app string, service string, containerID string, revision string, tcp map[int]int, udp map[int]int)) *MockAppState_SetServiceBinds_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		var arg4 string
+		if args[4] != nil {
+			arg4 = args[4].(string)
+		}
+		var arg5 map[int]int
+		if args[5] != nil {
+			arg5 = args[5].(map[int]int)
+		}
+		var arg6 map[int]int
+		if args[6] != nil {
+			arg6 = args[6].(map[int]int)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+			arg4,
+			arg5,
+			arg6,
+		)
+	})
+	return _c
+}
+
+func (_c *MockAppState_SetServiceBinds_Call) Return(err error) *MockAppState_SetServiceBinds_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockAppState_SetServiceBinds_Call) RunAndReturn(run func(ctx context.Context, app string, service string, containerID string, revision string, tcp map[int]int, udp map[int]int) error) *MockAppState_SetServiceBinds_Call {
 	_c.Call.Return(run)
 	return _c
 }

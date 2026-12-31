@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -119,6 +120,9 @@ Commands are organized by where they run:
 	rootCmd.SetHelpCommandGroupID(groupClient)
 	rootCmd.SetCompletionCommandGroupID(groupClient)
 
+	// Last, so that every command above is covered.
+	sanitizeCommandErrors(rootCmd)
+
 	return rootCmd
 }
 
@@ -163,8 +167,9 @@ func newReloadCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "reload",
 		Short: "Reload installation configuration (never activates app state)",
-		Long: `Reloads installation-only settings (entrypoints, TLS, limits,
-external routes) after editing gordon.toml.
+		Long: `Reloads installation-only settings (entrypoints, external routes,
+image and grant policies) after editing gordon.toml. Changed settings that
+need a restart are listed.
 
 Reload never activates pending app desired state, never re-resolves
 image tags, and never starts app workloads. Apps are managed with
@@ -175,10 +180,17 @@ gordon apps (apply, deploy, lifecycle).`,
 				return err
 			}
 			defer handle.close()
-			if err := handle.plane.Reload(cmd.Context()); err != nil {
+			restartRequired, err := handle.plane.Reload(cmd.Context())
+			if err != nil {
 				return fmt.Errorf("failed to reload: %w", err)
 			}
-			return cliWriteLine(cmd.OutOrStdout(), cliRenderSuccess("Configuration reloaded successfully"))
+			if err := cliWriteLine(cmd.OutOrStdout(), cliRenderSuccess("Configuration reloaded successfully")); err != nil {
+				return err
+			}
+			if len(restartRequired) == 0 {
+				return nil
+			}
+			return cliWriteLine(cmd.OutOrStdout(), cliRenderWarning("Not in force until Gordon restarts: "+sanitizeErrorText(strings.Join(restartRequired, ", "))))
 		},
 	}
 }
@@ -222,7 +234,7 @@ func newVersionCmd() *cobra.Command {
 }
 
 // cliConfigPath for local operations. If empty, config is auto-discovered
-// from standard locations (/etc/gordon/gordon.toml, ~/.config/gordon/gordon.toml, ./gordon.toml).
+// from standard locations (/etc/gordon/gordon.toml, ~/.config/gordon/gordon.toml).
 var cliConfigPath string
 
 // newLogsCmd creates the logs command.
@@ -279,7 +291,7 @@ func runProcessLogs(ctx context.Context, cp ControlPlane, follow bool, lines int
 			return fmt.Errorf("failed to stream process logs: %w", err)
 		}
 		for line := range ch {
-			if err := cliWriteLine(out, line); err != nil {
+			if err := cliWriteLine(out, sanitizeTerminalLine(line)); err != nil {
 				return err
 			}
 		}
@@ -291,7 +303,7 @@ func runProcessLogs(ctx context.Context, cp ControlPlane, follow bool, lines int
 		return fmt.Errorf("failed to get process logs: %w", err)
 	}
 	for _, line := range logLines {
-		if err := cliWriteLine(out, line); err != nil {
+		if err := cliWriteLine(out, sanitizeTerminalLine(line)); err != nil {
 			return err
 		}
 	}

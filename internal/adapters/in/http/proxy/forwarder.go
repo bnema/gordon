@@ -58,22 +58,6 @@ func newH2CTransport() *http.Transport {
 	}
 }
 
-// newRegistryTransport creates the transport for the registry reverse proxy (localhost loopback).
-// It needs a longer ResponseHeaderTimeout because admin endpoints like /admin/deploy
-// perform blocking operations (image pull, container start, readiness checks).
-func newRegistryTransport() *http.Transport {
-	return &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ResponseHeaderTimeout: 3 * time.Minute,
-		MaxIdleConns:          20,
-		MaxIdleConnsPerHost:   10,
-		IdleConnTimeout:       90 * time.Second,
-	}
-}
-
 // transportForTarget selects the appropriate HTTP transport based on the target's protocol.
 func (h *Handler) transportForTarget(target *domain.ProxyTarget) http.RoundTripper {
 	if target.Protocol == "h2c" {
@@ -133,53 +117,15 @@ func (h *Handler) forwardToTarget(w http.ResponseWriter, r *http.Request, target
 	proxy.ServeHTTP(w, r)
 }
 
-// forwardToRegistry proxies a request to the local registry server.
-func (h *Handler) forwardToRegistry(w http.ResponseWriter, r *http.Request, registryPort int) {
+// serveRegistry answers a registry-domain request with the in-process
+// registry, token and admin handlers. They see the original peer, Host and TLS
+// state, so address allowlists, per-client limits and loopback-only rules
+// apply to the real client. The host was matched against the configured
+// registry domain, so it is safe to announce as the token endpoint.
+func (h *Handler) serveRegistry(w http.ResponseWriter, r *http.Request, host string) {
 	h.proxySvc.TrackRegistryRequest()
 	defer h.proxySvc.ReleaseRegistryRequest()
-
-	log := zerowrap.FromCtx(r.Context())
-
-	targetURL, err := url.Parse(fmt.Sprintf("http://localhost:%d", registryPort))
-	if err != nil {
-		log.WrapErr(err, "failed to parse registry target URL")
-		proxyError(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	proxy := &httputil.ReverseProxy{
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(targetURL)
-			pr.SetXForwarded()
-			pr.Out.Host = targetURL.Host
-		},
-		Transport: h.registryTransport,
-		ErrorHandler: newProxyErrorHandler(
-			log.WithField("registry_port", registryPort),
-			proxyErrorHandlerConfig{
-				requestTooLargeLog:  "registry proxy error: request body too large",
-				clientDisconnectLog: "registry proxy request canceled by client",
-				upstreamErrorLog:    "registry proxy error",
-				upstreamErrorBody:   "Registry Unavailable",
-			},
-		),
-		// Strip browser-oriented security headers from upstream registry responses
-		// to avoid conflicts with Gordon's own headers on browser-facing routes.
-		ModifyResponse: func(resp *http.Response) error {
-			resp.Header.Del("X-Content-Type-Options")
-			resp.Header.Del("X-Frame-Options")
-			resp.Header.Del("X-XSS-Protection")
-			resp.Header.Del("Referrer-Policy")
-			resp.Header.Del("Permissions-Policy")
-			resp.Header.Del("Content-Security-Policy")
-			resp.Header.Del("Strict-Transport-Security")
-
-			return nil
-		},
-	}
-
-	log.Debug().Str("target", targetURL.String()).Msg("proxying request to registry")
-	proxy.ServeHTTP(w, r)
+	h.registryHandler.ServeHTTP(w, r.WithContext(gordonhttp.WithPublicEdgeHost(r.Context(), host)))
 }
 
 type proxyErrorHandlerConfig struct {
@@ -193,13 +139,13 @@ func newProxyErrorHandler(log zerowrap.Logger, cfg proxyErrorHandlerConfig) func
 	return func(w http.ResponseWriter, _ *http.Request, proxyErr error) {
 		switch {
 		case isRequestBodyTooLargeError(proxyErr):
-			log.Warn().Err(proxyErr).Msg(cfg.requestTooLargeLog)
+			log.Warn().Err(gordonhttp.LogError(proxyErr)).Msg(cfg.requestTooLargeLog)
 			proxyError(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 		case isClientDisconnectError(proxyErr):
-			log.Debug().Err(proxyErr).Msg(cfg.clientDisconnectLog)
+			log.Debug().Err(gordonhttp.LogError(proxyErr)).Msg(cfg.clientDisconnectLog)
 			clientClosedRequest(w)
 		default:
-			log.Error().Err(proxyErr).Msg(cfg.upstreamErrorLog)
+			log.Error().Err(gordonhttp.LogError(proxyErr)).Msg(cfg.upstreamErrorLog)
 			proxyError(w, cfg.upstreamErrorBody, http.StatusServiceUnavailable)
 		}
 	}
@@ -270,6 +216,10 @@ func newReverseProxy(opts reverseProxyOptions) *httputil.ReverseProxy {
 // before proxying to a container, in canonical form.
 var clientIPHeaders = []string{"X-Real-Ip", "X-Forwarded-For", "Cf-Connecting-Ip"}
 
+// forwardedHeaders are the other headers Gordon sets for containers. Only
+// their aliases are removed: the canonical ones are overwritten.
+var forwardedHeaders = []string{"X-Forwarded-Host", "X-Forwarded-Proto"}
+
 // setClientIPHeaders replaces client-supplied IP headers with the client IP
 // resolved by the same trusted-proxy rules Gordon uses for its own logs and
 // rate limits, so upstream apps can always trust X-Real-IP and X-Forwarded-For.
@@ -292,14 +242,16 @@ func setClientIPHeaders(pr *httputil.ProxyRequest, trustedNets []*net.IPNet) {
 	}
 }
 
-// deleteClientIPHeaders removes every client IP header, including spellings
-// with underscores (X_Real_IP). Go keeps those under a separate key, but
-// CGI-style servers map both "-" and "_" to the same HTTP_X_REAL_IP variable,
-// so a client could otherwise override the value set by Gordon.
+// deleteClientIPHeaders removes every client IP header, and spellings with
+// underscores (X_Real_IP) of every header Gordon sets. Go keeps those under a
+// separate key, but CGI-style servers map both "-" and "_" to the same
+// HTTP_X_REAL_IP variable, so a client could otherwise override the value set
+// by Gordon.
 func deleteClientIPHeaders(h http.Header) {
 	for key := range h {
 		normalized := http.CanonicalHeaderKey(strings.ReplaceAll(key, "_", "-"))
-		if slices.Contains(clientIPHeaders, normalized) {
+		alias := normalized != http.CanonicalHeaderKey(key)
+		if slices.Contains(clientIPHeaders, normalized) || alias && slices.Contains(forwardedHeaders, normalized) {
 			delete(h, key)
 		}
 	}
@@ -340,15 +292,12 @@ type limitedReadCloser struct {
 	io.ReadCloser
 	remaining int64
 	closed    bool
+	overflow  error
 }
 
 func (l *limitedReadCloser) Read(p []byte) (int, error) {
 	if l.remaining <= 0 {
-		if !l.closed {
-			l.closed = true
-			l.ReadCloser.Close()
-		}
-		return 0, fmt.Errorf("response body exceeded maximum size limit (remaining: %d bytes)", l.remaining)
+		return l.readPastLimit(len(p))
 	}
 	toRead := len(p)
 	if int64(toRead) > l.remaining {
@@ -365,6 +314,26 @@ func (l *limitedReadCloser) Read(p []byte) (int, error) {
 		l.remaining = 0
 	}
 	return n, err
+}
+
+// readPastLimit reads for a caller that used up the limit. The body may end
+// exactly there, so one more byte is asked from the backend: only receiving it
+// means the response is too large.
+func (l *limitedReadCloser) readPastLimit(size int) (int, error) {
+	if l.overflow != nil {
+		return 0, l.overflow
+	}
+	if size == 0 {
+		return 0, nil
+	}
+	var probe [1]byte
+	n, err := l.ReadCloser.Read(probe[:])
+	if n <= 0 {
+		return 0, err
+	}
+	l.overflow = fmt.Errorf("response body exceeded maximum size limit (remaining: %d bytes)", l.remaining)
+	_ = l.Close()
+	return 0, l.overflow
 }
 
 func (l *limitedReadCloser) Close() error {

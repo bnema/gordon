@@ -34,7 +34,7 @@ func loopbackOnly(next http.Handler, log zerowrap.Logger) http.Handler {
 		ip := net.ParseIP(host)
 		if ip == nil || !ip.IsLoopback() {
 			log.Warn().
-				Str("path", r.URL.Path).
+				Str("path", httphelper.LogValue(r.URL.Path)).
 				Str("remote_addr", r.RemoteAddr).
 				Msg("blocked non-loopback access on internal admin route")
 			w.Header().Set("Content-Type", "application/json")
@@ -93,21 +93,27 @@ func createHTTPHandlers(svc *services, cfg Config, log zerowrap.Logger, accessWr
 	registryMux.Handle("/v2/", wrapRegistryForLocalMode(registryWithMiddleware, cfg, log))
 	registerAdminRoutes(registryMux, svc, cfg, trustedNets, log)
 
-	// Proxy handler. Registry-domain forwarding is gated on auth: with
-	// auth disabled the registry stays local-only and public ingress can
-	// never reach it through this proxy.
-	proxyHandler := proxyadapter.NewHandler(svc.proxySvc, trustedNets, log).
-		WithRegistryForwarding(cfg.Auth.Enabled)
-	// The CI host is served in-process by its own router, on the raw
-	// registry handler: it is never forwarded to the registry listener.
+	// Proxy handler. The registry domain is served in-process by the same mux
+	// as the registry listener, so its address and rate limits see the real
+	// client. With auth disabled the registry stays local-only and public
+	// ingress can never reach it through this proxy.
+	// proxy_allowed_ips is enforced on app traffic inside the proxy handler,
+	// so HTTPS is covered; the cleartext chain below also applies it to every
+	// host.
+	proxyAllowedNets, proxyCIDRMiddleware := buildProxyCIDRAllowlistMiddleware(cfg, trustedNets, log)
+	proxyHandler := proxyadapter.NewHandler(svc.proxySvc, trustedNets, log).WithAppAccess(proxyCIDRMiddleware)
+	if cfg.Auth.Enabled {
+		proxyHandler.WithRegistryHandler(registryMux)
+	}
+	// The CI host is served by its own router, on the raw registry handler:
+	// it never reaches the registry mux.
 	if ciHandler := buildCIHandler(svc, cfg, trustedNets, registryHandler, log); ciHandler != nil {
 		proxyHandler.WithCIHandler(ciHandler)
 	}
 
 	// HTTP proxy handler chain: HTTPS redirect for non-proxy clients, then CIDR allowlist
-	proxyAllowedNets, proxyCIDRMiddleware := buildProxyCIDRAllowlistMiddleware(cfg, trustedNets, log)
-
 	httpProxyMiddlewares := []func(http.Handler) http.Handler{
+		middleware.RedactSpanQuery,
 		middleware.PanicRecovery(log),
 		middleware.RequestLogger(log, trustedNets),
 		middleware.SecurityHeaders,
@@ -173,6 +179,7 @@ func createHTTPHandlers(svc *services, cfg Config, log zerowrap.Logger, accessWr
 	// The middleware chain wraps the entire mux so onboarding routes also
 	// get PanicRecovery, RequestLogger, and SecurityHeaders.
 	httpsProxyMiddlewares := []func(http.Handler) http.Handler{
+		middleware.RedactSpanQuery,
 		middleware.PanicRecovery(log),
 		middleware.RequestLogger(log, trustedNets),
 		middleware.SecurityHeaders,
@@ -299,6 +306,7 @@ func buildRegistryHandlerWithMiddleware(
 	log zerowrap.Logger,
 ) (http.Handler, func(http.Handler) http.Handler, func(http.Handler) http.Handler) {
 	registryMiddlewares := []func(http.Handler) http.Handler{
+		middleware.RedactSpanQuery,
 		middleware.PanicRecovery(log),
 		middleware.RequestLogger(log, trustedNets),
 		middleware.SecurityHeaders,
@@ -340,7 +348,7 @@ func parseCIDRAllowlist(ips []string, label string, log zerowrap.Logger) ([]*net
 	if len(allowedNets) == 0 {
 		log.Error().
 			Strs(label, ips).
-			Msgf("%s is set but no valid entries were parsed; will deny all traffic (fail-closed)", label)
+			Msgf("%s is set but no valid entries were parsed; every request it covers will be denied", label)
 		return nil, true // allInvalid
 	}
 
@@ -404,11 +412,11 @@ func buildRegistryRateLimitMiddleware(cfg Config, log zerowrap.Logger) func(http
 }
 
 func appendRegistryAuthMiddleware(registryMiddlewares *[]func(http.Handler) http.Handler, svc *services, cfg Config, trustedNets []*net.IPNet, log zerowrap.Logger) {
+	internalAuth := middleware.InternalRegistryAuth{
+		Username: svc.internalRegUser,
+		Password: svc.internalRegPass,
+	}
 	if svc.authSvc != nil {
-		internalAuth := middleware.InternalRegistryAuth{
-			Username: svc.internalRegUser,
-			Password: svc.internalRegPass,
-		}
 		*registryMiddlewares = append(*registryMiddlewares, middleware.RegistryAuthV2(svc.authSvc, internalAuth, trustedNets, log))
 		return
 	}
@@ -422,7 +430,9 @@ func appendRegistryAuthMiddleware(registryMiddlewares *[]func(http.Handler) http
 				_ = json.NewEncoder(w).Encode(dto.ErrorResponse{Error: "authentication service unavailable"})
 			})
 		})
+		return
 	}
+	*registryMiddlewares = append(*registryMiddlewares, middleware.RequireInternalRegistryAuth(internalAuth))
 }
 
 func registerAuthRoutes(
@@ -450,6 +460,7 @@ func registerAuthRoutes(
 	// Auth endpoints are NOT protected by auth - they're where clients authenticate
 	// but still need rate limiting to prevent brute force attacks.
 	authMiddlewares := []func(http.Handler) http.Handler{
+		middleware.RedactSpanQuery,
 		middleware.PanicRecovery(log),
 		middleware.RequestLogger(log, trustedNets),
 		middleware.SecurityHeaders,
@@ -483,6 +494,7 @@ func registerAdminRoutes(registryMux *http.ServeMux, svc *services, cfg Config, 
 	}
 
 	adminMiddlewares := []func(http.Handler) http.Handler{
+		middleware.RedactSpanQuery,
 		middleware.PanicRecovery(log),
 		middleware.RequestLogger(log, trustedNets),
 		middleware.SecurityHeaders,

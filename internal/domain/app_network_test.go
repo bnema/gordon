@@ -1,6 +1,7 @@
 package domain_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -72,4 +73,75 @@ func TestAppServiceSharedNetworks_FiltersAndDeduplicates(t *testing.T) {
 	assert.Equal(t, "cache", worker[1].Network)
 
 	assert.Empty(t, domain.AppServiceSharedNetworks(spec, "absent"))
+}
+
+func TestAppServiceNetworkName(t *testing.T) {
+	long := strings.Repeat("a", 40)
+	tests := []struct {
+		name, app, service, want string
+	}{
+		{"normal", "blog", "db", "blog--db"},
+		{"dots and underscores", "blog", "my.db_1", "blog--my-db-1"},
+		{"exactly 63", long, strings.Repeat("b", 21), long + "--" + strings.Repeat("b", 21)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, domain.AppServiceNetworkName(tc.app, tc.service))
+		})
+	}
+}
+
+func TestAppServiceNetworkName_Truncates(t *testing.T) {
+	label := `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`
+	tests := []struct {
+		name, app, first, second string
+	}{
+		{"differ at the end", strings.Repeat("a", 40), strings.Repeat("b", 40) + "1", strings.Repeat("b", 40) + "2"},
+		{"cut after separator", strings.Repeat("a", 53), "database-one", "database-two"},
+		{"cut on a hyphen", strings.Repeat("a", 40), "bbbbbbbbbbb-cccccccccc1", "bbbbbbbbbbb-cccccccccc2"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			first := domain.AppServiceNetworkName(tc.app, tc.first)
+			second := domain.AppServiceNetworkName(tc.app, tc.second)
+			assert.NotEqual(t, first, second)
+			assert.Equal(t, first, domain.AppServiceNetworkName(tc.app, tc.first))
+			for _, name := range []string{first, second} {
+				assert.LessOrEqual(t, len(name), 63)
+				assert.Regexp(t, label, name)
+				assert.Regexp(t, `[a-z0-9]-[0-9a-f]{8}$`, name)
+				assert.LessOrEqual(t, strings.Count(name, "--"), 1)
+				assert.NotRegexp(t, `--[0-9a-f]{8}$`, name)
+			}
+		})
+	}
+}
+
+func TestAppServiceNetworkName_UnambiguousAcrossApps(t *testing.T) {
+	assert.NotEqual(t, domain.AppServiceNetworkName("a-b", "c"), domain.AppServiceNetworkName("a", "b-c"))
+}
+
+func TestSharedNetworkNames(t *testing.T) {
+	tests := []struct {
+		name       string
+		membership domain.AppSharedNetwork
+		want       []string
+	}{
+		{"no alias", domain.AppSharedNetwork{Services: []string{"db"}}, []string{"blog--db"}},
+		{
+			"one service",
+			domain.AppSharedNetwork{Services: []string{"db"}, Aliases: []string{"primary", "blog--db", "primary", "db"}},
+			[]string{"blog--db", "primary", "db"},
+		},
+		{
+			"several services",
+			domain.AppSharedNetwork{Services: []string{"db", "web"}, Aliases: []string{"primary"}},
+			[]string{"blog--db"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, domain.SharedNetworkNames("blog", "db", tc.membership))
+		})
+	}
 }

@@ -36,11 +36,31 @@ protocol = "smart_tcp"
 | `legacy_registry_domains` | []string | `[]` | Additional Gordon registry hosts treated as aliases during staged migration. See [Upgrading: Staged Registry Host Rename](../upgrading.md#staged-registry-host-rename). |
 | `data_dir` | string | `~/.gordon` | Directory for registry data, logs, and state |
 | `max_proxy_body_size` | string | `"512MB"` | Maximum request body size for proxied requests |
+| `max_concurrent_connections` | int | `10000` | Concurrent requests (not connections) of the public proxy, shared by all hosts. `-1` = default, `0` = no limit |
+| `max_concurrent_requests_per_client` | int | `-1` | Share of one client address. `-1` = 5% of the total (500), at least 50, `0` = no limit. See [Request Limits](#request-limits) |
+| `max_concurrent_requests_per_host` | int | `-1` | Share of one host. `-1` = 80% of the total (8000), `0` = no limit. See [Request Limits](#request-limits) |
 | `max_blob_chunk_size` | string | `"95MB"` | Maximum request body size for a single registry blob upload chunk |
 | `max_blob_size` | string | `"1GB"` | Maximum cumulative size for one registry blob/layer upload |
 | `registry_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to access the registry (empty = allow all) |
-| `proxy_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to reach HTTP proxy paths (empty = allow all) |
+| `proxy_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to reach apps over HTTP and HTTPS (empty = allow all) |
 | `registry_listen_address` | string | `""` | Bind address for registry (empty = all interfaces) |
+
+### Request Limits
+
+The limits cover app, external-route, CI and registry hosts, over HTTP and HTTPS. A request counts until its response ends, so each open event stream or WebSocket holds one slot.
+
+| Limit reached | Answer |
+|---------------|--------|
+| Client share | `429 Too Many Requests` with `Retry-After` |
+| Host share | `503 Service Unavailable` with `Retry-After` |
+| Total | `503 Service Unavailable` |
+
+- A computed client share is at least 50, but never more than the host share or the total. A computed host share is at least 1.
+- With a total of `0` there are no default shares, but positive values still apply.
+- The client address follows [`api.rate_limit.trusted_proxies`](./rate-limiting.md#trusted_proxies). IPv6 clients are counted per `/64`.
+- Loopback, private and trusted proxy addresses have no client limit.
+- Without `trusted_proxies`, all users behind one CDN address share one client limit.
+- All hosts that Gordon does not serve share one host limit.
 
 Public application traffic is configured under `[entrypoints]`. The standard edge listener is a `smart_tcp` socket:
 
@@ -143,6 +163,8 @@ Gordon automatically includes `server.gordon_domain` in public ACME coverage in 
 
 Gordon limits new ACME certificate orders to `obtain_batch_size` per reconcile run (default `1`) so enabling ACME on an existing multi-route server does not burst through every route and hit Let's Encrypt rate limits. The management hostname consumes a place in the same batch; later reloads, restarts, or other explicit reconcile runs continue issuing remaining certificates.
 
+An app host published while Gordon runs is covered at once: a stored certificate is served immediately. A host that stops being served, for example while its app crashes, keeps its certificate until the next reconcile run or reload. The first time a host appears, Gordon also requests a reconcile run in the background. That run still orders at most `obtain_batch_size` certificates among all the missing ones, so with several hosts missing the new one may wait for a later run.
+
 If the initial ACME reconcile fails (e.g. due to a transient network error or misconfiguration), Gordon logs the failure and keeps serving any existing certificates. The renewal loop retries reconcile work periodically, so missing certificates self-heal after the underlying issue is fixed without requiring a restart.
 
 For Cloudflare Full/Strict, Cloudflare terminates browser TLS at the edge and connects to Gordon over HTTPS. A public ACME certificate served by Gordon is the preferred origin certificate because Cloudflare Strict can validate it without custom origin trust. Cloudflare Flexible mode (HTTPS at the edge, HTTP to Gordon) is not end-to-end HTTPS.
@@ -176,7 +198,7 @@ When clients connect directly (no Cloudflare or reverse proxy in front), enable 
 force_https_redirect = true
 ```
 
-When `proxy_allowed_ips` is configured, non-proxy clients are redirected automatically even without this flag — trusted proxy IPs pass through to serve Cloudflare-proxied traffic.
+When `proxy_allowed_ips` is configured, listed proxies pass through over cleartext HTTP to serve Cloudflare-proxied traffic. Other clients are redirected to HTTPS or see only the CA onboarding pages, even without this flag. HTTPS then accepts only listed peers and localhost for app hosts. See [Proxy Origin IP Allowlist](#proxy-origin-ip-allowlist).
 
 #### Firewall and Container Port Mapping
 
@@ -236,7 +258,7 @@ Without this migration, a Host/remote-target mismatch can break routing or remot
 When requests arrive on an HTTP-capable edge entrypoint with this domain as the Host header, Gordon routes them to the backend services (registry and admin API).
 
 Security note:
-- Direct access to `/admin/*` on `registry_port` is blocked for non-loopback clients.
+- `registry_port` also serves the authenticated admin API over plain HTTP. Set `registry_listen_address = "127.0.0.1"` when clients only use the public edge.
 - Admin API traffic should go through an HTTP-capable edge entrypoint such as `entrypoints.edge` with `protocol = "smart_tcp"`.
 
 > **Note:** `registry_domain` is a deprecated migration key; use `gordon_domain` for new and upgraded configs.
@@ -249,6 +271,18 @@ The `data_dir` setting controls where Gordon stores data:
 [server]
 data_dir = "~/.gordon"  # Default for user installations
 ```
+
+The value must be `~`, start with `~/`, or be an absolute path. Gordon refuses any other relative path.
+
+Gordon refuses to start if `data_dir` starts with `~` and the current directory holds that path literally, for example `./~/.gordon`. Move the data to the home directory, or set the absolute path of the literal directory.
+
+### Paths
+
+Every filesystem path in `gordon.toml` accepts `~` and `~/...`, which is the home directory of the account that runs Gordon. Other relative paths are resolved against the current directory, except `data_dir`, which refuses them.
+
+### Config File Lookup
+
+Without `--config`, Gordon reads the first `gordon.toml` found in `/etc/gordon` and `~/.config/gordon`. It never reads the current directory. If neither location holds a config file and `./gordon.toml` exists, Gordon stops with an error. Pass `--config` to use that file.
 
 ### Directory Structure
 
@@ -346,7 +380,7 @@ max_blob_size = "1GB"  # Default
 
 ## Registry IP Allowlist
 
-The `registry_allowed_ips` setting restricts registry access to specific IPs or IP ranges. Accepts both CIDR notation (`100.64.0.0/10`) and individual IPs (`203.0.113.50`). When set, only requests from listed addresses (plus localhost) can reach registry and auth endpoints. An empty list allows all traffic (default).
+The `registry_allowed_ips` setting restricts registry access to specific IPs or IP ranges. Accepts both CIDR notation (`100.64.0.0/10`) and individual IPs (`203.0.113.50`). When set, only requests from listed addresses can reach registry and auth endpoints, apart from the localhost exception below. An empty list allows all traffic (default).
 
 ```toml
 [server]
@@ -359,7 +393,7 @@ registry_allowed_ips = [
 **Behavior:**
 - Single IPs are automatically converted to `/32` (IPv4) or `/128` (IPv6)
 - Denied requests receive `403 Forbidden`
-- Localhost (`127.0.0.0/8`, `::1`) is always allowed so Gordon can pull from its own registry
+- Localhost (`127.0.0.0/8`, `::1`) is allowed on the registry port, so Gordon can pull from its own registry. Over the public HTTP and HTTPS entrypoints it is not: a local tunnel or proxy must be listed in `api.rate_limit.trusted_proxies`, so the forwarded client is checked, or its address added to `registry_allowed_ips`
 - Respects `trusted_proxies` for accurate client IP extraction behind reverse proxies
 - Applied before rate limiting and authentication
 - Changes require a Gordon server restart; not picked up by config hot-reload
@@ -377,7 +411,11 @@ GORDON_SERVER_REGISTRY_ALLOWED_IPS=100.64.0.0/10
 
 ## Proxy Origin IP Allowlist
 
-The `proxy_allowed_ips` setting restricts which IPs can reach the proxy server. This prevents direct-to-origin attacks that bypass CDN protections (e.g. Cloudflare WAF, DDoS mitigation). When set, only connections from listed CIDRs (plus localhost) are accepted.
+The `proxy_allowed_ips` setting lists the peers whose requests reach your apps, typically your reverse proxies. It applies to app and external-route hosts over HTTP and HTTPS. Over HTTPS, other clients get `403 Forbidden`, also for unknown hosts. Over cleartext HTTP, they are redirected to HTTPS or see only the CA onboarding pages. Localhost is always allowed.
+
+Also list every client that reaches apps directly, for example devices over Tailscale (`100.64.0.0/10`) or containers that call a public app URL through the host.
+
+> **Over HTTPS, this setting does not cover the Gordon domain, the CI host, or the CA onboarding pages on the Gordon domain.** Use `registry_allowed_ips` to restrict the registry. To restrict everything, set `trusted_cidrs` on the entrypoint: it covers every protocol, including direct registry, admin, and CI access.
 
 ```toml
 [server]
@@ -439,7 +477,7 @@ HSTS headers are sent automatically on TLS requests (when `r.TLS != nil`). When 
 [server]
 registry_port = 5000
 gordon_domain = "gordon.local"
-data_dir = "./dev-data"
+data_dir = "~/gordon-dev-data"
 
 [entrypoints.edge]
 address = ":9000"

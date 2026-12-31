@@ -34,6 +34,7 @@ type LogExporter struct {
 	exporter sdklog.Exporter
 	shared   *serialExporter
 	base     *resource.Resource
+	budget   logBudget
 
 	mu        sync.Mutex
 	providers map[domain.LogSource]*sdklog.LoggerProvider
@@ -53,7 +54,7 @@ func NewLogExporter(exporter sdklog.Exporter, base *resource.Resource) *LogExpor
 }
 
 // Export implements out.LogExporter. It never blocks on the network:
-// the batch processor queues records and drops the oldest on overload.
+// the batch processor queues records and drops new ones on overload.
 func (e *LogExporter) Export(ctx context.Context, record domain.LogRecord) {
 	provider := e.provider(record.Source)
 	if provider == nil {
@@ -117,7 +118,7 @@ func (e *LogExporter) provider(source domain.LogSource) *sdklog.LoggerProvider {
 		res = sourceResource(source)
 	}
 	provider := sdklog.NewLoggerProvider(
-		sdklog.WithProcessor(sdklog.NewBatchProcessor(e.shared)),
+		sdklog.WithProcessor(newBoundedLogs(e.shared, &e.budget)),
 		sdklog.WithResource(res),
 	)
 	e.providers[source] = provider

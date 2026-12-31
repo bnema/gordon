@@ -829,6 +829,27 @@ func TestPusher_TLSOnly_RefusesRedirect(t *testing.T) {
 	assert.Empty(t, leaked, "the redirect target received no request")
 }
 
+// Outside TLS-only mode a registry still cannot send the bearer elsewhere.
+func TestPusher_RefusesCrossOriginRedirect(t *testing.T) {
+	img, err := random.Image(1024, 1)
+	require.NoError(t, err)
+	var hits int
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits++ }))
+	defer other.Close()
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+	}))
+	defer registry.Close()
+
+	p := registrypush.New(
+		registrypush.WithAuth("Bearer secret"),
+		registrypush.WithImageSource(func(context.Context, string) (v1.Image, error) { return img, nil }),
+	)
+	_, err = p.Push(context.Background(), strings.TrimPrefix(registry.URL, "http://")+"/demo/app:v1")
+	require.ErrorIs(t, err, registrypush.ErrCrossOriginRedirect)
+	assert.Zero(t, hits)
+}
+
 // TestPusher_TLSOnly_PushesOverHTTPS proves TLS-only mode still pushes to
 // an https registry.
 func TestPusher_TLSOnly_PushesOverHTTPS(t *testing.T) {

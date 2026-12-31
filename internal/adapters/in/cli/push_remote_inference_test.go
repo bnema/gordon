@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -152,6 +153,37 @@ url = "`+staging.URL+`"
 	require.Error(t, err)
 	assert.Nil(t, resolved)
 	assert.Contains(t, err.Error(), `multiple saved remotes match repository "myapp"`)
+}
+
+// With one saved remote, GORDON_TOKEN has an unambiguous target.
+func TestInferRemote_SendsInvocationTokenToTheOnlySavedRemote(t *testing.T) {
+	jwtFor := func(id string) string {
+		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": id}).SignedString([]byte("k"))
+		require.NoError(t, err)
+		return token
+	}
+	var seen []string
+	prod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, password, ok := r.BasicAuth(); ok {
+			seen = append(seen, password)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/auth/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "short", "expires_in": 300})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"repository": "myapp", "tags": []string{"latest"}})
+	}))
+	defer prod.Close()
+	globalToken := jwtFor("global-token")
+
+	configurePushRemoteInferenceTestEnv(t, "[remotes.prod]\nurl = \""+prod.URL+"\"\ntoken = \""+jwtFor("prod")+"\"\n")
+	t.Setenv("GORDON_TOKEN", globalToken)
+	resolved, err := inferRemoteForRepository(context.Background(), "myapp")
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, globalToken, resolved.Token)
+	assert.Equal(t, []string{globalToken}, seen)
 }
 
 func configurePushRemoteInferenceTestEnv(t *testing.T, remotesTOML string) {

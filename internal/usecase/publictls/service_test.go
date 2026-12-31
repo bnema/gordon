@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -1123,4 +1124,91 @@ func TestServiceStatusRedactsSensitiveStrings(t *testing.T) {
 		"LastError must not contain the raw secret value")
 	assert.Contains(t, lastErr, "token=redacted",
 		"LastError should contain token=redacted")
+}
+
+func TestServiceReconcileLockWaitHonorsContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		issuer := outmocks.NewMockPublicCertificateIssuer(t)
+		issuer.EXPECT().Obtain(mock.Anything, mock.Anything).RunAndReturn(
+			func(context.Context, out.CertificateOrder) (*out.StoredCertificate, error) {
+				<-release
+				return nil, fmt.Errorf("order abandoned")
+			}).Once()
+		store, _ := newMockCertificateStore(t)
+		svc := NewService(Config{Enabled: true, Email: "admin@example.com", Challenge: "http-01"}, ServiceDeps{
+			Routes:    &stubAppRoutes{hosts: []out.AppHost{{Host: "a.example.com"}}},
+			Issuer:    issuer,
+			Store:     store,
+			Effective: EffectiveChallenge{Mode: domain.ACMEChallengeHTTP01},
+		})
+
+		first := make(chan error, 1)
+		go func() { first <- svc.Reconcile(context.Background()) }()
+		synctest.Wait()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		reconcile, load := make(chan error, 1), make(chan error, 1)
+		go func() { reconcile <- svc.Reconcile(ctx) }()
+		go func() { load <- svc.Load(ctx) }()
+		synctest.Wait()
+		cancel()
+
+		require.ErrorIs(t, <-reconcile, context.Canceled)
+		require.ErrorIs(t, <-load, context.Canceled)
+		close(release)
+		require.NoError(t, <-first)
+	})
+}
+
+// lockProbeRoutes records whether routes are read while the service lock is free.
+type lockProbeRoutes struct {
+	stubAppRoutes
+	svc      *Service
+	read     bool
+	unlocked bool
+}
+
+func (r *lockProbeRoutes) GetExternalRoutes() map[string]string {
+	r.read = true
+	if r.svc.mu.TryLock() {
+		r.unlocked = true
+		r.svc.mu.Unlock()
+	}
+	return nil
+}
+
+// A snapshot taken outside the lock could restore a host that a concurrent
+// reload just removed.
+func TestServiceRequiredHostsReadRoutesUnderLock(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(context.Context, *Service) error
+	}{
+		{name: "Load", run: func(ctx context.Context, svc *Service) error { return svc.Load(ctx) }},
+		{name: "Reconcile", run: func(ctx context.Context, svc *Service) error { return svc.Reconcile(ctx) }},
+		{name: "SetAdditionalHosts", run: func(ctx context.Context, svc *Service) error {
+			svc.SetAdditionalHosts(ctx, nil)
+			return nil
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			routes := &lockProbeRoutes{}
+			issuer, _ := newMockPublicCertificateIssuer(t, nil, nil)
+			store, _ := newMockCertificateStore(t)
+			svc := NewService(Config{Enabled: true, Challenge: "http-01"}, ServiceDeps{
+				Routes:    routes,
+				Issuer:    issuer,
+				Store:     store,
+				Effective: EffectiveChallenge{Mode: domain.ACMEChallengeHTTP01},
+			})
+			routes.svc = svc
+
+			require.NoError(t, tt.run(t.Context(), svc))
+
+			assert.True(t, routes.read)
+			assert.False(t, routes.unlocked)
+		})
+	}
 }

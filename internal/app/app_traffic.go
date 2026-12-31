@@ -2,10 +2,12 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/bnema/gordon/internal/boundaries/out"
+	"github.com/bnema/gordon/internal/domain"
 	"github.com/bnema/gordon/internal/usecase/apptraffic"
 )
 
@@ -15,6 +17,9 @@ import (
 // replacement and the runtime graph application always run as one
 // operation, so no caller can observe an index that disagrees with the
 // applied graph, and a stale config can never win a race.
+//
+// Until appsReady reports true, every publication carries no app host and no
+// L4 entry: only the installation graph and external routes are applied.
 type appTrafficPublisher struct {
 	// gate is a one-slot semaphore instead of a mutex so a waiting
 	// caller can abandon the wait when its context ends: a monitor pass
@@ -30,6 +35,8 @@ type appTrafficPublisher struct {
 	// never leave the index ahead of the dataplane. It is a field so
 	// publication ordering is testable without a live traffic manager.
 	applyGraph func(ctx context.Context, cfg Config, hosts appHostRoutes) error
+	// appsReady reports whether the binds recorded in ACTIVE may be routed.
+	appsReady func() bool
 }
 
 var _ out.AppTrafficRefresher = (*appTrafficPublisher)(nil)
@@ -44,6 +51,11 @@ func newAppTrafficPublisher(svc *services, cfg Config) *appTrafficPublisher {
 	publisher := &appTrafficPublisher{gate: make(chan struct{}, 1), svc: svc, cfg: cfg}
 	publisher.applyGraph = func(ctx context.Context, cfg Config, hosts appHostRoutes) error {
 		return applyTrafficRuntimeConfig(ctx, svc.trafficManager, cfg, svc.configSvc, hosts)
+	}
+	// Fail closed: without a deployment service that prepared this boot, no
+	// app is routed.
+	publisher.appsReady = func() bool {
+		return svc.appDeploySvc != nil && svc.appDeploySvc.Prepared()
 	}
 	publisher.gate <- struct{}{}
 	return publisher
@@ -85,6 +97,8 @@ func (p *appTrafficPublisher) RebuildWithConfig(ctx context.Context, cfg Config)
 	if err := p.rebuild(ctx, cfg); err != nil {
 		return err
 	}
+	// Published by the rebuild.
+	cfg.candidate = nil
 	p.cfg = cfg
 	return nil
 }
@@ -113,7 +127,7 @@ func (p *appTrafficPublisher) WithdrawService(ctx context.Context, app, service 
 	defer p.release()
 	p.svc.appHolds.Drop(app, service)
 	if err := p.withdrawFromState(ctx, app, service); err != nil {
-		return err
+		return p.unrouteUnreadable(ctx, err)
 	}
 	return p.rebuildWithdrawn(ctx)
 }
@@ -126,10 +140,21 @@ func (p *appTrafficPublisher) HoldService(ctx context.Context, app, service stri
 	}
 	defer p.release()
 	if err := p.withdrawFromState(ctx, app, service); err != nil {
-		return err
+		return p.unrouteUnreadable(ctx, err)
 	}
 	p.svc.appHolds.Set(app, service, until)
 	return p.rebuildWithdrawn(ctx)
+}
+
+// unrouteUnreadable handles a withdrawal that could not be recorded. When the
+// app's state is unreadable its binds cannot be cleared, but the projection
+// leaves such an app out, so republishing still takes it out of the routes. The
+// error is returned in every case, so the caller keeps its inhibition.
+func (p *appTrafficPublisher) unrouteUnreadable(ctx context.Context, err error) error {
+	if !errors.Is(err, domain.ErrAppStateCorrupt) {
+		return err
+	}
+	return errors.Join(err, p.rebuildWithdrawn(ctx))
 }
 
 func (p *appTrafficPublisher) rebuildWithdrawn(ctx context.Context) error {
@@ -144,7 +169,7 @@ func (p *appTrafficPublisher) rebuildWithdrawn(ctx context.Context) error {
 	// error is returned unchanged so the caller keeps its publication
 	// inhibition and retries the graph.
 	if candidate, projErr := p.projectCandidate(ctx, p.cfg); projErr == nil && candidate != nil {
-		p.svc.appHostIndex.Replace(candidate.Entries())
+		p.publishHosts(ctx, candidate)
 	}
 	return err
 }
@@ -156,21 +181,7 @@ func (p *appTrafficPublisher) withdrawFromState(ctx context.Context, app, servic
 	if p.svc.appState == nil {
 		return nil
 	}
-	active, ok, err := p.svc.appState.LoadActive(ctx, app)
-	if err != nil {
-		return fmt.Errorf("withdraw %s/%s: load active: %w", app, service, err)
-	}
-	if !ok {
-		return nil
-	}
-	current, ok := active.Services[service]
-	if !ok || (len(current.BackendBinds) == 0 && len(current.UDPBackendBinds) == 0) {
-		return nil
-	}
-	current.BackendBinds = nil
-	current.UDPBackendBinds = nil
-	active.Services[service] = current
-	if err := p.svc.appState.SaveActive(ctx, active); err != nil {
+	if err := p.svc.appState.ClearServiceBinds(ctx, app, service); err != nil {
 		return fmt.Errorf("withdraw %s/%s: persist fail-closed state: %w", app, service, err)
 	}
 	return nil
@@ -194,10 +205,19 @@ func (p *appTrafficPublisher) rebuild(ctx context.Context, cfg Config) error {
 	if err := p.applyGraph(ctx, cfg, hosts); err != nil {
 		return fmt.Errorf("apply traffic graph: %w", err)
 	}
+	// Under the gate, so no publication mixes the graph of a reloaded config
+	// with the values it replaces.
+	cfg.publishCandidate()
 	if candidate != nil {
-		p.svc.appHostIndex.Replace(candidate.Entries())
+		p.publishHosts(ctx, candidate)
 	}
 	return nil
+}
+
+// publishHosts makes the candidate the live host view and tells public TLS.
+func (p *appTrafficPublisher) publishHosts(ctx context.Context, candidate *apptraffic.HostIndex) {
+	p.svc.appHostIndex.Replace(candidate.Entries())
+	p.svc.appCertificates.published(ctx)
 }
 
 // projectCandidate builds the detached host view for one publication.
@@ -209,11 +229,11 @@ func (p *appTrafficPublisher) projectCandidate(ctx context.Context, cfg Config) 
 		return nil, nil
 	}
 	candidate := apptraffic.NewHostIndex()
-	if err := p.svc.appActivator.RebuildHostIndex(ctx, candidate, p.svc.appState, appEntrypointPolicies(cfg), p.svc.appHolds); err != nil {
-		return nil, fmt.Errorf("project app host index: %w", err)
+	if !p.appsReady() {
+		return candidate, nil
 	}
-	if err := validateCIAppHosts(cfg, candidate); err != nil {
-		return nil, err
+	if err := p.svc.appActivator.RebuildHostIndex(ctx, candidate, p.svc.appState, appEntrypointPolicies(cfg), p.svc.appHolds, installationInterfaces(cfg, cfg.externalRoutes(p.svc.externalRoutes))); err != nil {
+		return nil, fmt.Errorf("project app host index: %w", err)
 	}
 	return candidate, nil
 }

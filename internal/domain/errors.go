@@ -57,6 +57,16 @@ var (
 	// ErrManifestBlobUnknown marks a manifest that references config or
 	// layer content the repository never completed an upload for.
 	ErrManifestBlobUnknown = errors.New("manifest references a blob the repository does not own")
+	// ErrManifestUnsupported marks a document whose references garbage
+	// collection could not establish.
+	ErrManifestUnsupported = errors.New("unsupported manifest")
+	// ErrManifestNameReserved marks a repository or tag name that storage
+	// uses for its own metadata.
+	ErrManifestNameReserved = errors.New("name is reserved by registry storage")
+	// ErrUploadInUse marks an upload another request is still writing to.
+	ErrUploadInUse = errors.New("upload is in use by another request")
+	// ErrTooManyUploads marks an exhausted limit of unfinished uploads.
+	ErrTooManyUploads = errors.New("too many unfinished uploads")
 
 	// Network errors
 	ErrNetworkNotFound = errors.New("network not found")
@@ -202,6 +212,10 @@ var (
 	// Traffic errors
 	ErrTrafficStatusUnavailable = errors.New("traffic status unavailable")
 )
+
+// ErrAppsNotPrepared refuses app mutations while the backend ports recorded
+// before this start have not been replaced by the live ones.
+var ErrAppsNotPrepared = errors.New("apps are not ready: backend ports recorded before this start are not verified yet")
 
 // busyError is ErrAppBusy: it also matches ErrAppStateConflict so every
 // existing conflict check keeps treating it as a conflict.

@@ -32,6 +32,9 @@ type RegistryPlanInput struct {
 	// in full. Candidates that would otherwise be eligible become
 	// unknown instead.
 	Complete bool
+	// IncompleteRepositories names repositories whose own inventory has a
+	// gap. Only their otherwise eligible candidates become unknown.
+	IncompleteRepositories map[string]struct{}
 }
 
 // PlanRegistryTags computes one verdict per candidate tag. Output is
@@ -87,7 +90,8 @@ func planRegistryTag(candidate RegistryTagCandidate, kept map[string]struct{}, i
 	// Safety is only provable against a complete view of both the
 	// registry and the durable facts that claim it. An incomplete app
 	// snapshot could be hiding a root for this very tag.
-	if !input.Complete || !input.Snapshot.Complete() {
+	_, incomplete := input.IncompleteRepositories[candidate.Ref.Repository]
+	if !input.Complete || incomplete || !input.Snapshot.Complete() {
 		verdict.Verdict, verdict.Reasons = unknownResult(domain.PruneReasonUnknownInventory)
 		return verdict
 	}

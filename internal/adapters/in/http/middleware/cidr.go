@@ -17,8 +17,10 @@ import (
 
 // cidrAllowlist is the shared implementation for CIDR-based access control middleware.
 // ipExtractor determines how the client IP is obtained from the request.
+// loopbackExempt reports whether a loopback client of the request is admitted
+// without being listed.
 // logLabel is used in the deny log message (e.g. "registry", "proxy origin").
-func cidrAllowlist(allowedNets []*net.IPNet, ipExtractor func(*http.Request) string, logLabel string, log zerowrap.Logger) func(http.Handler) http.Handler {
+func cidrAllowlist(allowedNets []*net.IPNet, ipExtractor func(*http.Request) string, loopbackExempt func(*http.Request) bool, logLabel string, log zerowrap.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		if len(allowedNets) == 0 {
 			return next
@@ -26,7 +28,7 @@ func cidrAllowlist(allowedNets []*net.IPNet, ipExtractor func(*http.Request) str
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			clientIP := ipExtractor(r)
 
-			if httphelper.IsTrustedProxy(clientIP, httphelper.LocalhostNets) {
+			if loopbackExempt(r) && httphelper.IsTrustedProxy(clientIP, httphelper.LocalhostNets) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -39,7 +41,7 @@ func cidrAllowlist(allowedNets []*net.IPNet, ipExtractor func(*http.Request) str
 			log.Warn().
 				Str(zerowrap.FieldLayer, "adapter").
 				Str(zerowrap.FieldAdapter, "http").
-				Str(zerowrap.FieldMethod, r.Method).
+				Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
 				Str(zerowrap.FieldClientIP, clientIP).
 				Msgf("%s access denied by CIDR allowlist", logLabel)
 
@@ -51,11 +53,16 @@ func cidrAllowlist(allowedNets []*net.IPNet, ipExtractor func(*http.Request) str
 }
 
 // RegistryCIDRAllowlist returns middleware that restricts access to the given CIDR ranges.
-// Localhost is always allowed so Gordon can pull from its own registry.
+// Localhost is allowed so Gordon can pull from its own registry, except on
+// requests of the public edge: a loopback peer there is a local proxy or tunnel
+// carrying other people's traffic, so it must be listed in allowedNets.
 // An empty allowedNets slice is a no-op (all traffic passes through).
 func RegistryCIDRAllowlist(allowedNets, trustedNets []*net.IPNet, log zerowrap.Logger) func(http.Handler) http.Handler {
 	return cidrAllowlist(allowedNets, func(r *http.Request) string {
 		return GetClientIP(r, trustedNets)
+	}, func(r *http.Request) bool {
+		_, public := httphelper.PublicEdgeHost(r)
+		return !public
 	}, "registry", log)
 }
 
@@ -130,7 +137,7 @@ func HTTPSRedirectWithEligibility(proxyNets []*net.IPNet, httpPort, tlsPort int,
 			}
 
 			log.Debug().
-				Str("target", target).
+				Str("target", httphelper.LogValue(target)).
 				Msg("redirecting HTTP client to HTTPS")
 
 			http.Redirect(w, r, target, http.StatusPermanentRedirect)
@@ -142,7 +149,7 @@ func HTTPSRedirectWithEligibility(proxyNets []*net.IPNet, httpPort, tlsPort int,
 // never forwards: the backend is not reached over plaintext.
 func handleTLSAlways(w http.ResponseWriter, r *http.Request, httpPort, tlsPort int, isHostAllowed func(string) bool, log zerowrap.Logger) {
 	if tlsPort == 0 {
-		log.Warn().Str("host", r.Host).Msg("plaintext refused: host requires TLS but no HTTPS endpoint is configured")
+		log.Warn().Str("host", httphelper.LogValue(r.Host)).Msg("plaintext refused: host requires TLS but no HTTPS endpoint is configured")
 		http.Error(w, "Misdirected Request", http.StatusMisdirectedRequest)
 		return
 	}
@@ -226,5 +233,5 @@ func httpsRedirectTarget(host, requestURI string, httpPort, tlsPort int, isHostA
 func ProxyCIDRAllowlist(allowedNets []*net.IPNet, log zerowrap.Logger) func(http.Handler) http.Handler {
 	return cidrAllowlist(allowedNets, func(r *http.Request) string {
 		return httphelper.ExtractRemoteIP(r.RemoteAddr)
-	}, "proxy origin", log)
+	}, func(*http.Request) bool { return true }, "proxy origin", log)
 }

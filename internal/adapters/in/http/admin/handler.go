@@ -16,6 +16,7 @@ import (
 	"bnema.dev/zerowrap"
 
 	"github.com/bnema/gordon/internal/adapters/dto"
+	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	"github.com/bnema/gordon/internal/boundaries/in"
 	"github.com/bnema/gordon/internal/domain"
 	"github.com/bnema/gordon/internal/usecase/registry"
@@ -29,7 +30,9 @@ const maxAdminRequestSize = 1 << 20 // 1MB
 const maxLogLines = 10000
 
 type reloadTrigger interface {
-	Trigger(ctx context.Context) error
+	// TriggerAndWait reloads the config and returns the changed keys that
+	// need a restart, once the reload covering the request ran.
+	TriggerAndWait(ctx context.Context) (restartRequired []string, err error)
 }
 
 // BuildInfo contains build metadata injected by the application.
@@ -61,7 +64,12 @@ type Handler struct {
 	log             zerowrap.Logger
 }
 
-func toBackupJobResponse(job domain.BackupJob) dto.BackupJob {
+// toBackupJobResponse maps a job for the caller in ctx: command output needs
+// the logs read scope.
+func toBackupJobResponse(ctx context.Context, job domain.BackupJob) dto.BackupJob {
+	if !HasAccess(ctx, domain.AdminResourceLogs, domain.AdminActionRead) {
+		job.Diagnostics = ""
+	}
 	var startedAt *time.Time
 	if !job.StartedAt.IsZero() {
 		t := job.StartedAt
@@ -85,10 +93,15 @@ func toBackupJobResponse(job domain.BackupJob) dto.BackupJob {
 		CompletedAt: completedAt,
 		SizeBytes:   job.SizeBytes,
 		Error:       job.Error,
+		Diagnostics: job.Diagnostics,
 	}
 }
 
-func toVolumeBackupJobResponse(job domain.VolumeBackupJob) dto.VolumeBackupJob {
+// toVolumeBackupJobResponse follows the same rule as toBackupJobResponse.
+func toVolumeBackupJobResponse(ctx context.Context, job domain.VolumeBackupJob) dto.VolumeBackupJob {
+	if !HasAccess(ctx, domain.AdminResourceLogs, domain.AdminActionRead) {
+		job.Diagnostics = ""
+	}
 	var startedAt *time.Time
 	if !job.StartedAt.IsZero() {
 		t := job.StartedAt
@@ -115,6 +128,7 @@ func toVolumeBackupJobResponse(job domain.VolumeBackupJob) dto.VolumeBackupJob {
 		SizeBytes:         job.SizeBytes,
 		ArtifactRef:       job.ArtifactRef,
 		Error:             job.Error,
+		Diagnostics:       job.Diagnostics,
 	}
 }
 
@@ -177,8 +191,8 @@ func (h *Handler) handleAdminRoutes(w http.ResponseWriter, r *http.Request) {
 		zerowrap.FieldLayer:   "adapter",
 		zerowrap.FieldAdapter: "http",
 		zerowrap.FieldHandler: "admin",
-		zerowrap.FieldMethod:  r.Method,
-		zerowrap.FieldPath:    r.URL.Path,
+		zerowrap.FieldMethod:  httphelper.LogMethod(r.Method),
+		zerowrap.FieldPath:    httphelper.LogValue(r.URL.Path),
 	})
 	r = r.WithContext(ctx)
 
@@ -454,7 +468,7 @@ func (h *Handler) handleVolumeBackupsStatus(w http.ResponseWriter, r *http.Reque
 		h.sendError(w, http.StatusInternalServerError, "failed to get volume backup status")
 		return
 	}
-	h.sendJSON(w, http.StatusOK, dto.VolumeBackupsResponse{Backups: mapVolumeBackupJobsResponse(jobs)})
+	h.sendJSON(w, http.StatusOK, dto.VolumeBackupsResponse{Backups: mapVolumeBackupJobsResponse(ctx, jobs)})
 }
 
 func (h *Handler) handleVolumeBackupsDomain(w http.ResponseWriter, r *http.Request, backupDomain string) {
@@ -470,7 +484,7 @@ func (h *Handler) handleVolumeBackupsDomain(w http.ResponseWriter, r *http.Reque
 			h.sendError(w, http.StatusInternalServerError, "failed to list volume backups")
 			return
 		}
-		h.sendJSON(w, http.StatusOK, dto.VolumeBackupsResponse{Backups: mapVolumeBackupJobsResponse(jobs)})
+		h.sendJSON(w, http.StatusOK, dto.VolumeBackupsResponse{Backups: mapVolumeBackupJobsResponse(ctx, jobs)})
 	case http.MethodPost:
 		h.handleVolumeBackupStart(w, r, backupDomain)
 	default:
@@ -495,7 +509,7 @@ func (h *Handler) handleVolumeBackupStart(w http.ResponseWriter, r *http.Request
 	job, err := h.volumeBackupSvc.StartVolumeBackup(ctx, app, req.Service, req.Volume)
 	if err != nil {
 		log := zerowrap.FromCtx(ctx)
-		log.Error().Err(err).Str("app", app).Msg("volume backup start failed")
+		log.Error().Err(httphelper.LogError(err)).Str("app", httphelper.LogValue(app)).Msg("volume backup start failed")
 		if errors.Is(err, domain.ErrVolumeBackupUnavailable) {
 			h.sendError(w, http.StatusServiceUnavailable, "volume backups are disabled")
 			return
@@ -505,7 +519,7 @@ func (h *Handler) handleVolumeBackupStart(w http.ResponseWriter, r *http.Request
 	}
 	h.sendJSON(w, http.StatusAccepted, dto.VolumeBackupRunResponse{
 		Status:  string(job.Status),
-		Backups: []dto.VolumeBackupJob{toVolumeBackupJobResponse(job)},
+		Backups: []dto.VolumeBackupJob{toVolumeBackupJobResponse(ctx, job)},
 	})
 }
 
@@ -529,7 +543,7 @@ func (h *Handler) handleVolumeBackupRun(w http.ResponseWriter, r *http.Request, 
 		h.sendError(w, http.StatusInternalServerError, "failed to get volume backup run")
 		return
 	}
-	h.sendJSON(w, http.StatusOK, toVolumeBackupJobResponse(job))
+	h.sendJSON(w, http.StatusOK, toVolumeBackupJobResponse(ctx, job))
 }
 
 func (h *Handler) handleBackupsStatus(w http.ResponseWriter, r *http.Request) {
@@ -548,7 +562,7 @@ func (h *Handler) handleBackupsStatus(w http.ResponseWriter, r *http.Request) {
 		h.sendError(w, http.StatusInternalServerError, "failed to get backup status")
 		return
 	}
-	h.sendJSON(w, http.StatusOK, dto.BackupsResponse{Backups: mapBackupJobsResponse(jobs)})
+	h.sendJSON(w, http.StatusOK, dto.BackupsResponse{Backups: mapBackupJobsResponse(ctx, jobs)})
 }
 
 func (h *Handler) handleBackupsApp(w http.ResponseWriter, r *http.Request, app string) {
@@ -575,7 +589,7 @@ func (h *Handler) handleBackupsAppList(w http.ResponseWriter, r *http.Request, a
 		return
 	}
 
-	h.sendJSON(w, http.StatusOK, dto.BackupsResponse{Backups: mapBackupJobsResponse(jobs)})
+	h.sendJSON(w, http.StatusOK, dto.BackupsResponse{Backups: mapBackupJobsResponse(ctx, jobs)})
 }
 
 func (h *Handler) handleBackupsAppRun(w http.ResponseWriter, r *http.Request, app string) {
@@ -595,15 +609,15 @@ func (h *Handler) handleBackupsAppRun(w http.ResponseWriter, r *http.Request, ap
 	job, err := h.backupSvc.StartBackup(ctx, app, req.Service, req.Database)
 	if err != nil {
 		log := zerowrap.FromCtx(ctx)
-		log.Error().Err(err).Str("app", app).Msg("backup start failed")
+		log.Error().Err(httphelper.LogError(err)).Str("app", httphelper.LogValue(app)).Msg("backup start failed")
 		h.sendError(w, http.StatusInternalServerError, "failed to start backup")
 		return
 	}
 	log := zerowrap.FromCtx(ctx)
-	log.Info().Str("app", app).Str("service", job.Service).Str("database", job.DBName).
+	log.Info().Str("app", httphelper.LogValue(app)).Str("service", job.Service).Str("database", job.DBName).
 		Str("job_id", job.ID).Msg("backup started via admin API")
 
-	backup := toBackupJobResponse(job)
+	backup := toBackupJobResponse(ctx, job)
 	h.sendJSON(w, http.StatusAccepted, dto.BackupRunResponse{
 		Status: string(job.Status),
 		Backup: &backup,
@@ -630,21 +644,21 @@ func (h *Handler) handleBackupRun(w http.ResponseWriter, r *http.Request, app, i
 		h.sendError(w, http.StatusInternalServerError, "failed to get backup run")
 		return
 	}
-	h.sendJSON(w, http.StatusOK, toBackupJobResponse(job))
+	h.sendJSON(w, http.StatusOK, toBackupJobResponse(ctx, job))
 }
 
-func mapBackupJobsResponse(jobs []domain.BackupJob) []dto.BackupJob {
+func mapBackupJobsResponse(ctx context.Context, jobs []domain.BackupJob) []dto.BackupJob {
 	response := make([]dto.BackupJob, 0, len(jobs))
 	for _, job := range jobs {
-		response = append(response, toBackupJobResponse(job))
+		response = append(response, toBackupJobResponse(ctx, job))
 	}
 	return response
 }
 
-func mapVolumeBackupJobsResponse(jobs []domain.VolumeBackupJob) []dto.VolumeBackupJob {
+func mapVolumeBackupJobsResponse(ctx context.Context, jobs []domain.VolumeBackupJob) []dto.VolumeBackupJob {
 	response := make([]dto.VolumeBackupJob, 0, len(jobs))
 	for _, job := range jobs {
-		response = append(response, toVolumeBackupJobResponse(job))
+		response = append(response, toVolumeBackupJobResponse(ctx, job))
 	}
 	return response
 }
@@ -675,14 +689,15 @@ func (h *Handler) handleReload(w http.ResponseWriter, r *http.Request) {
 	reloadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := h.reloadTrigger.Trigger(reloadCtx); err != nil {
+	restartRequired, err := h.reloadTrigger.TriggerAndWait(reloadCtx)
+	if err != nil {
 		log.Error().Err(err).Msg("failed to reload config")
 		h.sendError(w, http.StatusInternalServerError, "failed to reload config")
 		return
 	}
 
 	log.Info().Msg("config reloaded via admin API")
-	h.sendJSON(w, http.StatusOK, dto.ReloadResponse{Status: "reloaded"})
+	h.sendJSON(w, http.StatusOK, dto.ReloadResponse{Status: "reloaded", RestartRequired: restartRequired})
 }
 
 // handleConfig handles /admin/config endpoint.
@@ -876,7 +891,7 @@ func (h *Handler) handleContainerLogs(w http.ResponseWriter, r *http.Request, lo
 	// Return last N lines as JSON
 	logLines, err := h.logSvc.GetContainerLogs(ctx, logDomain, lines)
 	if err != nil {
-		log.Warn().Err(err).Str("domain", logDomain).Msg("failed to get container logs")
+		log.Warn().Err(httphelper.LogError(err)).Str("domain", httphelper.LogValue(logDomain)).Msg("failed to get container logs")
 		h.sendContainerLogsError(w, logDomain, err)
 		return
 	}
@@ -964,7 +979,7 @@ func (h *Handler) streamContainerLogs(w http.ResponseWriter, r *http.Request, lo
 	// their HTTP status.
 	ch, err := h.logSvc.FollowContainerLogs(ctx, logDomain, lines)
 	if err != nil {
-		log.Warn().Err(err).Str("domain", logDomain).Msg("failed to follow container logs")
+		log.Warn().Err(httphelper.LogError(err)).Str("domain", httphelper.LogValue(logDomain)).Msg("failed to follow container logs")
 		h.sendContainerLogsError(w, logDomain, err)
 		return
 	}

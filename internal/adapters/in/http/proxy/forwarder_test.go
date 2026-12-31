@@ -3,12 +3,15 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"bnema.dev/zerowrap"
 	"github.com/stretchr/testify/assert"
@@ -55,6 +58,7 @@ func TestForwardToTarget_H2CEndToEnd(t *testing.T) {
 	require.NoError(t, atoiErr)
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("grpc.example.com").Return(false)
@@ -88,6 +92,7 @@ func TestForwardToTarget_HTTP1StillWorks(t *testing.T) {
 	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("web.example.com").Return(false)
@@ -132,6 +137,7 @@ func TestForwardToTarget_OriginalHostPreserved(t *testing.T) {
 	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("external.example.com").Return(false)
@@ -168,6 +174,7 @@ func TestForwardToTarget_RouteHostPreservedForManagedTarget(t *testing.T) {
 	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("app.example.com").Return(false)
@@ -194,6 +201,7 @@ func TestForwardToTarget_RouteHostPreservedForManagedTarget(t *testing.T) {
 
 func TestForwardToTarget_ContextCanceled_Returns499(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("app.example.com").Return(false)
@@ -223,6 +231,7 @@ func TestForwardToTarget_ContextCanceled_Returns499(t *testing.T) {
 
 func TestForwardToTarget_BackendDown_Returns503(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("down.example.com").Return(false)
@@ -253,6 +262,7 @@ func TestForwardToTarget_ProxyHeaderSet(t *testing.T) {
 	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("app.example.com").Return(false)
@@ -476,6 +486,9 @@ func TestNewReverseProxy_ClientIPHeaders(t *testing.T) {
 				"X_Real_IP":        {"1.2.3.4"},
 				"X_Forwarded_For":  {"1.2.3.4"},
 				"Cf_Connecting_Ip": {"1.2.3.4"},
+				// Checked below: aliases of the forwarded host and scheme.
+				"X_Forwarded_Host":  {"evil.example"},
+				"X-Forwarded_Proto": {"https"},
 			},
 			nets:   trustedNets,
 			wantIP: "203.0.113.7",
@@ -553,4 +566,102 @@ func TestNewReverseProxy_ClientIPHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A response without a Content-Length shows its end only on the read after its
+// last byte, also when that byte used up the limit.
+func TestForwardToTarget_ChunkedResponseAtSizeLimit(t *testing.T) {
+	const limit = 64
+	for name, tc := range map[string]struct {
+		size    int
+		aborted bool
+	}{
+		"exactly the limit": {size: limit},
+		"one byte over":     {size: limit + 1, aborted: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, strings.Repeat("a", tc.size))
+				w.(http.Flusher).Flush()
+			}))
+			defer backend.Close()
+			proxySvc := inmocks.NewMockProxyService(t)
+			proxySvc.EXPECT().TrackInFlight(mock.Anything).Return(func() {})
+			handler := NewHandler(proxySvc, nil, testLogger())
+			target := &domain.ProxyTarget{Host: "127.0.0.1", Port: backend.Listener.Addr().(*net.TCPAddr).Port, Scheme: "http"}
+
+			w := httptest.NewRecorder()
+			serve := func() {
+				// The server request context makes the proxy abort a cut body.
+				ctx := context.WithValue(t.Context(), http.ServerContextKey, &http.Server{})
+				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://app.example.com/", nil)
+				handler.forwardToTarget(w, r, target, limit)
+			}
+
+			if tc.aborted {
+				assert.PanicsWithValue(t, http.ErrAbortHandler, serve)
+			} else {
+				assert.NotPanics(t, serve)
+			}
+			assert.Equal(t, strings.Repeat("a", limit), w.Body.String())
+		})
+	}
+}
+
+type closeCounter struct {
+	io.Reader
+	closed int
+}
+
+func (c *closeCounter) Close() error {
+	c.closed++
+	return nil
+}
+
+func TestLimitedReadCloser_AtLimit(t *testing.T) {
+	read := func(backend io.Reader) (*limitedReadCloser, *closeCounter) {
+		body := &closeCounter{Reader: backend}
+		limited := &limitedReadCloser{ReadCloser: body, remaining: 3}
+		n, err := io.ReadFull(limited, make([]byte, 3))
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+		return limited, body
+	}
+
+	t.Run("end of body", func(t *testing.T) {
+		limited, body := read(strings.NewReader("abc"))
+		for range 2 {
+			n, err := limited.Read(make([]byte, 8))
+			assert.Zero(t, n)
+			assert.Equal(t, io.EOF, err)
+		}
+		require.NoError(t, limited.Close())
+		require.NoError(t, limited.Close())
+		assert.Equal(t, 1, body.closed)
+	})
+
+	t.Run("one more byte", func(t *testing.T) {
+		limited, body := read(strings.NewReader("abcd"))
+		for range 2 {
+			n, err := limited.Read(make([]byte, 8))
+			assert.Zero(t, n)
+			assert.ErrorContains(t, err, "exceeded maximum size limit")
+		}
+		require.NoError(t, limited.Close())
+		assert.Equal(t, 1, body.closed)
+	})
+
+	t.Run("backend error", func(t *testing.T) {
+		limited, _ := read(io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(io.ErrUnexpectedEOF)))
+		_, err := limited.Read(make([]byte, 8))
+		assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	})
+
+	t.Run("zero-length read", func(t *testing.T) {
+		limited, body := read(strings.NewReader("abcd"))
+		n, err := limited.Read(nil)
+		assert.Zero(t, n)
+		assert.NoError(t, err)
+		assert.Zero(t, body.closed)
+	})
 }

@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"bnema.dev/zerowrap"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/bnema/gordon/internal/domain"
 	"github.com/bnema/gordon/pkg/childenv"
@@ -37,10 +38,14 @@ const (
 // errPassEntryNotFound is returned by passShow when the pass entry does not exist.
 var errPassEntryNotFound = errors.New("pass entry not found")
 
+// passNotFoundMessage is what pass prints for a missing entry or directory.
+const passNotFoundMessage = "is not in the password store"
+
 // cachedToken holds a token and its JWT in memory.
 type cachedToken struct {
-	jwt   string
-	token *domain.Token
+	jwt      string
+	token    *domain.Token
+	loadedAt time.Time
 }
 
 // validateSubject validates a token subject to prevent path injection and command injection.
@@ -86,6 +91,11 @@ type PassStore struct {
 	// made by other processes (e.g. the CLI) are picked up.
 	revokedLoadedAt time.Time
 	revokedTTL      time.Duration
+
+	// tokenTTL bounds how long a stored token is served from memory, so a
+	// token replaced or deleted by another process stops being accepted.
+	tokenTTL  time.Duration
+	tokenLoad singleflight.Group // one pass read per subject at a time
 }
 
 // NewPassStore creates a new pass-based token store.
@@ -96,6 +106,7 @@ func NewPassStore(log zerowrap.Logger) *PassStore {
 		tokenCache: make(map[string]*cachedToken),
 		revokedSet: make(map[string]struct{}),
 		revokedTTL: 5 * time.Second,
+		tokenTTL:   5 * time.Second,
 	}
 }
 
@@ -147,7 +158,7 @@ func (s *PassStore) SaveToken(ctx context.Context, token *domain.Token, jwt stri
 
 	// Update cache
 	s.cacheMu.Lock()
-	s.tokenCache[token.Subject] = &cachedToken{jwt: jwt, token: token}
+	s.tokenCache[token.Subject] = &cachedToken{jwt: jwt, token: token, loadedAt: time.Now()}
 	s.cacheMu.Unlock()
 
 	s.log.Debug().
@@ -160,40 +171,60 @@ func (s *PassStore) SaveToken(ctx context.Context, token *domain.Token, jwt stri
 	return nil
 }
 
-// GetToken retrieves token JWT by subject from pass.
+// GetToken retrieves token JWT by subject from pass. Results are cached for
+// tokenTTL; read errors are returned and never cached.
 func (s *PassStore) GetToken(ctx context.Context, subject string) (string, *domain.Token, error) {
 	if err := validateSubject(subject); err != nil {
 		return "", nil, err
 	}
 
-	// Check cache first
 	s.cacheMu.RLock()
-	if cached, ok := s.tokenCache[subject]; ok {
-		s.cacheMu.RUnlock()
+	cached, ok := s.tokenCache[subject]
+	s.cacheMu.RUnlock()
+	if ok && time.Since(cached.loadedAt) < s.tokenTTL {
 		return cached.jwt, cached.token, nil
 	}
-	s.cacheMu.RUnlock()
 
+	// The shared read must not fail because one of its callers went away.
+	loaded, err, _ := s.tokenLoad.Do(subject, func() (any, error) {
+		return s.loadToken(context.WithoutCancel(ctx), subject)
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	fresh := loaded.(*cachedToken)
+	return fresh.jwt, fresh.token, nil
+}
+
+// loadToken reads one token from pass, bypassing and then refreshing the cache.
+func (s *PassStore) loadToken(ctx context.Context, subject string) (*cachedToken, error) {
+	loadedAt := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
 	// Get JWT
 	jwtPath := fmt.Sprintf("%s/%s", passTokenPath, subject)
 	jwt, err := s.passShow(ctx, jwtPath)
+	if errors.Is(err, errPassEntryNotFound) {
+		s.cacheMu.Lock()
+		delete(s.tokenCache, subject)
+		s.cacheMu.Unlock()
+		return nil, domain.ErrTokenNotFound
+	}
 	if err != nil {
-		return "", nil, domain.ErrTokenNotFound
+		return nil, fmt.Errorf("failed to read token: %w", err)
 	}
 
 	// Get metadata
 	metaPath := fmt.Sprintf("%s/%s.meta", passTokenPath, subject)
 	metaJSON, err := s.passShow(ctx, metaPath)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to get token metadata: %w", err)
+		return nil, fmt.Errorf("failed to get token metadata: %w", err)
 	}
 
 	var meta tokenMetadata
 	if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
-		return "", nil, fmt.Errorf("failed to unmarshal token metadata: %w", err)
+		return nil, fmt.Errorf("failed to unmarshal token metadata: %w", err)
 	}
 
 	token := &domain.Token{
@@ -206,12 +237,12 @@ func (s *PassStore) GetToken(ctx context.Context, subject string) (string, *doma
 		LastExtendedAt: meta.LastExtendedAt,
 	}
 
-	// Cache the token
+	loaded := &cachedToken{jwt: jwt, token: token, loadedAt: loadedAt}
 	s.cacheMu.Lock()
-	s.tokenCache[subject] = &cachedToken{jwt: jwt, token: token}
+	s.tokenCache[subject] = loaded
 	s.cacheMu.Unlock()
 
-	return jwt, token, nil
+	return loaded, nil
 }
 
 // treeEntry holds a single parsed entry from pass ls tree output.
@@ -348,22 +379,33 @@ func parsePassLsOutput(output string) []string {
 	return subjects
 }
 
-// ListTokens returns all stored tokens from pass.
+// ListTokens returns all stored tokens from pass. When some entries cannot be
+// read it returns the readable tokens together with an error.
 func (s *PassStore) ListTokens(ctx context.Context) ([]domain.Token, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
 	// List all entries under the token path
 	cmd := childenv.CommandContext(ctx, "pass", "ls", passTokenPath)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	output, err := cmd.Output()
 	if err != nil {
-		// If the path doesn't exist, return empty list
-		return []domain.Token{}, nil
+		if strings.Contains(stderr.String(), passNotFoundMessage) {
+			return []domain.Token{}, nil // no token was ever stored
+		}
+		return nil, fmt.Errorf("pass ls failed: %s: %w", strings.TrimSpace(stderr.String()), err)
 	}
 
+	// pass exits 0 even when its tree command fails. It removes empty
+	// directories, so a listing without entries is a failure, not "no tokens".
 	subjects := parsePassLsOutput(string(output))
+	if len(subjects) == 0 {
+		return nil, fmt.Errorf("pass ls listed no entries under %s", passTokenPath)
+	}
 
 	var tokens []domain.Token
+	var failures []error
 	for _, subject := range subjects {
 		// Skip .meta files — they are metadata companions, not tokens themselves.
 		if strings.HasSuffix(subject, ".meta") {
@@ -371,20 +413,19 @@ func (s *PassStore) ListTokens(ctx context.Context) ([]domain.Token, error) {
 		}
 
 		// Try to get the token metadata.
-		// Use a fresh per-call context so each GetToken gets the full timeout,
-		// not the shared (potentially exhausted) deadline from the outer ctx.
-		callCtx, callCancel := context.WithTimeout(context.Background(), s.timeout)
-		_, token, err := s.GetToken(callCtx, subject)
-		callCancel()
+		// loadToken applies the full timeout per entry: detach it from the
+		// shared (potentially exhausted) deadline of ctx.
+		loaded, err := s.loadToken(context.WithoutCancel(ctx), subject)
 		if err != nil {
 			s.log.Warn().Err(err).Str("subject", subject).Msg("failed to get token")
+			failures = append(failures, fmt.Errorf("token %q: %w", subject, err))
 			continue
 		}
 
-		tokens = append(tokens, *token)
+		tokens = append(tokens, *loaded.token)
 	}
 
-	return tokens, nil
+	return tokens, errors.Join(failures...)
 }
 
 // Revoke adds token ID to revocation list in pass.
@@ -494,13 +535,17 @@ func (s *PassStore) UpdateTokenExpiry(ctx context.Context, token *domain.Token, 
 	if token == nil {
 		return fmt.Errorf("UpdateTokenExpiry: token must not be nil")
 	}
-	// Confirm the token exists before overwriting to avoid silent creation.
-	_, existing, err := s.GetToken(ctx, token.Subject)
-	if err != nil {
-		return fmt.Errorf("UpdateTokenExpiry: token not found for subject %q: %w", token.Subject, err)
+	if err := validateSubject(token.Subject); err != nil {
+		return err
 	}
-	if existing == nil {
-		return fmt.Errorf("UpdateTokenExpiry: no existing token for subject %q", token.Subject)
+	// Read pass, not the cache: another process may have deleted the token or
+	// replaced it, and writing the old one back would restore it.
+	existing, err := s.loadToken(ctx, token.Subject)
+	if err != nil {
+		return fmt.Errorf("UpdateTokenExpiry: cannot read token for subject %q: %w", token.Subject, err)
+	}
+	if existing.token.ID != token.ID {
+		return fmt.Errorf("UpdateTokenExpiry: token for subject %q was replaced", token.Subject)
 	}
 	return s.SaveToken(ctx, token, newJWT)
 }
@@ -561,7 +606,7 @@ func (s *PassStore) passShow(ctx context.Context, path string) (string, error) {
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
 	if err != nil {
-		if strings.Contains(stderr.String(), "is not in the password store") {
+		if strings.Contains(stderr.String(), passNotFoundMessage) {
 			return "", fmt.Errorf("pass show %s: %w", path, errPassEntryNotFound)
 		}
 		return "", fmt.Errorf("pass show failed: %s: %w", strings.TrimSpace(stderr.String()), err)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -187,7 +188,7 @@ func TestService_GetContainerLogs(t *testing.T) {
 		runtime := mocks.NewMockContainerRuntime(t)
 
 		// Create a mock reader that returns empty content
-		runtime.EXPECT().GetContainerLogs(mock.Anything, "abc123", false).Return(&mockReader{}, nil)
+		runtime.EXPECT().GetContainerLogs(mock.Anything, "abc123", 10, false).Return(&mockReader{}, nil)
 
 		svc := NewService("/tmp/test.log", true, runtime, log)
 		svc.WithAppState(stubActiveApps{"app": {App: "app", Services: map[string]domain.AppEffectiveService{
@@ -249,7 +250,7 @@ func TestService_ContainerLogsDuringReplacement(t *testing.T) {
 	// state mock returning the given inhibitions.
 	newSvc := func(t *testing.T, follow bool, inhibitions []domain.AppRecoveryInhibition, inhibitErr error) (*Service, *mocks.MockAppState) {
 		runtime := mocks.NewMockContainerRuntime(t)
-		runtime.EXPECT().GetContainerLogs(mock.Anything, "old123", follow).Return(nil, removed)
+		runtime.EXPECT().GetContainerLogs(mock.Anything, "old123", mock.Anything, follow).Return(nil, removed)
 		state := mocks.NewMockAppState(t)
 		state.EXPECT().LoadActive(mock.Anything, "app").Return(active, true, nil)
 		state.EXPECT().LoadRecoveryInhibitions(mock.Anything, "app").Return(inhibitions, inhibitErr)
@@ -384,6 +385,41 @@ func TestTailLines(t *testing.T) {
 	})
 }
 
+func TestService_ContainerLogsWithEngineError(t *testing.T) {
+	// Frames of types 1 (stdout) and 3 (engine error).
+	const line = "\x01\x00\x00\x00\x00\x00\x00\x04one\n"
+	const engineError = "\x03\x00\x00\x00\x00\x00\x00\x06broken"
+	newService := func(t *testing.T, follow bool, stream string) *Service {
+		runtime := mocks.NewMockContainerRuntime(t)
+		runtime.EXPECT().GetContainerLogs(mock.Anything, "abc123", 10, follow).Return(io.NopCloser(strings.NewReader(stream)), nil)
+		svc := NewService("", false, runtime, zerowrap.Default())
+		return svc.WithAppState(stubActiveApps{"app": {App: "app", Services: map[string]domain.AppEffectiveService{
+			"web": {Container: "abc123"},
+		}}})
+	}
+
+	t.Run("returns the collected lines", func(t *testing.T) {
+		lines, err := newService(t, false, line+engineError).GetContainerLogs(t.Context(), "app/web", 10)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"one"}, lines)
+	})
+
+	t.Run("returns the error without a line", func(t *testing.T) {
+		_, err := newService(t, false, engineError).GetContainerLogs(t.Context(), "app/web", 10)
+		require.ErrorContains(t, err, "broken")
+	})
+
+	t.Run("follow sends the lines read before it", func(t *testing.T) {
+		ch, err := newService(t, true, line+engineError).FollowContainerLogs(t.Context(), "app/web", 10)
+		require.NoError(t, err)
+		var lines []string
+		for l := range ch {
+			lines = append(lines, l)
+		}
+		assert.Equal(t, []string{"one"}, lines)
+	})
+}
+
 // mockReader implements io.ReadCloser for testing.
 type mockReader struct{}
 
@@ -393,4 +429,23 @@ func (m *mockReader) Read(p []byte) (n int, err error) {
 
 func (m *mockReader) Close() error {
 	return nil
+}
+
+func TestTailLinesBoundsLongLinesAndTotal(t *testing.T) {
+	// One client-controlled long line must not hide the rest of the log.
+	input := strings.Repeat("x", 300<<10) + "\nafter\n"
+	lines, err := tailLines(strings.NewReader(input), 10)
+	require.NoError(t, err)
+	require.Len(t, lines, 2)
+	assert.Equal(t, "after", lines[1])
+
+	big := strings.Repeat(strings.Repeat("y", 60<<10)+"\n", 500)
+	lines, err = tailLines(strings.NewReader(big), maxTailLines)
+	require.NoError(t, err)
+	total := 0
+	for _, line := range lines {
+		total += len(line)
+	}
+	assert.LessOrEqual(t, total, maxTailBytes)
+	assert.NotEmpty(t, lines)
 }

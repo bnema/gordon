@@ -96,33 +96,20 @@ func TestExtractFileFromTarMatchesBasenameForCopiedFile(t *testing.T) {
 	assert.Equal(t, "backup data", string(data))
 }
 
-func TestExtractFileFromTarPrefersExactPathOverBasename(t *testing.T) {
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	require.NoError(t, writeTarFile(tw, "gordon-backup-test.bak", "wrong"))
-	require.NoError(t, writeTarFile(tw, "tmp/gordon-backup-test.bak", "right"))
-	require.NoError(t, tw.Close())
+func TestExtractFileFromTarFailsOnAmbiguousMatches(t *testing.T) {
+	for _, second := range []string{"gordon-backup-test.bak", "tmp/gordon-backup-test.bak"} {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		require.NoError(t, writeTarFile(tw, "gordon-backup-test.bak", "first"))
+		require.NoError(t, writeTarFile(tw, second, "second"))
+		require.NoError(t, tw.Close())
 
-	rc, err := extractFileFromTar(io.NopCloser(bytes.NewReader(buf.Bytes())), "/tmp/gordon-backup-test.bak")
-	require.NoError(t, err)
-	defer rc.Close()
-
-	data, err := io.ReadAll(rc)
-	require.NoError(t, err)
-	assert.Equal(t, "right", string(data))
-}
-
-func TestExtractFileFromTarRejectsAmbiguousBasenameFallback(t *testing.T) {
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	require.NoError(t, writeTarFile(tw, "gordon-backup-test.bak", "first"))
-	require.NoError(t, writeTarFile(tw, "gordon-backup-test.bak", "second"))
-	require.NoError(t, tw.Close())
-
-	rc, err := extractFileFromTar(io.NopCloser(bytes.NewReader(buf.Bytes())), "/tmp/gordon-backup-test.bak")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "ambiguous")
-	assert.Nil(t, rc)
+		rc, err := extractFileFromTar(io.NopCloser(bytes.NewReader(buf.Bytes())), "/tmp/gordon-backup-test.bak")
+		require.NoError(t, err)
+		defer rc.Close()
+		_, err = io.ReadAll(rc)
+		require.ErrorContains(t, err, "ambiguous", "the copy must not end normally")
+	}
 }
 
 func TestExtractFileFromTarDoesNotMatchBasenameInNestedDirectory(t *testing.T) {

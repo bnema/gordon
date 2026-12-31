@@ -216,7 +216,7 @@ func (p *Provider) setupLogging(ctx context.Context, ep *endpointConfig, res *re
 	}
 
 	lp := otellog.NewLoggerProvider(
-		otellog.WithProcessor(otellog.NewBatchProcessor(logExp)),
+		otellog.WithProcessor(newBoundedLogs(logExp, &logBudget{})),
 		otellog.WithResource(res),
 	)
 	p.LogProvider = lp

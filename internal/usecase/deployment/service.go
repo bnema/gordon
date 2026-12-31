@@ -39,12 +39,19 @@ type Deps struct {
 	// Limits are the installation container resource limits applied on
 	// every create and recovery path. Zero means unlimited.
 	Limits ResourceLimits
+	// StrictProfile gives app containers a read-only root filesystem and only
+	// NET_BIND_SERVICE, besides administrative capability grants.
+	StrictProfile bool
 	// ImagePolicy returns the current policy restricting which registries
 	// and references may be resolved, pulled, or run. Reload publishes new
 	// policies through it; each preflight step reads it once. It is
 	// enforced on every path, including boot, restart, and recovery. Nil
 	// means the zero policy with Registry.Domain as installation registry.
 	ImagePolicy func() domain.ImageSourcePolicy
+	// Installation returns the interfaces the current config owns. The config
+	// can change between apply and deploy, so preflight checks it again. Nil
+	// skips the check.
+	Installation func() *domain.InstallationInterfaces
 	// Traffic is the serialized HTTP/L4 publish boundary. Rebuilt after
 	// every activation (deploy/start/restart/stop/remove) so the proxy
 	// host index follows ACTIVE; recovery also withdraws one service
@@ -63,6 +70,10 @@ type Deps struct {
 	// verifies the changed digest exists there before accepting it. Nil
 	// refuses every image change.
 	Manifests out.ManifestStorage
+	// GateOnBootPreparation refuses every app mutation, and reports the
+	// service unprepared, until PrepareBoot succeeded once. The daemon sets
+	// it.
+	GateOnBootPreparation bool
 }
 
 // HandoverConfig bounds process-local holds. Zero preserves withdrawal ordering.
@@ -117,6 +128,11 @@ type Service struct {
 	// generation, so a native restart is detected without restarting
 	// the workload ourselves.
 	executions executionTracker
+	// unreadable names the apps with an unreadable record that a publication
+	// has already left out, so the monitor does not rebuild on every pass.
+	unreadable sync.Map
+	// boot tracks app recoveries still running after ReconcileBoot.
+	boot bootRecovery
 	// bindMu guards bindPolicies. A config reload replaces the whole
 	// map atomically; deploy paths read the current map without holding
 	// the lock.
@@ -146,12 +162,15 @@ type Service struct {
 // NewService creates the deployment engine. All deps are required;
 // Secrets may be nil only in tests that never reach secret preflight.
 func NewService(deps Deps, log zerowrap.Logger) *Service {
-	return &Service{
+	s := &Service{
 		deps:    deps,
 		log:     log,
 		coord:   newAppCoordinator(),
 		backoff: newRecoveryBackoff(time.Now),
 	}
+	s.coord.admit = s.admitMutation
+	s.boot.prepareSlot = make(chan struct{}, 1)
+	return s
 }
 
 // markOperationLive records that this process owns one operation from the
@@ -869,6 +888,9 @@ func (s *Service) preflightServices(ctx context.Context, app string, rev domain.
 			revisionSpec:   &rev.Spec,
 		})
 	}
+	if err := s.preflightNetworks(ctx, ownership.ID, pinned); err != nil {
+		return nil, err
+	}
 	if err := s.recheckReservations(ctx, app, rev); err != nil {
 		return nil, err
 	}
@@ -1040,8 +1062,14 @@ func (s *Service) checkImageVolumes(ctx context.Context, svc domain.AppService, 
 	return nil
 }
 
-// recheckReservations re-validates against the live global table.
+// recheckReservations re-validates against the installation config and the live
+// global table.
 func (s *Service) recheckReservations(ctx context.Context, app string, rev domain.AppDesiredRevision) error {
+	if s.deps.Installation != nil {
+		if err := s.deps.Installation().CheckSpec(rev.Spec); err != nil {
+			return fmt.Errorf("deployment: app %q %w", app, err)
+		}
+	}
 	checkpoint, err := s.deps.State.LoadCheckpoint(ctx)
 	if err != nil {
 		return err

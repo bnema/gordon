@@ -2,6 +2,7 @@ package publictls
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,7 +16,7 @@ import (
 
 func TestDeriveTargets_HTTP01PerRoute(t *testing.T) {
 	hosts := []out.AppHost{{Host: "app.example.com"}, {Host: "registry.example.com"}}
-	targets, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeHTTP01, hosts, nil, nil, nil)
+	targets, _, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeHTTP01, hosts, nil, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, targets, 2)
 
@@ -31,7 +32,7 @@ func TestDeriveTargets_DNS01WildcardBases(t *testing.T) {
 	hosts := []out.AppHost{{Host: "app.example.com"}, {Host: "api.prod.example.com"}, {Host: "example.com"}}
 	resolver := outmocks.NewMockCloudflareZoneResolver(t)
 	resolver.EXPECT().FindZone(mock.Anything, mock.Anything).Return(out.CloudflareZone{Name: "example.com"}, nil).Times(3)
-	targets, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeCloudflareDNS01, hosts, nil, nil, resolver)
+	targets, _, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeCloudflareDNS01, hosts, nil, nil, resolver)
 	require.NoError(t, err)
 	require.Len(t, targets, 2)
 
@@ -44,7 +45,7 @@ func TestDeriveTargets_DNS01WildcardBases(t *testing.T) {
 }
 
 func TestDeriveTargets_IncludesAdditionalHosts(t *testing.T) {
-	targets, err := DeriveCertificateTargets(
+	targets, _, err := DeriveCertificateTargets(
 		context.Background(),
 		domain.ACMEChallengeHTTP01,
 		nil,
@@ -61,7 +62,7 @@ func TestDeriveTargets_IncludesAdditionalHosts(t *testing.T) {
 func TestDeriveTargets_IncludesExternalRoutes(t *testing.T) {
 	hosts := []out.AppHost{{Host: "app.example.com"}}
 	external := map[string]string{"external.example.com": "127.0.0.1:8080"}
-	targets, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeHTTP01, hosts, external, nil, nil)
+	targets, _, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeHTTP01, hosts, external, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, targets, 2)
 
@@ -75,7 +76,7 @@ func TestDeriveTargets_SkipsNeverTLSHosts(t *testing.T) {
 		{Host: "plain.example.com", TLSMode: "never"},
 		{Host: "app.example.com", TLSMode: "auto"},
 	}
-	targets, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeHTTP01, hosts, nil, nil, nil)
+	targets, _, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeHTTP01, hosts, nil, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, targets, 1, "tls=never hosts stay plain HTTP: no certificate target")
 	assert.Equal(t, "http01-app.example.com", targets[0].ID)
@@ -84,7 +85,7 @@ func TestDeriveTargets_SkipsNeverTLSHosts(t *testing.T) {
 
 func TestDeriveTargets_DNS01NilResolver_ReturnsError(t *testing.T) {
 	hosts := []out.AppHost{{Host: "app.example.com"}}
-	_, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeCloudflareDNS01, hosts, nil, nil, nil)
+	_, _, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeCloudflareDNS01, hosts, nil, nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "resolver is nil")
 }
@@ -93,16 +94,31 @@ func TestDeriveTargets_DNS01MismatchedZone_ReturnsError(t *testing.T) {
 	hosts := []out.AppHost{{Host: "app.example.com"}}
 	resolver := outmocks.NewMockCloudflareZoneResolver(t)
 	resolver.EXPECT().FindZone(mock.Anything, mock.Anything).Return(out.CloudflareZone{Name: "other.test"}, nil).Once()
-	_, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeCloudflareDNS01, hosts, nil, nil, resolver)
+	_, _, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeCloudflareDNS01, hosts, nil, nil, resolver)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "does not match host")
 }
 
 func TestDeriveTargets_DuplicateCanonicalization(t *testing.T) {
 	hosts := []out.AppHost{{Host: "App.Example.Com"}, {Host: "app.example.com"}}
-	targets, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeHTTP01, hosts, nil, nil, nil)
+	targets, _, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeHTTP01, hosts, nil, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, targets, 1, "mixed-case duplicates should collapse to one target")
 	assert.Equal(t, "http01-app.example.com", targets[0].ID)
 	assert.Equal(t, []string{"app.example.com"}, targets[0].Names)
+}
+
+func TestDeriveTargets_DNS01SkipsHostWithoutZone(t *testing.T) {
+	hosts := []out.AppHost{{Host: "app.example.com"}, {Host: "a.tenant-b.net"}}
+	resolver := outmocks.NewMockCloudflareZoneResolver(t)
+	resolver.EXPECT().FindZone(mock.Anything, "a.tenant-b.net").Return(out.CloudflareZone{}, errors.New("no active zone")).Once()
+	resolver.EXPECT().FindZone(mock.Anything, mock.Anything).Return(out.CloudflareZone{Name: "example.com"}, nil).Twice()
+
+	targets, hostErrs, err := DeriveCertificateTargets(context.Background(), domain.ACMEChallengeCloudflareDNS01,
+		hosts, nil, []string{"gordon.example.com"}, resolver)
+	require.NoError(t, err)
+	require.Len(t, targets, 1)
+	assert.Equal(t, "dns01-example.com", targets[0].ID)
+	require.Len(t, hostErrs, 1)
+	assert.ErrorContains(t, hostErrs["a.tenant-b.net"], "no active zone")
 }

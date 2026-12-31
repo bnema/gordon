@@ -79,8 +79,8 @@ func TestPrepareCandidateRejectsResourcesBeforeMutation(t *testing.T) {
 func TestResourceChangeForcesReplacement(t *testing.T) {
 	svc := NewService(Deps{}, zerowrap.Default())
 	p := pinnedService{name: "web", spec: domain.AppService{Name: "web", Resources: domain.AppResources{CPUs: .5}}}
-	assert.True(t, svc.effectiveResourcesChanged(p.spec, nil))
-	assert.False(t, svc.effectiveResourcesChanged(p.spec, p.spec.Resources.ResourceView()))
+	assert.True(t, svc.containerPolicyChanged(p.spec, domain.AppEffectiveService{}))
+	assert.False(t, svc.containerPolicyChanged(p.spec, domain.AppEffectiveService{Resources: p.spec.Resources.ResourceView()}))
 }
 
 func TestResourceCPUIntegerCeilingAndInheritance(t *testing.T) {

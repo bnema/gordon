@@ -2,21 +2,21 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"bnema.dev/zerowrap"
 	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
 
 	"github.com/bnema/gordon/internal/adapters/dto"
 	"github.com/bnema/gordon/internal/adapters/in/cli/remote"
 	"github.com/bnema/gordon/internal/adapters/in/cli/ui/styles"
-	"github.com/bnema/gordon/internal/adapters/out/secrets"
 	"github.com/bnema/gordon/internal/adapters/out/tokenstore"
 	"github.com/bnema/gordon/internal/app"
 	"github.com/bnema/gordon/internal/domain"
@@ -117,7 +117,7 @@ Supports human-friendly durations:
 Examples: 1y, 30d, 2w, 6M, 1y6M, 2w3d
 Use --expiry=0 for a token that never expires (useful for CI).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTokenGenerate(subject, scopes, expiry, cliConfigPath, repo, cmd.OutOrStdout(), rawOut, jsonOut)
+			return runTokenGenerate(cmd.Context(), subject, scopes, expiry, cliConfigPath, repo, cmd.OutOrStdout(), rawOut, jsonOut)
 		},
 	}
 
@@ -147,7 +147,7 @@ func newTokenListCmd() *cobra.Command {
 		Short: "List all authentication tokens",
 		Long:  `List all stored authentication tokens with their subjects and expiry information.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTokenList(cliConfigPath, cmd.OutOrStdout(), jsonOut)
+			return runTokenList(cmd.Context(), cliConfigPath, cmd.OutOrStdout(), jsonOut)
 		},
 	}
 
@@ -175,12 +175,12 @@ Examples:
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if all {
-				return runTokenRevokeAll(cliConfigPath)
+				return runTokenRevokeAll(cmd.Context(), cliConfigPath)
 			}
 			if len(args) == 0 {
 				return fmt.Errorf("token ID required (or use --all to revoke all tokens)")
 			}
-			return runTokenRevoke(args[0], cliConfigPath)
+			return runTokenRevoke(cmd.Context(), args[0], cliConfigPath)
 		},
 	}
 
@@ -280,7 +280,7 @@ func runAuthLoginWithToken(ctx context.Context, token string, out io.Writer, jso
 	verified := true
 	if _, err := client.GetStatus(verifyCtx); err != nil {
 		if !jsonOut {
-			_ = cliWriteLine(out, styles.RenderWarning(fmt.Sprintf("Token verification failed: %v", err)))
+			_ = cliWriteLine(out, styles.RenderWarning("Token verification failed: "+sanitizeErrorText(err.Error())))
 		}
 		verified = false
 	}
@@ -321,7 +321,7 @@ func runAuthLoginVerify(ctx context.Context, out io.Writer, jsonOut bool) error 
 	defer cancel()
 
 	if _, err := client.GetStatus(verifyCtx); err != nil {
-		_ = cliWriteLine(out, styles.RenderWarning(fmt.Sprintf("Token verification failed for '%s': %v", resolved.DisplayName(), err)))
+		_ = cliWriteLine(out, styles.RenderWarning(fmt.Sprintf("Token verification failed for '%s': %s", resolved.DisplayName(), sanitizeErrorText(err.Error()))))
 		return fmt.Errorf("authentication failed")
 	}
 
@@ -438,52 +438,53 @@ func runShowInternalAuth(out io.Writer) error {
 	return cliWriteLine(out, "\nThese credentials are sensitive and intended only for server-local recovery.")
 }
 
-// runTokenGenerate generates a new authentication token.
+// scopeActions lists the actions a comma may add to a preceding v2 scope.
+var scopeActions = map[string][]string{
+	domain.ScopeTypeRepository: {"push", "pull", "*"},
+	domain.ScopeTypeAdmin:      {"read", "write"},
+}
+
 // parseAndConvertScopes parses a comma-separated scope string and converts
-// simple scopes (push, pull, *) to Docker v2 format (repository:*:action).
+// simple scopes (push, pull, *) to Docker v2 format (repository:<repo>:action).
+// Commas also separate the actions of one v2 scope, so an action following
+// "repository:app:pull" extends that scope and never the --repo default.
 func parseAndConvertScopes(scopesStr, repo string) ([]string, error) {
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
 		return nil, fmt.Errorf("repository name cannot be empty")
 	}
 
-	rawScopes := strings.Split(scopesStr, ",")
-	for i := range rawScopes {
-		rawScopes[i] = strings.TrimSpace(rawScopes[i])
-	}
-
-	// Check if scopes are already in v2 format (contain colons)
-	hasSimpleScope := false
-	for _, s := range rawScopes {
-		if !strings.Contains(s, ":") && (s == "push" || s == "pull" || s == "*") {
-			hasSimpleScope = true
-			break
-		}
-	}
-
-	if !hasSimpleScope {
-		return rawScopes, nil
-	}
-
-	// Convert simple scopes to v2 format: repository:<repo>:push,pull
-	var scopes []string
-	var actions []string
-	for _, s := range rawScopes {
-		if s == "push" || s == "pull" || s == "*" {
-			actions = append(actions, s)
-		} else {
-			// Keep non-simple scopes as-is (e.g., admin scopes)
+	var scopes, simple []string
+	lastType := ""
+	for raw := range strings.SplitSeq(scopesStr, ",") {
+		s := strings.TrimSpace(raw)
+		switch {
+		case strings.Contains(s, ":"):
+			parsed, err := domain.ParseScope(s)
+			if err != nil {
+				return nil, err
+			}
+			lastType = parsed.Type
 			scopes = append(scopes, s)
+		case slices.Contains(scopeActions[lastType], s):
+			scopes[len(scopes)-1] += "," + s
+		case s == "*" && lastType != "":
+			return nil, fmt.Errorf("ambiguous scope %q after %q: put it first or write it in full", s, scopes[len(scopes)-1])
+		case s == "push" || s == "pull" || s == "*":
+			simple = append(simple, s)
+		default:
+			return nil, fmt.Errorf("unknown scope %q", s)
 		}
 	}
-	if len(actions) > 0 {
-		scopes = append(scopes, "repository:"+repo+":"+strings.Join(actions, ","))
+	if len(simple) > 0 {
+		scopes = append(scopes, "repository:"+repo+":"+strings.Join(simple, ","))
 	}
 	return scopes, nil
 }
 
-func runTokenGenerate(subject, scopesStr, expiryStr, cliConfigPath, repo string, out io.Writer, rawOut, jsonOut bool) error {
-	cfg, err := loadAuthConfig(cliConfigPath)
+// runTokenGenerate generates a new authentication token.
+func runTokenGenerate(ctx context.Context, subject, scopesStr, expiryStr, cliConfigPath, repo string, out io.Writer, rawOut, jsonOut bool) error {
+	cfg, err := app.LoadAuthSettings(ctx, cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
 	if err != nil {
 		return err
 	}
@@ -510,7 +511,6 @@ func runTokenGenerate(subject, scopesStr, expiryStr, cliConfigPath, repo string,
 	}
 
 	// Generate token
-	ctx := context.Background()
 	token, err := authSvc.GenerateToken(ctx, subject, scopes, expiry)
 	if err != nil {
 		return fmt.Errorf("failed to generate token: %w", err)
@@ -542,8 +542,8 @@ func runTokenGenerate(subject, scopesStr, expiryStr, cliConfigPath, repo string,
 }
 
 // runTokenList lists all stored tokens.
-func runTokenList(cliConfigPath string, out io.Writer, jsonOut bool) error {
-	cfg, err := loadAuthConfig(cliConfigPath)
+func runTokenList(ctx context.Context, cliConfigPath string, out io.Writer, jsonOut bool) error {
+	cfg, err := app.LoadAuthSettings(ctx, cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
 	if err != nil {
 		return err
 	}
@@ -554,10 +554,12 @@ func runTokenList(cliConfigPath string, out io.Writer, jsonOut bool) error {
 		return err
 	}
 
-	ctx := context.Background()
 	tokens, err := authSvc.ListTokens(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to list tokens: %w", err)
+		err = fmt.Errorf("the token list is incomplete: %w", err)
+		if len(tokens) == 0 {
+			return err
+		}
 	}
 
 	if len(tokens) == 0 {
@@ -584,7 +586,7 @@ func runTokenList(cliConfigPath string, out io.Writer, jsonOut bool) error {
 				"revoked":     t.Revoked,
 			})
 		}
-		return writeJSON(out, payload)
+		return errors.Join(writeJSON(out, payload), err)
 	}
 
 	fmt.Printf("%-36s  %-20s  %-20s  %-10s\n", "ID", "Subject", "Expires", "Revoked")
@@ -602,12 +604,12 @@ func runTokenList(cliConfigPath string, out io.Writer, jsonOut bool) error {
 		fmt.Printf("%-36s  %-20s  %-20s  %-10s\n", t.ID, t.Subject, expiry, revoked)
 	}
 
-	return nil
+	return err
 }
 
 // runTokenRevoke revokes a token by ID.
-func runTokenRevoke(tokenID, cliConfigPath string) error {
-	cfg, err := loadAuthConfig(cliConfigPath)
+func runTokenRevoke(ctx context.Context, tokenID, cliConfigPath string) error {
+	cfg, err := app.LoadAuthSettings(ctx, cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
 	if err != nil {
 		return err
 	}
@@ -618,9 +620,20 @@ func runTokenRevoke(tokenID, cliConfigPath string) error {
 		return err
 	}
 
-	ctx := context.Background()
 	if err := authSvc.RevokeToken(ctx, tokenID); err != nil {
 		return fmt.Errorf("failed to revoke token: %w", err)
+	}
+
+	// The revocation list accepts any ID, so a mistyped one or a different
+	// token store must not look like a successful revocation.
+	tokens, err := authSvc.ListTokens(ctx)
+	if !slices.ContainsFunc(tokens, func(token domain.Token) bool { return token.ID == tokenID }) {
+		if err != nil {
+			return fmt.Errorf("ID %s was revoked, but its presence in the token store (%s backend, data directory %s) could not be verified: %w",
+				tokenID, cfg.Backend, cfg.DataDir, err)
+		}
+		return fmt.Errorf("ID %s was added to the revocation list, but the token store (%s backend, data directory %s) holds no such token: check the ID and the config",
+			tokenID, cfg.Backend, cfg.DataDir)
 	}
 
 	fmt.Printf("Token %s has been revoked.\n", tokenID)
@@ -628,8 +641,8 @@ func runTokenRevoke(tokenID, cliConfigPath string) error {
 }
 
 // runTokenRevokeAll revokes all tokens.
-func runTokenRevokeAll(cliConfigPath string) error {
-	cfg, err := loadAuthConfig(cliConfigPath)
+func runTokenRevokeAll(ctx context.Context, cliConfigPath string) error {
+	cfg, err := app.LoadAuthSettings(ctx, cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
 	if err != nil {
 		return err
 	}
@@ -640,10 +653,9 @@ func runTokenRevokeAll(cliConfigPath string) error {
 		return err
 	}
 
-	ctx := context.Background()
 	count, err := authSvc.RevokeAllTokens(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to revoke tokens: %w", err)
+		return fmt.Errorf("revocation is incomplete, %d token(s) revoked: %w", count, err)
 	}
 
 	if count == 0 {
@@ -654,72 +666,8 @@ func runTokenRevokeAll(cliConfigPath string) error {
 	return nil
 }
 
-// cliConfig holds the configuration needed for CLI commands.
-type cliConfig struct {
-	Backend     domain.SecretsBackend
-	DataDir     string
-	TokenSecret []byte
-}
-
-// loadAuthConfig loads the configuration needed for auth CLI commands.
-func loadAuthConfig(cliConfigPath string) (*cliConfig, error) {
-	v := viper.New()
-
-	// Set defaults
-	v.SetDefault("server.data_dir", app.DefaultDataDir())
-	v.SetDefault("auth.secrets_backend", "unsafe")
-
-	app.ConfigureViper(v, cliConfigPath)
-
-	if err := v.ReadInConfig(); err != nil {
-		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
-			return nil, fmt.Errorf("failed to read config file: %w", err)
-		}
-		// Config file not found is OK for CLI commands
-	}
-
-	cfg := &cliConfig{
-		DataDir: v.GetString("server.data_dir"),
-	}
-
-	// Determine backend
-	switch v.GetString("auth.secrets_backend") {
-	case "pass":
-		cfg.Backend = domain.SecretsBackendPass
-	case "sops":
-		cfg.Backend = domain.SecretsBackendSops
-	default:
-		cfg.Backend = domain.SecretsBackendUnsafe
-	}
-
-	// Load token secret from secrets backend
-	tokenSecretPath := v.GetString("auth.token_secret")
-	if tokenSecretPath != "" {
-		// Load actual secret from the configured backend
-		ctx := context.Background()
-		log := zerowrap.New(zerowrap.Config{Level: "warn"})
-
-		switch cfg.Backend {
-		case domain.SecretsBackendPass:
-			provider := secrets.NewPassProvider(log)
-			secret, err := provider.GetSecret(ctx, tokenSecretPath)
-			if err != nil {
-				return nil, fmt.Errorf("failed to load token secret from pass: %w", err)
-			}
-			cfg.TokenSecret = []byte(secret)
-		default:
-			// For unsafe backend, use the path as the secret (backwards compatible)
-			cfg.TokenSecret = []byte(tokenSecretPath)
-		}
-	} else {
-		return nil, fmt.Errorf("token_secret is required for JWT token generation; set --token-secret flag or configure auth.token_secret")
-	}
-
-	return cfg, nil
-}
-
 // createAuthServiceForCLI creates an auth service for CLI commands.
-func createAuthServiceForCLI(cfg *cliConfig, log zerowrap.Logger) (*auth.Service, error) {
+func createAuthServiceForCLI(cfg app.AuthSettings, log zerowrap.Logger) (*auth.Service, error) {
 	// Create token store
 	store, err := tokenstore.NewStore(cfg.Backend, cfg.DataDir, log)
 	if err != nil {
@@ -787,7 +735,7 @@ func handleAuthVerifyError(err error, remoteName, url string) error {
 		fmt.Println(styles.Theme.Bold.Render("Remote:  " + url))
 		fmt.Println()
 		fmt.Println(styles.Theme.Error.Render(styles.IconError + " Connection Failed"))
-		fmt.Printf("Error:  %s\n\n", err.Error())
+		fmt.Printf("Error:  %s\n\n", sanitizeErrorText(err.Error()))
 		fmt.Println(styles.Theme.Muted.Render("Check that Gordon server is running and accessible."))
 		return nil
 	}

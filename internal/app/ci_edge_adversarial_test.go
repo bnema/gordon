@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	adminhttp "github.com/bnema/gordon/internal/adapters/in/http/admin"
 	inmocks "github.com/bnema/gordon/internal/boundaries/in/mocks"
 	"github.com/bnema/gordon/internal/domain"
 	proxyusecase "github.com/bnema/gordon/internal/usecase/proxy"
@@ -26,33 +27,26 @@ import (
 
 const ciTestDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-// registryListenerSpy stands in for the registry listener (registry API and
-// admin API): the edge proxy forwards registry-domain traffic to it. A CI
-// host request must never arrive here.
-func registryListenerSpy(t *testing.T) (*httptest.Server, *atomic.Int32) {
+// ciEdge wires the real edge (createHTTPHandlers) for a CI domain. The
+// registry service is left nil: a request that reaches a registry operation
+// past the CI allowlist panics there and answers 500. The admin handler is
+// wired, so a request that reaches the registry mux answers 401, never 404.
+// Every test below expects 404 or the CI challenge instead.
+func ciEdge(t *testing.T) (http.Handler, http.Handler, *services) {
 	t.Helper()
-	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hits.Add(1)
-		w.WriteHeader(http.StatusTeapot)
-	}))
-	t.Cleanup(srv.Close)
-	return srv, &hits
-}
-
-// ciEdge wires the real edge (createHTTPHandlers) for a CI domain with the
-// registry listener replaced by a spy. The registry service is left nil: a
-// request that reaches a registry operation past the CI allowlist panics
-// there and answers 500, which every test below forbids.
-func ciEdge(t *testing.T) (http.Handler, http.Handler, *atomic.Int32, *services) {
-	t.Helper()
-	spy, hits := registryListenerSpy(t)
 	_, cfg := readSetImageConfig(t, setImageTOML)
-	cfg.Server.RegistryPort = spy.Listener.Addr().(*net.TCPAddr).Port
 	cfg.API.RateLimit.TrustedProxies = []string{"10.0.0.5"}
 	svc := ciEdgeServices(t, cfg)
+	svc.adminHandler = &adminhttp.Handler{}
 	_, httpOut, httpsOut := createHTTPHandlers(svc, cfg, zerowrap.Default(), nil)
-	return httpOut, httpsOut, hits, svc
+
+	for _, path := range []string{"/admin/status", "/v2/"} {
+		req := httptest.NewRequest(http.MethodGet, "https://gordon.example"+path, nil)
+		rec := httptest.NewRecorder()
+		httpsOut.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusUnauthorized, rec.Code, "control: the management host reaches %s", path)
+	}
+	return httpOut, httpsOut, svc
 }
 
 type rawResponse struct {
@@ -88,9 +82,9 @@ func rawRequest(t *testing.T, addr, method, target, host string, headers ...stri
 // HTTPS edge (proxy handler → CI router). Every request is either refused
 // with 404, or redirected by the edge mux to its cleaned path on the same
 // host, which is then refused too. None reaches the registry operations or
-// the registry/admin listener.
+// the admin API.
 func TestCIEdge_AdversarialPathsNeverReachRegistryOrAdmin(t *testing.T) {
-	_, httpsOut, hits, svc := ciEdge(t)
+	_, httpsOut, svc := ciEdge(t)
 	srv := httptest.NewTLSServer(httpsOut)
 	t.Cleanup(srv.Close)
 	addr := srv.Listener.Addr().String()
@@ -134,14 +128,13 @@ func TestCIEdge_AdversarialPathsNeverReachRegistryOrAdmin(t *testing.T) {
 			assert.Empty(t, resp.auth, "%s: refused routes never challenge", name)
 		}
 	}
-	assert.Zero(t, hits.Load(), "no CI host request reached the registry/admin listener")
 }
 
 // TestCIEdge_HostVariantsReachCIRouter proves case, trailing-dot and port
 // variants of the CI host are dispatched to the CI router (its challenge),
 // while HEAD on a blob is the only blob method allowed.
 func TestCIEdge_HostVariantsReachCIRouter(t *testing.T) {
-	_, httpsOut, hits, _ := ciEdge(t)
+	_, httpsOut, _ := ciEdge(t)
 	srv := httptest.NewTLSServer(httpsOut)
 	t.Cleanup(srv.Close)
 	addr := srv.Listener.Addr().String()
@@ -155,7 +148,6 @@ func TestCIEdge_HostVariantsReachCIRouter(t *testing.T) {
 		resp = rawRequest(t, addr, "GET", "/v2/web/blobs/"+ciTestDigest, host)
 		assert.Equal(t, http.StatusNotFound, resp.status, "GET blob is refused: %s", host)
 	}
-	assert.Zero(t, hits.Load())
 }
 
 func ciTokenFor(t *testing.T, svc *services) string {
@@ -170,7 +162,7 @@ func ciTokenFor(t *testing.T, svc *services) string {
 // reverse proxy: only one X-Forwarded-Proto: https line from a trusted
 // proxy reaches the CI router.
 func TestCIEdge_ForwardedProtoOnHTTPEdge(t *testing.T) {
-	httpOut, _, hits, _ := ciEdge(t)
+	httpOut, _, _ := ciEdge(t)
 	serve := func(peer string, protos ...string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "http://ci.example/v2/", nil)
 		req.RemoteAddr = net.JoinHostPort(peer, "4000")
@@ -192,7 +184,6 @@ func TestCIEdge_ForwardedProtoOnHTTPEdge(t *testing.T) {
 		assert.Empty(t, rec.Header().Get("WWW-Authenticate"), name)
 	}
 	assert.Equal(t, http.StatusUnauthorized, serve("10.0.0.5", "https").Code, "control")
-	assert.Zero(t, hits.Load())
 }
 
 // TestCIEdge_SpoofedForwardedForCannotEvadeTokenRateLimit runs in a synctest
@@ -237,13 +228,12 @@ func TestCIEdge_SpoofedForwardedForCannotEvadeTokenRateLimit(t *testing.T) {
 
 // TestCIEdge_LiveReloadOfCIDomain toggles server.ci_domain through the real
 // proxy UpdateConfig path while requests flow. Requests go straight to the
-// wired handler with recorders; the only socket is the registry listener
-// spy, which no request may reach. Goroutines finish through a WaitGroup
-// and phases are separated by it, so no timing is involved.
+// wired handler with recorders. Goroutines finish through a WaitGroup and
+// phases are separated by it, so no timing is involved.
 func TestCIEdge_LiveReloadOfCIDomain(t *testing.T) {
-	_, httpsOut, hits, svc := ciEdge(t)
+	_, httpsOut, svc := ciEdge(t)
 	base := svc.proxySvc.ProxyConfig()
-	withCI := proxyusecase.Config{RegistryDomain: base.RegistryDomain, RegistryPort: base.RegistryPort, CIDomain: "ci.example"}
+	withCI := proxyusecase.Config{RegistryDomain: base.RegistryDomain, CIDomain: "ci.example"}
 	withoutCI := withCI
 	withoutCI.CIDomain = ""
 
@@ -303,7 +293,6 @@ func TestCIEdge_LiveReloadOfCIDomain(t *testing.T) {
 
 	svc.proxySvc.UpdateConfig(withoutCI)
 	expectGone("final removal")
-	assert.Zero(t, hits.Load(), "CI host traffic never reached the registry/admin listener")
 }
 
 func TestCIEdge_GeneralRateLimit(t *testing.T) {

@@ -157,7 +157,7 @@ func (p *Provider) dial(ctx context.Context, network, address string, allowPriva
 		return nil, fmt.Errorf("OIDC host %s has no addresses", host)
 	}
 	for _, a := range addrs {
-		if !allowPrivate && !isPublicIP(a.IP) {
+		if !allowPrivate && !domain.IsPublicIP(a.IP) {
 			return nil, fmt.Errorf("%w: %s resolves to %s", ErrDestinationNotPublic, host, a.IP)
 		}
 	}

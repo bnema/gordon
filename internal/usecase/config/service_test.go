@@ -65,105 +65,6 @@ func TestService_LoadPrefersExplicitRegistryAddress(t *testing.T) {
 	assert.Equal(t, "100.64.0.10:15000", svc.GetRegistryDomain())
 }
 
-func TestService_Reload(t *testing.T) {
-	t.Run("success - picks up config file changes", func(t *testing.T) {
-		// Create temp config file
-		tmpDir := t.TempDir()
-		configFile := filepath.Join(tmpDir, "gordon.toml")
-		initialConfig := `[server]
-port = 8080
-`
-		err := os.WriteFile(configFile, []byte(initialConfig), 0600)
-		require.NoError(t, err)
-
-		v := viper.New()
-		v.SetConfigFile(configFile)
-		err = v.ReadInConfig()
-		require.NoError(t, err)
-
-		eventBus := mocks.NewMockEventPublisher(t)
-		svc := NewService(v, eventBus)
-		ctx := testContext()
-
-		// Initial load
-		err = svc.Load(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, 8080, svc.GetServerPort())
-
-		// Modify config file on disk
-		updatedConfig := `[server]
-port = 9090
-`
-		err = os.WriteFile(configFile, []byte(updatedConfig), 0600)
-		require.NoError(t, err)
-
-		// Reload should pick up new values
-		err = svc.Reload(ctx)
-		require.NoError(t, err)
-
-		assert.Equal(t, 9090, svc.GetServerPort())
-	})
-
-	t.Run("error - config file not found", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		configFile := filepath.Join(tmpDir, "gordon.toml")
-
-		// Create config, load it, then delete it
-		err := os.WriteFile(configFile, []byte("[server]\nport = 8080\n"), 0600)
-		require.NoError(t, err)
-
-		v := viper.New()
-		v.SetConfigFile(configFile)
-		err = v.ReadInConfig()
-		require.NoError(t, err)
-
-		eventBus := mocks.NewMockEventPublisher(t)
-		svc := NewService(v, eventBus)
-		ctx := testContext()
-
-		err = svc.Load(ctx)
-		require.NoError(t, err)
-
-		// Delete the config file
-		err = os.Remove(configFile)
-		require.NoError(t, err)
-
-		// Reload should fail
-		err = svc.Reload(ctx)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to read config file")
-	})
-
-	t.Run("error - invalid config syntax", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		configFile := filepath.Join(tmpDir, "gordon.toml")
-
-		// Create valid config initially
-		err := os.WriteFile(configFile, []byte("[server]\nport = 8080\n"), 0600)
-		require.NoError(t, err)
-
-		v := viper.New()
-		v.SetConfigFile(configFile)
-		err = v.ReadInConfig()
-		require.NoError(t, err)
-
-		eventBus := mocks.NewMockEventPublisher(t)
-		svc := NewService(v, eventBus)
-		ctx := testContext()
-
-		err = svc.Load(ctx)
-		require.NoError(t, err)
-
-		// Write invalid TOML
-		err = os.WriteFile(configFile, []byte("[server\nport = invalid syntax"), 0600)
-		require.NoError(t, err)
-
-		// Reload should fail
-		err = svc.Reload(ctx)
-		assert.Error(t, err)
-	})
-}
-
 func TestLoadExternalRoutes_RejectsInvalidAndDuplicateKeys(t *testing.T) {
 	t.Run("invalid", func(t *testing.T) {
 		_, err := loadExternalRoutes(map[string]any{
@@ -203,6 +104,12 @@ func TestService_GetExternalRoutes(t *testing.T) {
 	assert.Len(t, routes, 2)
 	assert.Equal(t, "localhost:5000", routes["reg.example.com"])
 	assert.Equal(t, "127.0.0.1:6379", routes["cache.example.com"])
+
+	target, ok := svc.LookupExternalRoute("reg.example.com")
+	assert.True(t, ok)
+	assert.Equal(t, "localhost:5000", target)
+	_, ok = svc.LookupExternalRoute("other.example.com")
+	assert.False(t, ok)
 }
 
 func TestService_GetExternalRoutes_Empty(t *testing.T) {

@@ -59,8 +59,8 @@ func TestReloadRuntime_ManagementHostsIncludeCIDomain(t *testing.T) {
 	_, cfg := readSetImageConfig(t, setImageTOML)
 	publicTLS := inmocks.NewMockPublicTLSService(t)
 	publicTLS.EXPECT().SetAdditionalHosts(mock.Anything, []string{"gordon.example", "ci.example"}).Once()
-	v, svc := newTestServicesWithContainer(t, publicTLS)
-	require.NoError(t, (&reloadRuntime{v: v, svc: svc, log: zerowrap.Default()}).Apply(ctx, cfg))
+	_, svc := newTestServicesWithContainer(t, publicTLS)
+	require.NoError(t, (&reloadRuntime{svc: svc, log: zerowrap.Default()}).Apply(ctx, cfg))
 }
 
 func TestInstallationImagePolicy_AliasesCIDomain(t *testing.T) {
@@ -101,7 +101,7 @@ func ciEdgeServices(t *testing.T, cfg Config) *services {
 	authSvc := auth.NewService(auth.Config{Enabled: true, AuthType: domain.AuthTypeToken, TokenSecret: []byte("0123456789abcdef0123456789abcdef")},
 		outmocks.NewMockTokenStore(t), log)
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{}).Maybe()
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false).Maybe()
 	proxyCfg, err := buildProxyConfig(cfg, log)
 	require.NoError(t, err)
 	svc := &services{

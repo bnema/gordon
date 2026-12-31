@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"maps"
+	"slices"
+	"time"
+)
 
 // App state records are persistence shapes: the store adapter serializes them as
 // JSON, the apps use case orchestrates transitions. No secret VALUES
@@ -77,6 +81,32 @@ type AppListenerReservation struct {
 	ContainerID string `json:"container_id,omitempty"`
 }
 
+// AppBackendBinds are the loopback binds the engine reports for the running
+// container of one service, by container port.
+type AppBackendBinds struct {
+	App         string
+	Service     string
+	ContainerID string
+	TCP         map[int]int
+	UDP         map[int]int
+}
+
+// Claims returns the Gordon-generated reservations of the binds.
+func (b AppBackendBinds) Claims() []AppListenerReservation {
+	claims := make([]AppListenerReservation, 0, len(b.TCP)+len(b.UDP))
+	add := func(proto string, binds map[int]int) {
+		for _, port := range slices.Sorted(maps.Keys(binds)) {
+			claims = append(claims, AppListenerReservation{
+				Proto: proto, IP: "127.0.0.1", Port: binds[port], Service: b.Service, App: b.App,
+				Owner: OwnerGordonBackend, ContainerID: b.ContainerID,
+			})
+		}
+	}
+	add("tcp", b.TCP)
+	add("udp", b.UDP)
+	return claims
+}
+
 // AppDesiredRevision is one accepted desired revision.
 type AppDesiredRevision struct {
 	SetImage        *AppSetImageProvenance   `json:"set_image,omitempty"`
@@ -139,14 +169,17 @@ func (s AppEffectiveService) BackendForProtocol(containerPort int, protocol Netw
 }
 
 type AppEffectiveService struct {
-	Resources         *AppResources `json:"resources,omitempty"`
-	EffectiveRevision string        `json:"effective_revision"`
-	ActivatedBy       string        `json:"activated_by"`
-	ActivatedAt       time.Time     `json:"activated_at"`
-	Image             string        `json:"image"`
-	Digest            string        `json:"digest,omitempty"`
-	Container         string        `json:"container,omitempty"`
-	Spec              AppService    `json:"spec"`
+	Resources *AppResources `json:"resources,omitempty"`
+	// Policy is the installation policy the container was created with. Nil
+	// for containers recorded before it was stored: unknown, not unlimited.
+	Policy            *AppContainerPolicy `json:"policy,omitempty"`
+	EffectiveRevision string              `json:"effective_revision"`
+	ActivatedBy       string              `json:"activated_by"`
+	ActivatedAt       time.Time           `json:"activated_at"`
+	Image             string              `json:"image"`
+	Digest            string              `json:"digest,omitempty"`
+	Container         string              `json:"container,omitempty"`
+	Spec              AppService          `json:"spec"`
 	// BackendBinds maps container port -> 127.0.0.1 host port for the
 	// Gordon-published loopback backends. Readiness and the proxy dial
 	// these binds: they work rootless-first (no container-IP route
@@ -214,6 +247,10 @@ type AppOperationRequest struct {
 
 // AppOperationKindDeploy is the operation kind of a revision deploy.
 const AppOperationKindDeploy = "deploy"
+
+// AppOperationRetention is the number of finished operation journals kept per
+// app. A request key can be replayed only while its journal is kept.
+const AppOperationRetention = 200
 
 // AppOperationRequestFor builds the request identity of one app
 // mutation from the caller's inputs: the resolved revision is never

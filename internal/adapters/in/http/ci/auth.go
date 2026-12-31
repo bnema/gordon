@@ -8,6 +8,7 @@ import (
 	"bnema.dev/zerowrap"
 
 	"github.com/bnema/gordon/internal/adapters/dto"
+	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	"github.com/bnema/gordon/internal/domain"
 )
 
@@ -44,7 +45,7 @@ func (h *Handler) requireCaller(w http.ResponseWriter, r *http.Request, registry
 		return r, caller{}, false
 	}
 	log := zerowrap.FromCtx(r.Context())
-	log.Debug().Str("principal", c.principal.String()).Msg("ci-access token accepted")
+	log.Debug().Str("principal", httphelper.LogValue(c.principal.String())).Msg("ci-access token accepted")
 	return r.WithContext(context.WithValue(r.Context(), callerKey{}, c)), c, true
 }
 

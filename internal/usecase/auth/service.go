@@ -487,9 +487,12 @@ func (s *Service) RevokeAllTokens(ctx context.Context) (int, error) {
 	})
 	log := zerowrap.FromCtx(ctx)
 
-	tokens, err := s.tokenStore.ListTokens(ctx)
-	if err != nil {
-		return 0, log.WrapErr(err, "failed to list tokens")
+	// Revoke every readable token even when some could not be read, then
+	// report the failure: a partial revocation must never look complete.
+	tokens, listErr := s.tokenStore.ListTokens(ctx)
+	var failures []error
+	if listErr != nil {
+		failures = append(failures, fmt.Errorf("failed to list tokens: %w", listErr))
 	}
 
 	revoked := 0
@@ -499,16 +502,22 @@ func (s *Service) RevokeAllTokens(ctx context.Context) (int, error) {
 		}
 		if err := s.tokenStore.Revoke(ctx, token.ID); err != nil {
 			log.Warn().Err(err).Str("token_id", token.ID).Msg("failed to revoke token")
+			failures = append(failures, fmt.Errorf("revoke token %s: %w", token.ID, err))
 			continue
 		}
 		revoked++
+	}
+
+	if err := errors.Join(failures...); err != nil {
+		return revoked, log.WrapErr(err, "some tokens may still be valid")
 	}
 
 	log.Info().Int("count", revoked).Msg("all tokens revoked")
 	return revoked, nil
 }
 
-// ListTokens returns all stored tokens.
+// ListTokens returns all stored tokens. On error it still returns the tokens
+// that could be read.
 func (s *Service) ListTokens(ctx context.Context) ([]domain.Token, error) {
 	ctx = zerowrap.CtxWithFields(ctx, map[string]any{
 		zerowrap.FieldLayer:   "usecase",
@@ -518,7 +527,7 @@ func (s *Service) ListTokens(ctx context.Context) ([]domain.Token, error) {
 
 	tokens, err := s.tokenStore.ListTokens(ctx)
 	if err != nil {
-		return nil, log.WrapErr(err, "failed to list tokens")
+		return tokens, log.WrapErr(err, "failed to list tokens")
 	}
 
 	return tokens, nil

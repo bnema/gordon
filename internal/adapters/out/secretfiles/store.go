@@ -53,7 +53,7 @@ func NewStore(dataDir string) (*Store, error) {
 	if !info.IsDir() {
 		return nil, errors.New("secret files: base directory must be a directory, not a symlink")
 	}
-	if err := os.Chmod(dir, dirMode); err != nil {
+	if err := os.Chmod(dir, dirMode); err != nil { //nolint:gosec // G302: a directory needs its execute bit
 		return nil, fmt.Errorf("secret files: chmod base directory: %w", err)
 	}
 	root, err := os.OpenRoot(dir)

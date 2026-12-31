@@ -150,40 +150,20 @@ func TestToken_RateLimited(t *testing.T) {
 		"the limiter covers only the token endpoint")
 }
 
-// TestToken_BoundsWaitersOnIdentityProvider runs in a synctest bubble: the
-// handlers are called directly with recorders (no sockets), and Verify
-// blocks until its context ends, as a JWKS refresh wait does.
-func TestToken_BoundsWaitersOnIdentityProvider(t *testing.T) {
+// TestToken_BoundsWaitOnIdentityProvider runs in a synctest bubble: the
+// handler is called directly with a recorder (no sockets), and Verify blocks
+// until its context ends, as a JWKS refresh wait does.
+func TestToken_BoundsWaitOnIdentityProvider(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h := newHarness(t, func(d *Deps) { d.MaxTokenWaiters = 2 })
+		h := newHarness(t)
 		h.identity.block = func(ctx context.Context) error {
 			<-ctx.Done()
 			return errors.Join(domain.ErrIdentityProviderUnavailable, ctx.Err())
 		}
-
 		start := time.Now()
-		results := make(chan *httptest.ResponseRecorder, 2)
-		for range 2 {
-			go func() { results <- h.serve(tokenRequest("oidc", "jwt-web", "")) }()
-		}
-		synctest.Wait()
-		require.Equal(t, int32(2), h.identity.calls.Load(), "both waiters reached Verify")
-
 		rec := h.serve(tokenRequest("oidc", "jwt-web", ""))
-		assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "a waiter beyond the cap is refused at once")
-		assert.NotEmpty(t, rec.Header().Get("Retry-After"))
-		assert.Zero(t, time.Since(start))
-		assert.Equal(t, int32(2), h.identity.calls.Load())
-
-		for range 2 {
-			rec := <-results
-			assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
-			assert.Equal(t, "30", rec.Header().Get("Retry-After"))
-		}
-		assert.Equal(t, maxVerifyWait, time.Since(start), "each waiter gives up at the verify deadline")
-
-		// The slots are released.
-		h.identity.block = nil
-		decodeToken(t, h.serve(tokenRequest("oidc", "jwt-web", "?scope=repository:web:push")))
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		assert.Equal(t, "30", rec.Header().Get("Retry-After"))
+		assert.Equal(t, maxVerifyWait, time.Since(start), "the request gives up at the verify deadline")
 	})
 }

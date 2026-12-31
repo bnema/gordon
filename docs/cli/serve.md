@@ -34,16 +34,19 @@ Gordon looks for configuration in this order:
 1. Path specified with `--config`
 2. `/etc/gordon/gordon.toml`
 3. `~/.config/gordon/gordon.toml`
-4. `./gordon.toml`
+
+The current directory is not searched. Pass `--config ./gordon.toml` to use a file there. If a file in one of these locations exists but cannot be read, Gordon fails instead of using the next one.
 
 ### First Run
 
-On first run without a config file, Gordon creates a default configuration at `~/.config/gordon/gordon.toml`.
+Gordon does not create a config file, and the built-in defaults are not enough to start: authentication needs `auth.secrets_backend`. Before the first run, copy `gordon.toml.example` and edit it. This command replaces an existing file:
 
 ```bash
-# First run - creates default config
+mkdir -p ~/.config/gordon
+curl -fsSL --output ~/.config/gordon/gordon.toml \
+  https://raw.githubusercontent.com/bnema/gordon/main/gordon.toml.example
+nano ~/.config/gordon/gordon.toml
 gordon serve
-# Edit the config, then restart
 ```
 
 ### Examples
@@ -104,16 +107,23 @@ sudo loginctl enable-linger $USER
 5. Create storage directories
 6. Initialize services (registry, proxy, auth)
 7. Register event handlers
-8. Start config file watcher
-9. Start HTTP servers
-10. Run best-effort startup recovery (reconcile apps intended to run from active state)
+8. Start config file watcher; changes are held until the next step ends
+9. Replace the recorded container ports of apps with the ones the engine reports now
+10. Start HTTP servers and the local admin socket
+11. Run best-effort startup recovery (reconcile apps intended to run from active state)
 
 ### Startup Recovery
 
-After Gordon starts, including after a host reboot, it runs a best-effort recovery pass once the listeners are bound. Errors are logged, but Gordon keeps starting.
+Every start, including after a host reboot, has two steps. If the container engine does not answer at all, Gordon does not start.
+
+Before it opens any listener, Gordon replaces the recorded container ports with the ones the engine reports now. A service whose ports cannot be read is not routed until the startup recovery or a later monitor pass verifies it. If the app state store as a whole cannot be read or written during this step, Gordon stays up but routes no app and answers app changes with `503`. It retries every 15 seconds, and the log names the cause.
+
+One unreadable app record affects only that app, and the log names it. Gordon refuses new operations on that app. It does not route the app if its active state or stop intent is unreadable.
+
+Once the listeners are bound, Gordon runs a best-effort recovery pass. Errors are logged, but Gordon keeps starting.
 
 1. **Reconcile app boot state** - Gordon ensures apps intended to run are running from active state (stopped-intent apps stay stopped, pending desired revisions are never activated).
-4. **Start the background monitor** - Ongoing crash recovery resumes after the startup pass.
+2. **Start the background monitor** - Ongoing crash recovery resumes after the startup pass.
 
 Reload and startup recovery never activate pending desired app state, re-resolve images, or flip intent. They touch installation settings and runtime reconciliation only.
 

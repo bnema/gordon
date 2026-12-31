@@ -12,6 +12,7 @@ import (
 	"bnema.dev/zerowrap"
 
 	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
+	proxyadapter "github.com/bnema/gordon/internal/adapters/in/http/proxy"
 	trafficadapter "github.com/bnema/gordon/internal/adapters/in/traffic"
 	"github.com/bnema/gordon/internal/boundaries/in"
 	"github.com/bnema/gordon/internal/domain"
@@ -304,13 +305,22 @@ func registerSmartTCPHTTPServers(manager *trafficadapter.Manager, cfg Config, ht
 	httpProtos.SetUnencryptedHTTP2(true)
 	for name := range next {
 		if httpHandler != nil {
-			manager.SetSmartTCPHTTPServer(name, httpHandler, &httpProtos)
+			manager.SetSmartTCPHTTPServer(name, entryPointHandler(cfg, name, httpHandler), &httpProtos)
 		}
 		if httpsHandler != nil && tlsConfig != nil {
-			manager.SetSmartTCPTLSServer(name, httpsHandler, tlsConfig)
+			manager.SetSmartTCPTLSServer(name, entryPointHandler(cfg, name, httpsHandler), tlsConfig)
 		}
 	}
 	return next
+}
+
+// entryPointHandler limits an entrypoint that serves no HTTP host to ACME
+// challenges, HTTPS redirects and CA onboarding.
+func entryPointHandler(cfg Config, name string, handler http.Handler) http.Handler {
+	if traffic.ServesHTTPRoutes(cfg.EntryPoints, name) {
+		return handler
+	}
+	return proxyadapter.WithoutRoutes(handler)
 }
 
 func smartTCPHTTPServerNames(cfg Config) map[string]struct{} {
@@ -337,7 +347,7 @@ func registerTLSMuxHTTPServers(manager *trafficadapter.Manager, cfg Config, http
 		return next
 	}
 	for name := range next {
-		manager.SetTLSHTTPServer(name, httpsHandler, tlsConfig)
+		manager.SetTLSHTTPServer(name, entryPointHandler(cfg, name, httpsHandler), tlsConfig)
 	}
 	return next
 }

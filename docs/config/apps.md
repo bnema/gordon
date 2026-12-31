@@ -133,7 +133,7 @@ memory_swap = "512m"
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `cpus` | number | Positive CPU quota in cores; fractional values are allowed. |
+| `cpus` | number | CPU quota in cores, at least `0.01`; fractional values are allowed. |
 | `memory` | string | Positive hard memory limit with `b`, `k`, `m`, or `g` units (case-insensitive, powers of 1024). |
 | `memory_swap` | string | Optional total memory plus swap allowance; requires explicit `memory` and must be at least that limit. Equal values disable swap. |
 
@@ -214,7 +214,37 @@ TLS applies to public interfaces only; an internal interface never declares `tls
 
 Each app gets a private network automatically. `[[network.shared]]` adds services to named shared networks, created/reused only within verified Gordon ownership. Deploy adds AND removes memberships without disconnecting unrelated services.
 
-Services of the same app communicate over that private network and resolve each other by service alias. Different apps are isolated by default; cross-app traffic requires both services to declare the same `[[network.shared]]` membership. See [Network Isolation](./network-isolation.md).
+Services of the same app communicate over that private network and resolve each other by service name. Different apps are isolated by default; cross-app traffic requires both services to declare the same `[[network.shared]]` membership. See [Network Isolation](./network-isolation.md).
+
+### Names on Shared Networks
+
+On a shared network, a service answers to:
+
+- `<app>--<service>`, with `.` and `_` in the service name written as `-`. A name longer than 63 characters is cut and ends with a hash.
+- the `aliases` of the membership.
+
+The bare service name resolves only inside the app. A service on a shared network also has `<app>--<service>` as its container hostname; other services keep the service name as hostname.
+
+```toml
+[[network.shared]]
+network = "backend"
+services = ["db"]
+aliases = ["primary-db"]   # in app "blog": other apps use blog--db or primary-db
+```
+
+Alias rules:
+
+- `aliases` needs a membership with exactly one service.
+- An alias is a DNS label, listed once, without `--`.
+- An alias cannot be the name of another service of the app. The enrolled service's own name is allowed.
+- An app declares one `[[network.shared]]` block per network.
+- A published name belongs to one app on a network. An alias cannot be a name that another app publishes there, or the name of a service of another app that joins the network.
+
+Limits:
+
+- A shared network name has at most 128 bytes.
+- An app has at most 10,000 reservations. Public HTTP hosts, TCP ports, UDP ports and names on shared networks count. On each network the app joins, every service of the app counts once. Each service on that network counts once more, plus once per alias.
+- Gordon checks both limits at apply, also for an unchanged manifest and a dry run. Stored apps keep running and can still be deployed.
 
 ## Telemetry
 

@@ -40,7 +40,7 @@ func TestAppTrafficPublisher_PublishesIndexOnlyAfterGraphApply(t *testing.T) {
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(first, true, nil).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, edgeConfig())
 	require.NoError(t, publisher.RebuildTraffic(ctx))
 	backend, _, ok := index.LookupRoute("blog.example.com")
 	require.True(t, ok)
@@ -90,7 +90,7 @@ func TestAppTrafficPublisher_GraphFailureKeepsPreviousGeneration(t *testing.T) {
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(first, true, nil).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, edgeConfig())
 	require.NoError(t, publisher.RebuildTraffic(ctx))
 
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
@@ -125,14 +125,13 @@ func TestAppTrafficPublisher_WithdrawalStaysFailClosedWhenGraphApplyFails(t *tes
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(served, true, nil).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, edgeConfig())
 	require.NoError(t, publisher.RebuildTraffic(ctx))
 	_, _, ok := index.LookupRoute("blog.example.com")
 	require.True(t, ok)
 
 	// The withdrawal clears the binds, then the graph apply is rejected.
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(served, true, nil).Once()
-	state.EXPECT().SaveActive(mock.Anything, mock.Anything).Return(nil).Once()
+	state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(nil).Once()
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(withdrawn, true, nil).Once()
@@ -164,7 +163,7 @@ func TestAppTrafficPublisher_ProjectionFailureAppliesNoGraph(t *testing.T) {
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(first, true, nil).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, edgeConfig())
 	require.NoError(t, publisher.RebuildTraffic(ctx))
 
 	state.EXPECT().ListApps(mock.Anything).Return(nil, assert.AnError).Once()
@@ -181,50 +180,23 @@ func TestAppTrafficPublisher_ProjectionFailureAppliesNoGraph(t *testing.T) {
 	assert.Equal(t, 32770, backend.Port)
 }
 
-func TestSetImageCIDomainCollisionKeepsPublishedState(t *testing.T) {
-	ctx := context.Background()
-	state := outmocks.NewMockAppState(t)
-	svc, index := newPublisherServices(state)
-	active := servedActive("c-1", 32770)
-	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Times(3)
-	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Times(3)
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(active, true, nil).Times(3)
-	publisher := newAppTrafficPublisher(svc, Config{})
-	require.NoError(t, publisher.RebuildTraffic(ctx))
-	var cfg Config
-	cfg.Auth.Enabled = true
-	cfg.Server.CIDomain = " BLOG.EXAMPLE.COM "
-	snapshot, err := buildSetImageSnapshot(Config{})
-	require.NoError(t, err)
-	svc.setImageSnapshot.Store(&snapshot)
-	before := svc.setImageSnapshot.Load()
-	// Runtime reload rejects the colliding detached host view before publishing policies.
-	svc.appTrafficPublisher = publisher
-	plan, err := (&reloadRuntime{svc: svc}).prepare(ctx, cfg)
-	require.NoError(t, err)
-	require.ErrorContains(t, (&reloadRuntime{svc: svc}).applyServing(ctx, cfg, plan), "collides with an app host")
-	require.Same(t, before, svc.setImageSnapshot.Load())
-	_, _, ok := index.LookupRoute("blog.example.com")
-	require.True(t, ok)
-	require.Empty(t, publisher.cfg.Server.CIDomain)
-	require.NoError(t, publisher.RebuildTraffic(ctx))
-}
-
 func TestAppTrafficPublisher_HoldLifecycle(t *testing.T) {
 	for _, failApply := range []bool{false, true} {
 		t.Run(fmt.Sprintf("apply_failure=%t", failApply), func(t *testing.T) {
 			ctx := context.Background()
 			state := outmocks.NewMockAppState(t)
 			svc, index := newPublisherServices(state)
-			publisher := newAppTrafficPublisher(svc, Config{})
+			publisher := newReadyTrafficPublisher(svc, edgeConfig())
 			active := domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
 				"web": {Container: "c-1", Spec: httpAppSpec(), BackendBinds: map[int]int{8080: 32770}, UDPBackendBinds: map[int]int{8080: 32771}},
 			}}
 			state.EXPECT().LoadActive(mock.Anything, "blog").RunAndReturn(func(context.Context, string) (domain.AppActive, bool, error) {
 				return active, true, nil
 			})
-			state.EXPECT().SaveActive(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, updated domain.AppActive) error {
-				active = updated
+			state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").RunAndReturn(func(context.Context, string, string) error {
+				web := active.Services["web"]
+				web.BackendBinds, web.UDPBackendBinds = nil, nil
+				active.Services["web"] = web
 				return nil
 			})
 			state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil)

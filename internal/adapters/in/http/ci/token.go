@@ -11,6 +11,7 @@ import (
 	"github.com/bnema/gordon/internal/adapters/dto"
 	"github.com/bnema/gordon/internal/adapters/in/http/appapi"
 	authhttp "github.com/bnema/gordon/internal/adapters/in/http/auth"
+	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	"github.com/bnema/gordon/internal/domain"
 )
 
@@ -34,7 +35,7 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 	principal, err := h.verify(r.Context(), jwt)
 	if err != nil {
 		if errors.Is(err, domain.ErrIdentityProviderUnavailable) {
-			log.Warn().Err(err).Msg("CI token request: identity provider unavailable")
+			log.Warn().Err(httphelper.LogError(err)).Msg("CI token request: identity provider unavailable")
 			appapi.WriteError(w, err)
 			return
 		}
@@ -45,22 +46,16 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 
 	scopes, ok := h.grantedScopes(r, principal)
 	if !ok {
-		log.Warn().Str("principal", principal.String()).Msg("CI token request: no set-image policy grants the requested scope")
+		log.Warn().Str("principal", httphelper.LogValue(principal.String())).Msg("CI token request: no set-image policy grants the requested scope")
 		writeJSON(w, http.StatusForbidden, dto.ErrorResponse{Error: "forbidden: no set-image policy grants the requested scope"})
 		return
 	}
 	h.issue(w, r, principal, scopes)
 }
 
-// verify runs workload identity verification under a waiter slot and a
-// bounded deadline, so requests stuck behind a JWKS refresh cannot pile up.
+// verify runs workload identity verification under a bounded deadline. The
+// identity service caps how many requests wait for issuer keys.
 func (h *Handler) verify(ctx context.Context, jwt string) (domain.WorkloadPrincipal, error) {
-	select {
-	case h.waiters <- struct{}{}:
-		defer func() { <-h.waiters }()
-	default:
-		return domain.WorkloadPrincipal{}, errors.Join(domain.ErrIdentityProviderUnavailable, errors.New("too many pending identity verifications"))
-	}
 	ctx, cancel := context.WithTimeout(ctx, maxVerifyWait)
 	defer cancel()
 	return h.deps.Identity.Verify(ctx, jwt)
@@ -105,7 +100,7 @@ func (h *Handler) issue(w http.ResponseWriter, r *http.Request, principal domain
 	ttl := min(h.deps.Auth.GetAccessTokenTTL(), maxCIAccessTTL)
 	token, err := h.deps.Auth.GenerateCIAccessToken(r.Context(), principal, scopes, ttl)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to mint ci-access token")
+		log.Error().Err(httphelper.LogError(err)).Msg("failed to mint ci-access token")
 		writeJSON(w, http.StatusInternalServerError, dto.ErrorResponse{Error: "internal server error"})
 		return
 	}
@@ -114,7 +109,7 @@ func (h *Handler) issue(w http.ResponseWriter, r *http.Request, principal domain
 		ExpiresIn: int(ttl.Seconds()),
 		IssuedAt:  time.Now().UTC().Format(time.RFC3339),
 	})
-	log.Info().Str("principal", principal.String()).Strs("scopes", scopes).Msg("ci-access token issued")
+	log.Info().Str("principal", httphelper.LogValue(principal.String())).Strs("scopes", httphelper.LogValues(scopes)).Msg("ci-access token issued")
 }
 
 func unauthorizedBasic(w http.ResponseWriter) {

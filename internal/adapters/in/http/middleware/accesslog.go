@@ -4,10 +4,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"bnema.dev/zerowrap"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	out "github.com/bnema/gordon/internal/boundaries/out"
@@ -16,8 +19,9 @@ import (
 // AccessLogger is a middleware that writes one access-log entry per HTTP request
 // to the provided writer. It runs alongside (not instead of) RequestLogger.
 //
-// When excludeHealthChecks is true, requests from the Gordon health prober
-// (UA prefix out.HealthCheckUserAgentPrefix) or from loopback IPs are not logged.
+// When excludeHealthChecks is true, direct loopback requests with the health
+// check User-Agent are not logged (see isLocalHealthCheck). Gordon's own prober
+// calls app backends directly and does not pass through this middleware.
 //
 // Write failures are reported as warnings through the application logger and
 // never fail the HTTP response.
@@ -37,54 +41,89 @@ func AccessLogger(writer out.AccessLogWriter, excludeHealthChecks bool, log zero
 			// original remote address before any mutation.
 			clientIP := GetClientIP(r, trustedNets)
 
-			next.ServeHTTP(rw, r)
+			// Decide before the inner handler can change the request.
+			skip := excludeHealthChecks && isLocalHealthCheck(r, trustedNets)
 
-			// Apply health-check exclusion after the response so the request
-			// always completes — we just skip writing the log entry.
-			// UA check uses the shared domain constant so the prober and this
-			// filter can never drift. Loopback check uses the shared helper list.
-			if excludeHealthChecks {
-				if strings.HasPrefix(r.UserAgent(), out.HealthCheckUserAgentPrefix) ||
-					httphelper.IsTrustedProxy(clientIP, httphelper.LocalhostNets) {
+			// A handler that aborts the connection panics. That request must be
+			// logged too, and the panic must continue.
+			defer func() {
+				panicked := recover()
+				if panicked != nil {
+					defer panic(panicked)
+				}
+				if skip {
 					return
 				}
-			}
-
-			// Capture end time once; use it for both duration and entry timestamp
-			// so the two values are derived from the same instant.
-			end := time.Now()
-			durationMS := float64(end.Sub(start).Microseconds()) / 1000.0
-
-			entry := out.AccessLogEntry{
-				Time:       end.UTC(),
-				ClientIP:   clientIP,
-				Method:     r.Method,
-				Host:       r.Host,
-				Path:       r.URL.Path,
-				Query:      sanitizeLoggedQuery(r.URL.RawQuery),
-				Status:     rw.StatusCode(),
-				BytesSent:  rw.BytesWritten(),
-				DurationMS: durationMS,
-				UserAgent:  r.UserAgent(),
-				Referer:    sanitizeLoggedReferer(r.Referer()),
-				RequestID:  requestID,
-				Proto:      r.Proto,
-			}
-
-			if err := writer.Write(entry); err != nil {
-				log.Warn().
-					Str(zerowrap.FieldLayer, "adapter").
-					Str(zerowrap.FieldAdapter, "http").
-					Str(zerowrap.FieldRequestID, requestID).
-					Str(zerowrap.FieldMethod, r.Method).
-					Str(zerowrap.FieldPath, r.URL.Path).
-					Int(zerowrap.FieldStatus, rw.StatusCode()).
-					Str(zerowrap.FieldClientIP, clientIP).
-					Err(err).
-					Msg("access log write failed")
-			}
+				writeAccessLog(writer, log, newAccessLogEntry(r, rw, start, clientIP, requestID, rw.loggedStatus(panicked)))
+			}()
+			next.ServeHTTP(rw, r)
 		})
 	}
+}
+
+// forwardingHeaders are set by proxies and tunnels on the requests they relay.
+var forwardingHeaders = []string{"X-Forwarded-For", "Forwarded", "X-Real-Ip", "Cf-Connecting-Ip", "Via"}
+
+// isLocalHealthCheck reports whether a request is a health check made on this
+// machine. The User-Agent is client-controlled and a loopback peer can be a
+// local tunnel or proxy carrying public traffic, so a request that was relayed,
+// or comes from a trusted proxy, never qualifies.
+func isLocalHealthCheck(r *http.Request, trustedNets []*net.IPNet) bool {
+	if !strings.HasPrefix(r.UserAgent(), out.HealthCheckUserAgentPrefix) ||
+		!httphelper.IsLocalhostRequest(r) || httphelper.IsTrustedSource(r, trustedNets) {
+		return false
+	}
+	return !slices.ContainsFunc(forwardingHeaders, func(name string) bool {
+		_, present := r.Header[name]
+		return present
+	})
+}
+
+func newAccessLogEntry(r *http.Request, rw *ResponseWriter, start time.Time, clientIP, requestID string, status int) out.AccessLogEntry {
+	// One end time for both the duration and the timestamp of the entry.
+	end := time.Now()
+	return out.AccessLogEntry{
+		Time:       end.UTC(),
+		ClientIP:   clientIP,
+		Method:     httphelper.LogMethod(r.Method),
+		Host:       httphelper.LogValue(r.Host),
+		Path:       httphelper.LogValue(r.URL.Path),
+		Query:      httphelper.LogValue(sanitizeLoggedQuery(r.URL.RawQuery)),
+		Status:     status,
+		BytesSent:  rw.BytesWritten(),
+		DurationMS: float64(end.Sub(start).Microseconds()) / 1000.0,
+		UserAgent:  httphelper.LogValue(r.UserAgent()),
+		Referer:    httphelper.LogValue(sanitizeLoggedReferer(r.Referer())),
+		RequestID:  requestID,
+		Proto:      r.Proto,
+	}
+}
+
+func writeAccessLog(writer out.AccessLogWriter, log zerowrap.Logger, entry out.AccessLogEntry) {
+	if err := writer.Write(entry); err != nil {
+		log.Warn().
+			Str(zerowrap.FieldLayer, "adapter").
+			Str(zerowrap.FieldAdapter, "http").
+			Str(zerowrap.FieldRequestID, entry.RequestID).
+			Str(zerowrap.FieldMethod, entry.Method).
+			Str(zerowrap.FieldPath, entry.Path).
+			Int(zerowrap.FieldStatus, entry.Status).
+			Str(zerowrap.FieldClientIP, entry.ClientIP).
+			Err(err).
+			Msg("access log write failed")
+	}
+}
+
+// RedactSpanQuery overwrites the query recorded on the current trace span with
+// the redaction used for logs. It must run inside the otelhttp handler, whose
+// own filter covers only a few cloud signature parameters.
+func RedactSpanQuery(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if span := trace.SpanFromContext(r.Context()); r.URL.RawQuery != "" && span.IsRecording() {
+			span.SetAttributes(attribute.String("url.query", sanitizeLoggedQuery(r.URL.RawQuery)))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func sanitizeLoggedReferer(referer string) string {
@@ -138,6 +177,8 @@ func sanitizeLoggedQuery(rawQuery string) string {
 
 func isSensitiveQueryKey(key string) bool {
 	switch strings.ToLower(key) {
+	case "x-amz-signature", "x-amz-credential", "x-amz-security-token", "x-goog-signature", "x-goog-credential":
+		return true
 	case "access_token", "api_key", "apikey", "auth", "bearer", "code", "credential", "credentials", "key", "password", "private_key", "refresh_token", "reset", "secret", "session", "session_id", "sig", "signature", "token":
 		return true
 	default:

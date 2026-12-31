@@ -2,7 +2,9 @@ package deployment
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 
 	outmocks "github.com/bnema/gordon/internal/boundaries/out/mocks"
 	"github.com/bnema/gordon/internal/domain"
+	"github.com/bnema/gordon/pkg/loglines"
 )
 
 // readySpec is an HTTP service whose readiness fails fast.
@@ -109,7 +112,7 @@ func TestRedactDiagnostics_RemovesSecretValues(t *testing.T) {
 		Name: "web", Secrets: map[string]string{"DATABASE_URL": "database-url"},
 	}}
 
-	got := svc.redactDiagnostics(context.Background(), "blog", p, []string{"connect failed for supersecret", "still running"})
+	got := svc.redactDiagnostics(context.Background(), "blog", p, logLines("connect failed for supersecret", "still running"))
 
 	assert.Equal(t, []string{"connect failed for [redacted]", "still running"}, got)
 }
@@ -127,7 +130,7 @@ func TestRedactDiagnostics_DropsWhenSecretUnreadable(t *testing.T) {
 		Name: "web", Secrets: map[string]string{"DATABASE_URL": "database-url"},
 	}}
 
-	assert.Nil(t, svc.redactDiagnostics(context.Background(), "blog", p, []string{"supersecret leaked"}))
+	assert.Nil(t, svc.redactDiagnostics(context.Background(), "blog", p, logLines("supersecret leaked")))
 }
 
 // TestStopService_StopFailureSurfaces proves a runtime stop failure is
@@ -159,4 +162,54 @@ func TestStopService_WithdrawFailureBlocksStop(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, domain.AppStepFailed, step.State)
 	runtime.AssertNotCalled(t, "StopContainer", mock.Anything, mock.Anything, mock.Anything)
+}
+
+// No part of a secret may survive, whatever the overlap, order or line breaks.
+func TestRedactValues_CoversOverlapsAndLineBreaks(t *testing.T) {
+	const dsn = "postgres://blogapp:pw@db/blog"
+	for _, values := range [][]string{{"blogapp", dsn}, {dsn, "blogapp"}} {
+		assert.Equal(t, "cannot connect: [redacted]!", redactValues("cannot connect: "+dsn+"!", values))
+	}
+	assert.Equal(t, "x[redacted]y", redactValues("xabcdey", []string{"abcd", "cde"}), "partial overlap")
+	assert.Equal(t, "[redacted] [redacted]", redactValues("aaa aa", []string{"aa"}))
+	assert.Equal(t, "plain", redactValues("plain", []string{"other"}))
+}
+
+func TestRedactDiagnostics_MatchesMultilineValuesPerLine(t *testing.T) {
+	state, secrets := outmocks.NewMockAppState(t), outmocks.NewMockSecretProvider(t)
+	state.EXPECT().LoadOwnership(mock.Anything, "blog").Return(domain.AppOwnership{App: "blog", ID: "app-1"}, nil).Once()
+	secrets.EXPECT().GetSecret(mock.Anything, mock.Anything).Return("KEY-LINE-1\r\nKEY-LINE-2\n", nil).Once()
+	svc := NewService(Deps{State: state, Secrets: secrets}, zerowrap.Default())
+	p := pinnedService{name: "web", spec: domain.AppService{Name: "web", Secrets: map[string]string{"KEY": "key"}}}
+	assert.Equal(t, []string{"a [redacted]", "[redacted] b"},
+		svc.redactDiagnostics(t.Context(), "blog", p, logLines("a KEY-LINE-1", "KEY-LINE-2 b")))
+}
+
+func logLines(texts ...string) []loglines.Line {
+	lines := make([]loglines.Line, len(texts))
+	for i, text := range texts {
+		lines[i] = loglines.Line{Text: text}
+	}
+	return lines
+}
+
+func TestBoundDiagnostics(t *testing.T) {
+	lines := make([]string, failLogTailLines)
+	for i := range lines {
+		lines[i] = strings.Repeat("\x01", 1000) + strings.Repeat("x", 64<<10)
+	}
+	lines[len(lines)-1] = "\x1b[31mlast\tline\x00"
+	got := boundDiagnostics(lines)
+	require.Equal(t, "[31mlast\tline", got[len(got)-1])
+	encoded, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.Less(t, len(encoded), 2*maxDiagnosticBytes)
+	require.Greater(t, len(got), 10)
+	require.NotContains(t, got[0], "\x01")
+}
+
+func TestRedactCutSecret(t *testing.T) {
+	values := []string{"supersecret", "short"}
+	require.Equal(t, "token=[redacted]", redactCutSecret("token=supersec", values))
+	require.Equal(t, "nothing here", redactCutSecret("nothing here", values))
 }

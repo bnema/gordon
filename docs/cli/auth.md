@@ -24,20 +24,21 @@ Manage Gordon server authentication tokens.
 Store a pre-generated token for a remote Gordon server.
 
 ```bash
-gordon auth login --token <token> [options]
+gordon auth login [--token-file <path>] [options]
 ```
 
 ### Options
 
 | Option | Description |
 |--------|-------------|
-| `-t, --token` | **Required.** Authentication token to store |
+| `--token-file` | Read the token to store from a mode 0600 file |
+| `--json` | Output as JSON |
 
 Use the global `--remote, -r` flag to target a specific remote. See [CLI Overview](./index.md).
 
 ### Description
 
-Stores a token for use with a remote Gordon server. The `--token` flag is required — generate a token on the server with `gordon auth token generate`.
+With `--token-file`, stores a token for use with a remote Gordon server. Without it, verifies the stored token. Generate a token on the server with `gordon auth token generate`.
 
 When [pass](https://www.passwordstore.org/) is available, the token is stored encrypted at `gordon/remotes/<name>/token` and plaintext fields are cleared from `remotes.toml`. When `pass` is unavailable, the token is stored in plaintext with a warning.
 
@@ -45,9 +46,16 @@ The token is verified against `/admin/status` on a best-effort basis.
 
 ### Examples
 
+Put the token in a file that only you can read. This keeps it out of the shell history and the process list:
+
 ```bash
-gordon auth login --token <token>
-gordon auth login --remote prod --token <token>
+# Paste the token, press Enter, then Ctrl-D
+mkdir -p ~/.config/gordon
+install -m 600 /dev/null ~/.config/gordon/token
+cat > ~/.config/gordon/token
+
+gordon auth login --token-file ~/.config/gordon/token
+gordon auth login --remote prod --token-file ~/.config/gordon/token
 ```
 
 ### Output
@@ -55,7 +63,7 @@ gordon auth login --remote prod --token <token>
 When `pass` is available:
 
 ```text
-Token stored in pass for remote 'prod'
+Token stored for remote 'prod'
 ```
 
 When `pass` is not available:
@@ -136,6 +144,8 @@ Standard Go durations also work: `24h`, `30m`, `1h30m`
 Registry scopes: `push`, `pull`, `push,pull`
 
 Admin scopes: `admin:*:*`, `admin:apps:read`, `admin:apps:write`, `admin:config:read`, `admin:config:write`, `admin:status:read`, `admin:logs:read`, `admin:volumes:read`, `admin:volumes:write`
+
+A full registry scope such as `repository:myapp:pull,push` is stored as written, and `--repo` does not apply to it.
 
 Combine scopes with commas:
 
@@ -221,6 +231,8 @@ gordon auth token revoke a1b2c3d4-e5f6-7890-abcd-ef1234567890
 ```
 Token a1b2c3d4-e5f6-7890-abcd-ef1234567890 has been revoked.
 ```
+
+If the token store holds no token with that ID, the command fails and names the store it used, so a mistyped ID or a wrong config is not mistaken for a revocation. It also fails when the store cannot be listed completely and the ID is not in the readable part, because the token's presence cannot be verified. In both cases the ID is still added to the revocation list.
 
 ---
 
@@ -314,13 +326,22 @@ echo "$GORDON_TOKEN" | docker login -u ci-bot --password-stdin registry.mydomain
 
 ### Token Rotation
 
+Gordon keeps one token per subject. Generating a token for an existing subject replaces the previous one, which stops working within a few seconds.
+
 ```bash
-# Generate new token
+# Immediate replacement, for example after a leak
 gordon auth token generate --subject ci-bot --expiry 0
+```
 
-# Update CI secrets with new token
+To keep both tokens valid while you update your CI secrets, use a new subject:
 
-# Revoke old token
+```bash
+# Generate the next token
+gordon auth token generate --subject ci-bot-2 --expiry 0
+
+# Update CI secrets with the new token and username
+
+# Revoke the old token
 gordon auth token revoke <old-token-id>
 ```
 

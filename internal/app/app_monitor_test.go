@@ -45,22 +45,18 @@ func TestAppTrafficPublisher_WithdrawServiceIsFailClosedInStateAndIndex(t *testi
 	withdrawn := domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
 		"web": {Container: "c-1", Spec: httpAppSpec()},
 	}}
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(served, true, nil).Once()
-	state.EXPECT().SaveActive(mock.Anything, mock.MatchedBy(func(active domain.AppActive) bool {
-		service := active.Services["web"]
-		return service.BackendBinds == nil && service.UDPBackendBinds == nil
-	})).Return(nil).Once()
+	state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(nil).Once()
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(withdrawn, true, nil).Once()
 
 	// Serve the host first so the withdrawal has something to remove.
-	require.NoError(t, svc.appActivator.RebuildHostIndex(ctx, index, stubAppState{active: served}, nil, nil))
+	require.NoError(t, svc.appActivator.RebuildHostIndex(ctx, index, stubAppState{active: served}, nil, nil, nil))
 	backend, _, ok := index.LookupRoute("blog.example.com")
 	require.True(t, ok)
 	require.True(t, backend.Resolved(), "precondition: the host resolves to a loopback backend")
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, edgeConfig())
 	require.NoError(t, publisher.WithdrawService(ctx, "blog", "web"))
 
 	// The proxy fails closed on an unresolved backend (proxy/service.go
@@ -79,12 +75,11 @@ func TestAppTrafficPublisher_WithdrawServiceSurfacesStateFailure(t *testing.T) {
 	served := domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
 		"web": {Container: "c-1", Spec: httpAppSpec(), BackendBinds: map[int]int{8080: 32770}},
 	}}
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(served, true, nil).Once()
-	state.EXPECT().SaveActive(mock.Anything, mock.Anything).Return(assert.AnError).Once()
+	state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(assert.AnError).Once()
 
-	require.NoError(t, svc.appActivator.RebuildHostIndex(ctx, index, stubAppState{active: served}, nil, nil))
+	require.NoError(t, svc.appActivator.RebuildHostIndex(ctx, index, stubAppState{active: served}, nil, nil, nil))
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, edgeConfig())
 	err := publisher.WithdrawService(ctx, "blog", "web")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "persist fail-closed state")
@@ -99,12 +94,12 @@ func TestAppTrafficPublisher_WithdrawUnknownServiceIsANoop(t *testing.T) {
 	state := outmocks.NewMockAppState(t)
 	svc, _ := newPublisherServices(state)
 
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{App: "blog"}, true, nil).Once()
+	state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(nil).Once()
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{App: "blog"}, true, nil).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, edgeConfig())
 	require.NoError(t, publisher.WithdrawService(ctx, "blog", "web"))
 }
 
@@ -120,7 +115,7 @@ func TestAppTrafficPublisher_RebuildTrafficReprojectsVerifiedState(t *testing.T)
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(served, true, nil).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, edgeConfig())
 	require.NoError(t, publisher.RebuildTraffic(ctx))
 
 	backend, _, ok := index.LookupRoute("blog.example.com")
@@ -137,11 +132,11 @@ func TestAppTrafficPublisher_SerializesConcurrentPublication(t *testing.T) {
 		"web": {Container: "c-1", Spec: httpAppSpec(), BackendBinds: map[int]int{8080: 32770}},
 	}}
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(served, true, nil)
-	state.EXPECT().SaveActive(mock.Anything, mock.Anything).Return(nil)
+	state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(nil)
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil)
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil)
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, edgeConfig())
 	done := make(chan struct{})
 	for range 4 {
 		go func() {
@@ -183,12 +178,12 @@ func TestAppTrafficPublisher_WithdrawalIsIdempotent(t *testing.T) {
 	alreadyWithdrawn := domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
 		"web": {Container: "c-1", Spec: httpAppSpec()},
 	}}
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(alreadyWithdrawn, true, nil).Once()
+	state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(nil).Once()
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(alreadyWithdrawn, true, nil).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, edgeConfig())
 	require.NoError(t, publisher.WithdrawService(ctx, "blog", "web"))
 }
 
@@ -351,7 +346,7 @@ func TestAppTrafficPublisher_RebuildSkipsStoppedApps(t *testing.T) {
 		"web": {Container: "c-1", Spec: httpAppSpec(), BackendBinds: map[int]int{8080: 32770}},
 	}}
 	// Precondition: the host is routable while the app runs.
-	require.NoError(t, svc.appActivator.RebuildHostIndex(ctx, index, stubAppState{active: served}, nil, nil))
+	require.NoError(t, svc.appActivator.RebuildHostIndex(ctx, index, stubAppState{active: served}, nil, nil, nil))
 	backend, _, ok := index.LookupRoute("blog.example.com")
 	require.True(t, ok)
 	require.True(t, backend.Resolved())
@@ -360,7 +355,7 @@ func TestAppTrafficPublisher_RebuildSkipsStoppedApps(t *testing.T) {
 	state.EXPECT().LoadIntent(mock.Anything, "blog").
 		Return(domain.AppStopIntent{App: "blog", Stopped: true}, nil).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, edgeConfig())
 	require.NoError(t, publisher.RebuildTraffic(ctx))
 
 	backend, _, ok = index.LookupRoute("blog.example.com")
@@ -385,7 +380,7 @@ func TestAppTrafficPublisher_AdmissionHonorsContextCancellation(t *testing.T) {
 		return nil, nil
 	}).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, edgeConfig())
 	holding := make(chan struct{})
 	go func() {
 		defer close(holding)

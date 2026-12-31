@@ -4,6 +4,8 @@ package config
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,72 +64,65 @@ func (s *Service) Load(ctx context.Context) error {
 	})
 	log := zerowrap.FromCtx(ctx)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	newConfig := s.loadConfigValues()
-
-	externalRoutes, err := loadExternalRoutes(s.viper.Get("external_routes"))
+	cfg, err := s.Decode(ctx, s.viper)
 	if err != nil {
 		return log.WrapErr(err, "failed to load external routes")
 	}
-	newConfig.ExternalRoutes = externalRoutes
-
-	s.config = newConfig
+	s.Publish(cfg)
 
 	log.Info().
-		Int("server_port", s.config.ServerPort).
-		Int("registry_port", s.config.RegistryPort).
+		Int("server_port", cfg.ServerPort).
+		Int("registry_port", cfg.RegistryPort).
 		Msg("configuration loaded")
 
 	return nil
 }
 
-// Reload re-reads the configuration file from disk and loads it into memory.
-// This should be used when you want to pick up external changes to the config file.
-// It differs from Load() which only loads from cached viper values.
-func (s *Service) Reload(ctx context.Context) error {
-	ctx = zerowrap.CtxWithFields(ctx, map[string]any{
-		zerowrap.FieldLayer:   "usecase",
-		zerowrap.FieldUseCase: "Reload",
-	})
-	log := zerowrap.FromCtx(ctx)
-
-	// Re-read the config file from disk
-	if err := s.viper.ReadInConfig(); err != nil {
-		return log.WrapErr(err, "failed to read config file")
+// Decode reads the installation values of v without publishing them, so that a
+// caller can validate and apply them first.
+func (s *Service) Decode(_ context.Context, v *viper.Viper) (Config, error) {
+	cfg := loadConfigValues(v)
+	externalRoutes, err := loadExternalRoutes(v.Get("external_routes"))
+	if err != nil {
+		return Config{}, err
 	}
+	cfg.ExternalRoutes = externalRoutes
+	return cfg, nil
+}
 
-	// Load the values into memory
-	return s.Load(ctx)
+// Publish makes cfg, as returned by Decode, the values every reader sees.
+func (s *Service) Publish(cfg Config) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.config = cfg
 }
 
 // loadConfigValues loads installation config values from viper.
 // Retired application keys (routes, attachments, network_groups, auto,
 // preview) are NOT loaded here: presence fails startup/reload closed
 // with a config-retired diagnostic before any mutation.
-func (s *Service) loadConfigValues() Config {
+func loadConfigValues(v *viper.Viper) Config {
 	// RegistryDomain identifies the registry in image references. It may be a
 	// DNS name or an IP address (with an optional port). Fall back to the
 	// Gordon domain only for installations that share one public endpoint.
-	registryDomain := s.viper.GetString("server.registry_domain")
+	registryDomain := v.GetString("server.registry_domain")
 	if registryDomain == "" {
-		registryDomain = s.viper.GetString("server.gordon_domain")
+		registryDomain = v.GetString("server.gordon_domain")
 	}
 
-	legacyRegistryDomains := append([]string{}, s.viper.GetStringSlice("server.legacy_registry_domains")...)
+	legacyRegistryDomains := append([]string{}, v.GetStringSlice("server.legacy_registry_domains")...)
 
 	return Config{
-		ServerPort:            s.viper.GetInt("server.port"),
-		RegistryPort:          s.viper.GetInt("server.registry_port"),
+		ServerPort:            v.GetInt("server.port"),
+		RegistryPort:          v.GetInt("server.registry_port"),
 		RegistryDomain:        registryDomain,
 		LegacyRegistryDomains: legacyRegistryDomains,
-		DataDir:               s.viper.GetString("server.data_dir"),
-		NetworkIsolation:      s.viper.GetBool("network_isolation.enabled"),
-		NetworkPrefix:         s.viper.GetString("network_isolation.network_prefix"),
-		VolumeAutoCreate:      s.viper.GetBool("volumes.auto_create"),
-		VolumePrefix:          s.viper.GetString("volumes.prefix"),
-		VolumePreserve:        s.viper.GetBool("volumes.preserve"),
+		DataDir:               v.GetString("server.data_dir"),
+		NetworkIsolation:      v.GetBool("network_isolation.enabled"),
+		NetworkPrefix:         v.GetString("network_isolation.network_prefix"),
+		VolumeAutoCreate:      v.GetBool("volumes.auto_create"),
+		VolumePrefix:          v.GetString("volumes.prefix"),
+		VolumePreserve:        v.GetBool("volumes.preserve"),
 		ExternalRoutes:        make(map[string]string),
 	}
 }
@@ -177,12 +172,25 @@ func loadExternalRoutes(raw any) (map[string]string, error) {
 	return result, nil
 }
 
-// loadStringArrayMap loads a map[string][]string from a viper value.
+// Watch calls onChange when the config file changes. It reads nothing into the
+// shared instance and publishes nothing: that is left to the caller.
 func (s *Service) Watch(ctx context.Context, onChange func()) error {
 	log := zerowrap.FromCtx(ctx)
-	s.viper.OnConfigChange(s.configChangeCallback(ctx, onChange))
-
-	s.viper.WatchConfig()
+	path := s.viper.ConfigFileUsed()
+	if path == "" {
+		log.Info().Msg("no config file to watch")
+		return nil
+	}
+	// Viper reads the file into the instance that watches it, so the shared
+	// one must not watch.
+	watcher := viper.New()
+	watcher.SetConfigFile(path)
+	// As at startup, a file without a known extension is TOML.
+	if !slices.Contains(viper.SupportedExts, strings.TrimPrefix(filepath.Ext(path), ".")) {
+		watcher.SetConfigType("toml")
+	}
+	watcher.OnConfigChange(s.configChangeCallback(ctx, onChange))
+	watcher.WatchConfig()
 	log.Info().Msg("watching for configuration changes")
 
 	return nil
@@ -251,6 +259,14 @@ func (s *Service) GetVolumeConfig() (autoCreate bool, prefix string, preserve bo
 	return s.config.VolumeAutoCreate, s.config.VolumePrefix, s.config.VolumePreserve
 }
 
+// LookupExternalRoute returns the target of one external route.
+func (s *Service) LookupExternalRoute(host string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	target, ok := s.config.ExternalRoutes[host]
+	return target, ok
+}
+
 // GetExternalRoutes returns all configured external routes.
 func (s *Service) GetExternalRoutes() map[string]string {
 	s.mu.RLock()
@@ -279,8 +295,8 @@ func ExtractDomainFromImageName(imageName string) (string, bool) {
 	return "", false
 }
 
-// configChangeCallback leaves Viper watcher ownership unchanged while suppressing
-// reads and reloads after the daemon cancels its watcher context.
+// configChangeCallback reports a change, except after the daemon cancels its
+// watcher context or right after this service saved the file.
 func (s *Service) configChangeCallback(ctx context.Context, onChange func()) func(fsnotify.Event) {
 	log := zerowrap.FromCtx(ctx)
 
@@ -296,16 +312,6 @@ func (s *Service) configChangeCallback(ctx context.Context, onChange func()) fun
 		}
 
 		log.Info().Str("file", e.Name).Msg("config file changed")
-
-		if err := s.viper.ReadInConfig(); err != nil {
-			log.WrapErr(err, "failed to reload config")
-			return
-		}
-
-		if err := s.Load(ctx); err != nil {
-			log.WrapErr(err, "failed to load updated config")
-			return
-		}
 
 		if onChange != nil {
 			onChange()

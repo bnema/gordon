@@ -1,15 +1,20 @@
 package middleware
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"bnema.dev/zerowrap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
+	"github.com/bnema/gordon/internal/adapters/out/httpprober"
 	out "github.com/bnema/gordon/internal/boundaries/out"
 )
 
@@ -149,55 +154,79 @@ func TestAccessLogger_RequestIDReused(t *testing.T) {
 	assert.Equal(t, "fixed-id-123", mock.entries[0].RequestID)
 }
 
-func TestAccessLogger_ExcludeHealthCheckUA(t *testing.T) {
-	mock := &mockAccessLogWriter{}
-	log := testLogger()
+// A tunnel or proxy on loopback carries public clients, which can send the
+// health check User-Agent.
+func TestAccessLogger_RelayedHealthCheckImitationsAreLogged(t *testing.T) {
+	cases := map[string]func(*http.Request){
+		"trusted proxy peer": func(r *http.Request) { r.RemoteAddr = "127.0.0.2:54321" },
+	}
+	for _, header := range []string{"X-Forwarded-For", "Forwarded", "X-Real-IP", "Cf-Connecting-IP", "Via"} {
+		cases[header] = func(r *http.Request) { r.Header.Set(header, "") }
+	}
+	for name, set := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockAccessLogWriter{}
+			nets := httphelper.ParseTrustedProxies([]string{"127.0.0.2"})
+			handler := AccessLogger(mock, true, testLogger(), nets)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// The decision must not depend on what handlers leave behind.
+				r.Header = http.Header{}
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = "127.0.0.1:54321"
+			req.Header.Set("User-Agent", "Gordon-HealthCheck/1.0")
+			set(req)
+			handler.ServeHTTP(httptest.NewRecorder(), req)
 
-	handler := AccessLogger(mock, true, log, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
-	req.Header.Set("User-Agent", "Gordon-HealthCheck/1.0")
-	rw := httptest.NewRecorder()
-
-	handler.ServeHTTP(rw, req)
-
-	assert.Empty(t, mock.entries, "health-check request should not be logged")
+			assert.Len(t, mock.entries, 1)
+		})
+	}
 }
 
-func TestAccessLogger_ExcludeLoopbackIP(t *testing.T) {
-	mock := &mockAccessLogWriter{}
-	log := testLogger()
+func TestAccessLogger_RealProbe(t *testing.T) {
+	for name, tc := range map[string]struct {
+		exclude bool
+		entries int
+	}{
+		"skipped when the option is on": {true, 0},
+		"logged when the option is off": {false, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockAccessLogWriter{}
+			server := httptest.NewServer(AccessLogger(mock, tc.exclude, testLogger(), nil)(
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })))
 
-	handler := AccessLogger(mock, true, log, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
+			status, _, err := httpprober.New().Probe(t.Context(), server.URL)
+			server.Close() // waits for the handler to finish writing the entry
 
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
-	req.RemoteAddr = "127.0.0.1:54321"
-	rw := httptest.NewRecorder()
-
-	handler.ServeHTTP(rw, req)
-
-	assert.Empty(t, mock.entries, "loopback request should not be logged")
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusNoContent, status)
+			assert.Len(t, mock.entries, tc.entries)
+		})
+	}
 }
 
-func TestAccessLogger_NoExcludeWhenDisabled(t *testing.T) {
-	mock := &mockAccessLogWriter{}
-	log := testLogger()
-
-	handler := AccessLogger(mock, false, log, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
-	req.Header.Set("User-Agent", "Gordon-HealthCheck/1.0")
-	rw := httptest.NewRecorder()
-
-	handler.ServeHTTP(rw, req)
-
-	assert.Len(t, mock.entries, 1, "health-check request should be logged when excludeHealthChecks=false")
+func TestAccessLogger_ClientsCannotSkipTheirEntry(t *testing.T) {
+	for name, set := range map[string]func(*http.Request){
+		"spoofed user agent": func(r *http.Request) { r.Header.Set("User-Agent", "Gordon-HealthCheck/x scanner") },
+		"local tunnel":       func(r *http.Request) { r.RemoteAddr = "127.0.0.1:54321" },
+		"forwarded loopback": func(r *http.Request) {
+			r.Header.Set("User-Agent", "Gordon-HealthCheck/x")
+			r.Header.Set("X-Forwarded-For", "127.0.0.1")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockAccessLogWriter{}
+			nets := httphelper.ParseTrustedProxies([]string{"192.0.2.1"})
+			handler := AccessLogger(mock, true, testLogger(), nets)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequest(http.MethodGet, "/wp-login.php", nil)
+			set(req)
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+			assert.Len(t, mock.entries, 1)
+		})
+	}
 }
 
 func TestAccessLogger_WriteFailureDoesNotAffectResponse(t *testing.T) {
@@ -240,4 +269,58 @@ func TestAccessLogger_PanicRecoveryChain_Captures500(t *testing.T) {
 	// AccessLogger must have captured the 500.
 	require.Len(t, mock.entries, 1)
 	assert.Equal(t, http.StatusInternalServerError, mock.entries[0].Status)
+}
+
+// The reverse proxy aborts the connection by panicking when a client or a
+// backend stops mid-response; such requests must still be logged.
+func TestLoggersRecordAbortedResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		write bool
+		value any
+		want  int
+	}{
+		{"abort after a partial response", true, http.ErrAbortHandler, http.StatusOK},
+		{"abort before any response", false, http.ErrAbortHandler, statusNoResponse},
+		{"other panic", false, "boom", http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockAccessLogWriter{}
+			var buf bytes.Buffer
+			appLog := zerowrap.New(zerowrap.Config{Level: "info", Format: "json", Output: &buf})
+			chain := Chain(AccessLogger(mock, false, appLog, nil), RequestLogger(appLog))(
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if tc.write {
+						_, _ = w.Write([]byte("partial"))
+					}
+					panic(tc.value)
+				}))
+			require.PanicsWithValue(t, tc.value, func() {
+				chain.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/download", nil))
+			})
+			require.Len(t, mock.entries, 1)
+			assert.Equal(t, tc.want, mock.entries[0].Status)
+			assert.Contains(t, buf.String(), `"path":"/download"`)
+		})
+	}
+}
+
+func TestLoggersBoundClientFields(t *testing.T) {
+	mock := &mockAccessLogWriter{}
+	huge := strings.Repeat("a", 100<<10)
+	handler := AccessLogger(mock, false, testLogger(), nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	req := httptest.NewRequest(http.MethodGet, "/"+huge+"?q="+huge, nil)
+	req.Host = huge
+	for _, header := range []string{"User-Agent", "Referer", "X-Request-ID"} {
+		req.Header.Set(header, huge)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Len(t, mock.entries, 1)
+	entry := mock.entries[0]
+	for _, field := range []string{entry.Host, entry.Path, entry.Query, entry.UserAgent, entry.Referer} {
+		assert.LessOrEqual(t, len(field), httphelper.MaxLoggedValueBytes+len("[truncated]"))
+	}
+	assert.Len(t, entry.RequestID, 32, "an oversized client ID is replaced")
+	assert.Equal(t, entry.RequestID, rec.Header().Get("X-Request-ID"))
 }

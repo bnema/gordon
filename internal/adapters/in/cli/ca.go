@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/pem"
@@ -22,6 +23,8 @@ func newCACmd() *cobra.Command {
 		Use:   "ca",
 		Short: "Manage Gordon's internal Certificate Authority",
 	}
+
+	cmd.PersistentFlags().StringVarP(&cliConfigPath, "config", "c", cliConfigPath, "Path to the local server config file")
 
 	cmd.AddCommand(newCAExportCmd())
 	cmd.AddCommand(newCAInstallCmd())
@@ -107,7 +110,7 @@ func newCAInstallCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runCAInstall(cmd.OutOrStdout(), dataDir, uninstall, jsonOut)
+			return runCAInstall(cmd.OutOrStdout(), cmd.ErrOrStderr(), dataDir, uninstall, jsonOut)
 		},
 	}
 
@@ -319,7 +322,8 @@ func fetchRemoteCADetails(ctx context.Context, cp ControlPlane) (*caDetails, err
 			resp.Fingerprint, fingerprint)
 	}
 	return &caDetails{
-		rootPEM:            []byte(resp.RootPEM),
+		// Encoded from the verified certificate, never the received text.
+		rootPEM:            pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}),
 		rootCN:             cert.Subject.CommonName,
 		keyAlgorithm:       pkiadapter.CertKeyAlgorithm(cert),
 		fingerprint:        fingerprint,
@@ -335,6 +339,12 @@ func parseRemoteRootCA(rootPEM []byte) (*x509.Certificate, error) {
 	}
 	if extra, _ := pem.Decode(rest); extra != nil {
 		return nil, errors.New("expected exactly one certificate, found more")
+	}
+	// pem.Decode skips malformed blocks that other TLS libraries accept, so
+	// anything around the one block could be a certificate Gordon cannot see.
+	if len(bytes.TrimSpace(rest)) > 0 || !bytes.HasPrefix(bytes.TrimSpace(rootPEM), []byte("-----BEGIN CERTIFICATE-----")) ||
+		bytes.Count(rootPEM, []byte("-----BEGIN")) != 1 {
+		return nil, errors.New("unexpected data around the certificate")
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
@@ -363,7 +373,7 @@ func resolveCADataDir(remoteHint bool) (string, error) {
 }
 
 func errLocalInternalTLSDisabled(configFile string, remoteHint bool) error {
-	source := "no local server config file was found (searched /etc/gordon, ~/.config/gordon and the current directory)"
+	source := "no local server config file was found (searched /etc/gordon and ~/.config/gordon; use --config for another location)"
 	if configFile != "" {
 		source = fmt.Sprintf("local server config %s was read", configFile)
 	}
@@ -406,10 +416,15 @@ func runCAExport(out io.Writer, details *caDetails, outPath string) error {
 	return err
 }
 
-func runCAInstall(out io.Writer, dataDir string, uninstall, jsonOut bool) error {
+func runCAInstall(out, errOut io.Writer, dataDir string, uninstall, jsonOut bool) error {
 	root, err := pkiadapter.ReadRoot(dataDir)
 	if err != nil {
 		return fmt.Errorf("failed to read CA from %s: %w", dataDir, err)
+	}
+	// Shown before the change: this certificate becomes trusted host-wide.
+	if err := cliWritef(errOut, "Root CA: %q\nData directory: %s\nFingerprint: SHA256:%s\n",
+		root.Certificate.Subject.CommonName, dataDir, pkiadapter.CertFingerprint(root.Certificate)); err != nil {
+		return err
 	}
 
 	if uninstall {
@@ -455,7 +470,7 @@ func runCAInfo(out io.Writer, details *caDetails, jsonOut bool) error {
 	}
 
 	for _, line := range []string{
-		cliRenderMeta("Root CA:", details.rootCN),
+		cliRenderMeta("Root CA:", sanitizeErrorText(details.rootCN)),
 		cliRenderMeta("Key algorithm:", details.keyAlgorithm),
 		cliRenderMeta("Fingerprint:", "SHA256:"+details.fingerprint),
 		cliRenderMeta("Intermediate:", intermediate),

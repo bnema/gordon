@@ -109,13 +109,6 @@ No restart needed — Podman reads this on each pull/push.
    insecure_tls = true
    ```
 
-4. Global default in `~/.config/gordon/gordon.toml`:
-
-   ```toml
-   [client]
-   insecure_tls = true
-   ```
-
 ### "unknown: image not found"
 
 **Cause:** The app manifest references an image that is unavailable to the runtime.
@@ -232,10 +225,13 @@ gordon apps deploy app
    docker network inspect NETWORK_NAME
    ```
 
-3. Use the service name as the internal hostname:
+3. Inside one app, use the service name as the hostname. Across apps, use `<app>--<service>` or a [declared alias](../config/apps.md#names-on-shared-networks):
    ```javascript
-   // Correct
+   // Correct, same app
    connect("postgresql://postgres:5432/mydb")
+
+   // Correct, service of app "blog" over a shared network
+   connect("postgresql://blog--postgres:5432/mydb")
 
    // Wrong
    connect("postgresql://localhost:5432/mydb")
@@ -309,7 +305,7 @@ gordon apps deploy app
 
 ### Config not reloading
 
-**Cause:** Gordon not watching config file.
+**Cause:** Gordon refused the file, or is not watching it. A refused file logs `config reload refused; the running config is unchanged` with the reason.
 
 **Solution:** Manual reload:
 ```bash
@@ -329,7 +325,14 @@ rm ~/.config/gordon/targets.toml
 If you had remotes configured in `targets.toml`, recreate them:
 
 ```bash
-gordon remotes add my-server https://gordon.mydomain.com --token YOUR_TOKEN
+# Paste the token, press Enter, then Ctrl-D
+mkdir -p ~/.config/gordon
+install -m 600 /dev/null ~/.config/gordon/token
+cat > ~/.config/gordon/token
+
+gordon remotes add my-server https://gordon.mydomain.com
+gordon remotes set-token my-server --token-file ~/.config/gordon/token
+rm ~/.config/gordon/token
 ```
 
 ### "failed to read config file"

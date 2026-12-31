@@ -2,6 +2,7 @@ package deployment
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"bnema.dev/zerowrap"
@@ -126,7 +127,7 @@ func TestCreateAndStart_JoinsDeclaredSharedNetworks(t *testing.T) {
 	})).Return(nil).Once()
 	runtime.EXPECT().CreateContainer(mock.Anything, mock.Anything).
 		Return(&domain.Container{ID: "c-1", Name: "web"}, nil).Once()
-	runtime.EXPECT().ConnectContainerToNetwork(mock.Anything, "c-1", shared).Return(nil).Once()
+	runtime.EXPECT().ConnectContainerToNetwork(mock.Anything, "c-1", shared, []string{"blog--web"}).Return(nil).Once()
 	runtime.EXPECT().UpdateRestartPolicy(mock.Anything, mock.Anything, domain.RestartPolicyAlways).Return(nil).Maybe()
 	runtime.EXPECT().StartContainer(mock.Anything, "c-1").Return(nil).Once()
 	runtime.EXPECT().InspectContainer(mock.Anything, "c-1").Return(&domain.Container{ID: "c-1", Status: "running", StartedAt: executionStartedAt}, nil).Maybe()
@@ -186,4 +187,113 @@ func TestCreateAndStart_DistinctAppsNeverShareNetwork(t *testing.T) {
 		networks[tc.app] = private
 	}
 	assert.NotEqual(t, networks["blog"], networks["shop"])
+}
+
+// Engines cannot make an existing network internal. Reusing one would leave
+// the configured egress block without effect, so it is refused, before a
+// serving container is retired.
+func TestNetworks_RefuseReuseWithoutConfiguredEgressBlock(t *testing.T) {
+	private := &domain.NetworkInfo{Name: domain.AppPrivateNetworkName("gordon", "app-1"), Labels: domain.AppPrivateNetworkLabels("blog", "app-1")}
+	shared := &domain.NetworkInfo{Name: domain.AppSharedNetworkName("gordon", "database"), Labels: domain.AppSharedNetworkLabels("database")}
+	services := []pinnedService{{name: "web", sharedNetworks: []domain.AppSharedNetwork{{Network: "database", Services: []string{"web"}}}}}
+
+	for name, tc := range map[string]struct {
+		internal, privateInternal, sharedInternal, refused bool
+	}{
+		"private network allows egress": {internal: true, sharedInternal: true, refused: true},
+		"shared network allows egress":  {internal: true, privateInternal: true, refused: true},
+		"both internal":                 {internal: true, privateInternal: true, sharedInternal: true},
+		"policy off":                    {},
+		"policy off, internal networks": {privateInternal: true, sharedInternal: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			private.Internal, shared.Internal = tc.privateInternal, tc.sharedInternal
+			runtime := outmocks.NewMockContainerRuntime(t)
+			runtime.EXPECT().ListNetworks(mock.Anything).Return([]*domain.NetworkInfo{private, shared}, nil).Maybe()
+			svc := networkTestService(t, outmocks.NewMockAppState(t), runtime, NetworkConfig{Prefix: "gordon", Internal: tc.internal}, ResourceLimits{})
+			for step, err := range map[string]error{
+				"preflight": svc.preflightNetworks(t.Context(), "app-1", services),
+				"create":    svc.ensureAppNetworks(t.Context(), "blog", "app-1", svc.resolveAppNetworks("app-1", services[0].sharedNetworks)),
+			} {
+				if tc.refused {
+					require.ErrorIs(t, err, domain.ErrAppStateConflict, step)
+					assert.ErrorContains(t, err, "still allows external egress", step)
+					continue
+				}
+				require.NoError(t, err, step)
+			}
+		})
+	}
+}
+
+func TestCreateAndStart_StrictProfile(t *testing.T) {
+	state, runtime := outmocks.NewMockAppState(t), outmocks.NewMockContainerRuntime(t)
+	state.EXPECT().LoadOwnership(mock.Anything, "blog").Return(domain.AppOwnership{App: "blog", ID: "app-1"}, nil).Once()
+	runtime.EXPECT().ListNetworks(mock.Anything).Return(nil, nil).Once()
+	runtime.EXPECT().CreateNetwork(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	runtime.EXPECT().CreateContainer(mock.Anything, mock.MatchedBy(func(cfg *domain.ContainerConfig) bool {
+		return cfg.ReadOnlyRootFS && assert.ObjectsAreEqual([]string{"NET_BIND_SERVICE"}, cfg.CapAdd)
+	})).Return(nil, assert.AnError).Once()
+	svc := NewService(Deps{State: state, Runtime: runtime, Networks: NetworkConfig{Prefix: "gordon"}, StrictProfile: true}, zerowrap.Default())
+	_, err := svc.createAndStart(t.Context(), "blog", "rev-1", pinnedService{name: "web", spec: domain.AppService{Name: "web"}}, "op-1", nil)
+	require.ErrorIs(t, err, assert.AnError)
+}
+
+// TestCreateAndStart_PublishesAppQualifiedNames proves what each service is
+// called on each network: the bare name stays on the app private network.
+func TestCreateAndStart_PublishesAppQualifiedNames(t *testing.T) {
+	membership := func(network string, services []string, aliases ...string) domain.AppSharedNetwork {
+		return domain.AppSharedNetwork{Network: network, Services: services, Aliases: aliases}
+	}
+	db := []string{"db"}
+	for name, tc := range map[string]struct {
+		app, hostname string
+		memberships   []domain.AppSharedNetwork
+		names         map[string][]string
+	}{
+		"first app": {
+			app: "blog", hostname: "blog--db",
+			memberships: []domain.AppSharedNetwork{membership("backend", db)},
+			names:       map[string][]string{"backend": {"blog--db"}},
+		},
+		"second app with the same service name": {
+			app: "shop", hostname: "shop--db",
+			memberships: []domain.AppSharedNetwork{membership("backend", db)},
+			names:       map[string][]string{"backend": {"shop--db"}},
+		},
+		"aliases per network": {
+			app: "blog", hostname: "blog--db",
+			memberships: []domain.AppSharedNetwork{membership("backend", db, "primary"), membership("reporting", db, "warehouse")},
+			names:       map[string][]string{"backend": {"blog--db", "primary"}, "reporting": {"blog--db", "warehouse"}},
+		},
+		"stored multi-service alias is not published": {
+			app: "blog", hostname: "blog--db",
+			memberships: []domain.AppSharedNetwork{membership("backend", []string{"db", "web"}, "primary")},
+			names:       map[string][]string{"backend": {"blog--db"}},
+		},
+		"no shared network": {app: "blog", hostname: "db"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := outmocks.NewMockAppState(t)
+			runtime := outmocks.NewMockContainerRuntime(t)
+			state.EXPECT().LoadOwnership(mock.Anything, tc.app).
+				Return(domain.AppOwnership{App: tc.app, ID: "app-1"}, nil).Once()
+			runtime.EXPECT().ListNetworks(mock.Anything).Return([]*domain.NetworkInfo{}, nil).Once()
+			runtime.EXPECT().CreateNetwork(mock.Anything, mock.Anything, mock.Anything).Return(nil).Times(1 + len(tc.names))
+			runtime.EXPECT().CreateContainer(mock.Anything, mock.MatchedBy(func(cfg *domain.ContainerConfig) bool {
+				return cfg.Hostname == tc.hostname && slices.Equal(cfg.Aliases, db) &&
+					cfg.NetworkMode == domain.AppPrivateNetworkName("gordon", "app-1")
+			})).Return(&domain.Container{ID: "c-1"}, nil).Once()
+			for network, names := range tc.names {
+				runtime.EXPECT().ConnectContainerToNetwork(mock.Anything, "c-1", domain.AppSharedNetworkName("gordon", network), names).
+					Return(nil).Once()
+			}
+
+			svc := networkTestService(t, state, runtime, NetworkConfig{Prefix: "gordon"}, ResourceLimits{})
+			_, err := svc.prepareCandidate(t.Context(), tc.app, "rev-1", pinnedService{
+				name: "db", spec: domain.AppService{Name: "db"}, sharedNetworks: tc.memberships,
+			}, "op-1", nil)
+			require.NoError(t, err)
+		})
+	}
 }

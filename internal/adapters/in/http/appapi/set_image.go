@@ -139,6 +139,7 @@ var errorMappings = []errorMapping{
 	{domain.ErrInvalidImageReference, http.StatusBadRequest, "invalid-image", "use REPOSITORY@sha256:DIGEST from this installation's registry"},
 	{domain.ErrSetImageDenied, http.StatusForbidden, "set-image-denied", "check the set-image policies"},
 	{domain.ErrIdentityProviderUnavailable, http.StatusServiceUnavailable, "identity-provider-unavailable", "retry later"},
+	{domain.ErrAppsNotPrepared, http.StatusServiceUnavailable, "apps-not-ready", "retry later; the daemon log names the cause"},
 	{domain.ErrAppNotFound, http.StatusNotFound, "app-not-found", "check the app name"},
 	{domain.ErrAppServiceNotFound, http.StatusNotFound, "service-not-found", "check the service name"},
 	{domain.ErrManifestNotFound, http.StatusNotFound, "manifest-not-found", "push the image before setting it"},
@@ -155,6 +156,8 @@ func RetryAfter(err error) string {
 	switch {
 	case errors.Is(err, domain.ErrAppBusy):
 		return "5"
+	case errors.Is(err, domain.ErrAppsNotPrepared):
+		return "15"
 	case errors.Is(err, domain.ErrIdentityProviderUnavailable):
 		return "30"
 	default:

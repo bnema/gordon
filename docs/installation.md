@@ -202,12 +202,12 @@ sudo ufw enable
 
 ## Configuration
 
-Gordon creates a default configuration on first run:
+Gordon does not create a config file. Copy the example and edit it. This command replaces an existing file:
 
 ```bash
-# Run once to generate config, then stop
-gordon serve
-# Press Ctrl+C
+mkdir -p ~/.config/gordon
+curl -fsSL --output ~/.config/gordon/gordon.toml \
+  https://raw.githubusercontent.com/bnema/gordon/main/gordon.toml.example
 
 # Edit configuration
 nano ~/.config/gordon/gordon.toml
@@ -320,7 +320,7 @@ Wrong mode causes: **521** (Cloudflare can't connect) or **525** (TLS handshake 
 
 ## Proxy Origin Allowlist
 
-When Gordon serves HTTP paths through a smart TCP edge, direct non-localhost HTTP requests can be restricted to certificate onboarding paths. Cloudflare and other reverse proxies must be listed in `proxy_allowed_ips` to reach your applications.
+When Gordon serves HTTP paths through a smart TCP edge, direct non-localhost HTTP requests can be restricted to certificate onboarding paths. Cloudflare and other reverse proxies must be listed in `proxy_allowed_ips` to reach your applications. The list also applies to app traffic over HTTPS, so add the networks of clients that connect directly over HTTPS.
 
 Add Cloudflare edge IPs to your `gordon.toml`:
 

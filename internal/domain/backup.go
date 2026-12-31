@@ -75,7 +75,9 @@ type BackupJob struct {
 	CompletedAt time.Time
 	SizeBytes   int64
 	FilePath    string
+	// Error is stable and free of workload output, which is in Diagnostics.
 	Error       string
+	Diagnostics string
 	Metadata    map[string]string
 }
 
@@ -182,8 +184,10 @@ type VolumeBackupJob struct {
 	CompletedAt       time.Time
 	SizeBytes         int64
 	ArtifactRef       string
-	Error             string
-	Metadata          map[string]string
+	// Error is stable and free of workload output, which is in Diagnostics.
+	Error       string
+	Diagnostics string
+	Metadata    map[string]string
 }
 
 // VolumeBackupTarget identifies one declared volume backup source:

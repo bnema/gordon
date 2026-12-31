@@ -4,19 +4,23 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"bnema.dev/zerowrap"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	adminhttp "github.com/bnema/gordon/internal/adapters/in/http/admin"
+	proxyadapter "github.com/bnema/gordon/internal/adapters/in/http/proxy"
 	pkiadapter "github.com/bnema/gordon/internal/adapters/out/pki"
 	inmocks "github.com/bnema/gordon/internal/boundaries/in/mocks"
 	out "github.com/bnema/gordon/internal/boundaries/out"
@@ -28,7 +32,7 @@ import (
 func newNotFoundProxyService(t *testing.T) *proxyusecase.Service {
 	t.Helper()
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{}).Maybe()
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false).Maybe()
 	return proxyusecase.NewService(configSvc, proxyusecase.Config{})
 }
 
@@ -108,6 +112,37 @@ func TestCreateHTTPHandlers_LocalMode_RestrictsRegistryToLoopback(t *testing.T) 
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected status %d, got %d", http.StatusForbidden, rec.Code)
 	}
+}
+
+func TestCreateHTTPHandlers_LocalMode_RequiresInstanceCredentials(t *testing.T) {
+	t.Parallel()
+
+	svc := &services{internalRegUser: "gordon-internal", internalRegPass: "instance-password"}
+	registryHandler, _, _ := createHTTPHandlers(svc, Config{}, zerowrap.Default(), nil)
+	request := func(user, password string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		if user != "" {
+			req.SetBasicAuth(user, password)
+		}
+		rec := httptest.NewRecorder()
+		registryHandler.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, credentials := range [][2]string{{"", ""}, {"gordon-internal", "wrong"}, {"other", "instance-password"}} {
+		rec := request(credentials[0], credentials[1])
+		require.Equal(t, http.StatusUnauthorized, rec.Code)
+		require.Contains(t, rec.Header().Get("WWW-Authenticate"), "Basic")
+	}
+	require.Equal(t, http.StatusOK, request("gordon-internal", "instance-password").Code)
+
+	unset, _, _ := createHTTPHandlers(&services{}, Config{}, zerowrap.Default(), nil)
+	req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.SetBasicAuth("", "")
+	rec := httptest.NewRecorder()
+	unset.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusUnauthorized, rec.Code, "empty credentials never match")
 }
 
 // newTestCA creates a temporary CA adapter for integration tests.
@@ -251,6 +286,113 @@ func (s stubAppTargets) LookupRoute(host string) (domain.AppBackend, time.Time, 
 
 func (s stubAppTargets) Changed() <-chan struct{} { return nil }
 
+func TestCreateHTTPHandlers_HTTPSProxyAllowlist(t *testing.T) {
+	t.Parallel()
+
+	listed := []string{"173.245.48.0/20"}
+	invalid := []string{"not-a-cidr"}
+	// A target resolution reads the external routes first. The host share reads
+	// them too, on every request, for a host that is not an app's.
+	tests := []struct {
+		name            string
+		allowed         []string
+		peer            string
+		host            string
+		noRoutes        bool
+		wantCode        int
+		wantRouteReads  int32
+		wantBackendHits int32
+	}{
+		{name: "unlisted peer, app host", allowed: listed, peer: directAddr, host: "app.example.com", wantCode: http.StatusForbidden},
+		{name: "unlisted peer, external route", allowed: listed, peer: directAddr, host: "external.example.com", wantCode: http.StatusForbidden, wantRouteReads: 1},
+		// The host is also an app's: the external route wins, and its loopback
+		// target is refused. Without the route the app backend would answer.
+		{name: "listed peer, external route", allowed: listed, peer: trustedProxyAddr, host: "shadowed.example.com", wantCode: http.StatusNotFound, wantRouteReads: 1},
+		{name: "unlisted peer, unknown host", allowed: listed, peer: directAddr, host: "unknown.example.com", wantCode: http.StatusForbidden, wantRouteReads: 1},
+		{name: "listed peer", allowed: listed, peer: trustedProxyAddr, host: "app.example.com", wantCode: http.StatusTeapot, wantRouteReads: 1, wantBackendHits: 1},
+		{name: "IPv4 localhost", allowed: listed, peer: "127.0.0.1:12345", host: "app.example.com", wantCode: http.StatusTeapot, wantRouteReads: 1, wantBackendHits: 1},
+		{name: "IPv6 localhost", allowed: listed, peer: "[::1]:12345", host: "app.example.com", wantCode: http.StatusTeapot, wantRouteReads: 1, wantBackendHits: 1},
+		{name: "all entries invalid", allowed: invalid, peer: directAddr, host: "app.example.com", wantCode: http.StatusForbidden},
+		{name: "all entries invalid, localhost", allowed: invalid, peer: "127.0.0.1:12345", host: "app.example.com", wantCode: http.StatusForbidden},
+		{name: "empty list", peer: directAddr, host: "app.example.com", wantCode: http.StatusTeapot, wantRouteReads: 1, wantBackendHits: 1},
+		{name: "entrypoint without routes", allowed: listed, peer: directAddr, host: "app.example.com", noRoutes: true, wantCode: http.StatusNotFound},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var reached, routeReads atomic.Int32
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				reached.Add(1)
+				w.WriteHeader(http.StatusTeapot)
+			}))
+			t.Cleanup(backend.Close)
+			backendAddr, ok := backend.Listener.Addr().(*net.TCPAddr)
+			require.True(t, ok)
+
+			configSvc := inmocks.NewMockConfigService(t)
+			configSvc.EXPECT().LookupExternalRoute(mock.Anything).RunAndReturn(func(host string) (string, bool) {
+				routeReads.Add(1)
+				if host == "external.example.com" || host == "shadowed.example.com" {
+					return backend.Listener.Addr().String(), true
+				}
+				return "", false
+			}).Maybe()
+			proxySvc := proxyusecase.NewService(configSvc, proxyusecase.Config{})
+			app := domain.AppBackend{Host: "127.0.0.1", Port: backendAddr.Port, ContainerPort: 8080, ContainerID: "c-app"}
+			proxySvc.WithAppTargets(stubAppTargets{"app.example.com": app, "shadowed.example.com": app})
+			cfg := newOnboardingConfig()
+			cfg.Server.ProxyAllowedIPs = tc.allowed
+
+			_, _, handler := createHTTPHandlers(&services{proxySvc: proxySvc}, cfg, zerowrap.Default(), nil)
+			if tc.noRoutes {
+				handler = proxyadapter.WithoutRoutes(handler)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "https://"+tc.host+"/", nil)
+			req.RemoteAddr = tc.peer
+			// A forwarded address never satisfies the allowlist.
+			req.Header.Set("X-Forwarded-For", "173.245.48.5")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			assert.Equal(t, tc.wantRouteReads, routeReads.Load(), "external route reads")
+			assert.Equal(t, tc.wantBackendHits, reached.Load(), "backend hits")
+		})
+	}
+}
+
+func TestCreateHTTPHandlers_HTTPSProxyAllowlist_ExemptsManagementHosts(t *testing.T) {
+	t.Parallel()
+
+	for name, allowed := range map[string][]string{"listed": {"173.245.48.0/20"}, "all invalid": {"not-a-cidr"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, cfg := readSetImageConfig(t, setImageTOML)
+			cfg.Server.ProxyAllowedIPs = allowed
+			cfg.EntryPoints = newOnboardingConfig().EntryPoints
+			svc := ciEdgeServices(t, cfg)
+			svc.caAdapter = newTestCA(t)
+			_, _, httpsHandler := createHTTPHandlers(svc, cfg, zerowrap.Default(), nil)
+
+			for url, want := range map[string]int{
+				"https://gordon.example/v2/":                    http.StatusUnauthorized,
+				"https://ci.example/v2/":                        http.StatusUnauthorized,
+				"https://gordon.example/.well-known/gordon/":    http.StatusOK,
+				"https://gordon.example/.well-known/gordon/ca":  http.StatusOK,
+				"https://app.example/.well-known/gordon/ca.crt": http.StatusForbidden,
+			} {
+				req := httptest.NewRequest(http.MethodGet, url, nil)
+				req.RemoteAddr = directAddr
+				rec := httptest.NewRecorder()
+				httpsHandler.ServeHTTP(rec, req)
+				assert.Equal(t, want, rec.Code, url)
+			}
+		})
+	}
+}
+
 func TestCreateHTTPHandlers_RedirectUsesSelectedEntrypointPorts(t *testing.T) {
 	t.Parallel()
 	cfg := Config{}
@@ -261,7 +403,7 @@ func TestCreateHTTPHandlers_RedirectUsesSelectedEntrypointPorts(t *testing.T) {
 		traffic.DefaultEdgeEntryPointName: {Address: ":9443", Protocol: domain.EntryPointProtocolSmartTCP},
 	}
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{}).Maybe()
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false).Maybe()
 	proxySvc := proxyusecase.NewService(configSvc, proxyusecase.Config{})
 	// app.example.com serves from the ACTIVE-derived index in this test.
 	proxySvc.WithAppTargets(stubAppTargets(map[string]domain.AppBackend{
@@ -333,7 +475,7 @@ func TestCreateHTTPHandlers_HTTPSOnboarding_DoesNotPreemptAppHostCAPath(t *testi
 	_, _, httpsHandler := createHTTPHandlers(svc, cfg, zerowrap.Default(), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/.well-known/gordon/ca", nil)
-	req.RemoteAddr = directAddr
+	req.RemoteAddr = trustedProxyAddr // listed, so the app path is reached
 	req.Host = "app.example.com"
 	rec := httptest.NewRecorder()
 	httpsHandler.ServeHTTP(rec, req)

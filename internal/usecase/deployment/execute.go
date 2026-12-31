@@ -17,6 +17,13 @@ import (
 // failLogTailLines bounds the log tail attached to service failures.
 const failLogTailLines = 50
 
+// Diagnostics are stored in the operation journal, in the state database all
+// apps share.
+const (
+	maxDiagnosticLineBytes = 4 << 10
+	maxDiagnosticBytes     = 64 << 10
+)
+
 // failLogTailTimeout bounds the diagnostics read of a failing container.
 const failLogTailTimeout = 10 * time.Second
 
@@ -479,7 +486,7 @@ func (s *Service) unchangedService(ctx context.Context, app string, p pinnedServ
 	if !ok || eff.Container == "" || eff.Digest == "" || eff.Digest != p.digest {
 		return eff, false
 	}
-	if s.effectiveResourcesChanged(p.spec, eff.Resources) {
+	if s.containerPolicyChanged(p.spec, eff) {
 		return eff, false
 	}
 	reason := s.unchangedRefusal(ctx, app, p, eff)
@@ -522,9 +529,23 @@ func (s *Service) unchangedRefusal(ctx context.Context, app string, p pinnedServ
 	if inhibited, err := s.recoveryInhibited(ctx, app, p.name, eff.Container); err != nil || inhibited {
 		return "recovery inhibited"
 	}
+	return s.runningContainerRefusal(ctx, app, p, eff)
+}
+
+// runningContainerRefusal returns why the container serving eff cannot be
+// kept, or "" when it runs with the current policy and environment.
+func (s *Service) runningContainerRefusal(ctx context.Context, app string, p pinnedService, eff domain.AppEffectiveService) string {
 	container, err := s.deps.Runtime.InspectContainer(ctx, eff.Container)
 	if err != nil || container.Status != string(domain.ContainerStatusRunning) {
 		return "container not running"
+	}
+	// Names are fixed at creation: an older container still publishes its
+	// bare service name on the shared networks.
+	if len(p.sharedNetworks) > 0 && container.Hostname != containerHostname(app, p.spec.Name, p.sharedNetworks) {
+		return "shared network names not applied"
+	}
+	if policy, err := s.containerPolicy(p.spec); eff.Policy == nil && (err != nil || !policy.HeldBy(*container)) {
+		return "installation limits or profile not applied"
 	}
 	if !s.envCurrent(ctx, app, p, container) {
 		return "environment or secrets changed"
@@ -921,8 +942,15 @@ func (s *Service) publishService(ctx context.Context, app, revision string, p pi
 	if err != nil {
 		return err
 	}
+	// A service is only kept as unchanged when its container already has the
+	// current policy, so it is the right record in both cases.
+	policy, err := s.containerPolicy(p.spec)
+	if err != nil {
+		return err
+	}
 	active.Services[p.name] = domain.AppEffectiveService{
 		Resources:         resources.ResourceView(),
+		Policy:            &policy,
 		EffectiveRevision: effectiveRevision,
 		ActivatedBy:       activatedBy,
 		ActivatedAt:       activatedAt,

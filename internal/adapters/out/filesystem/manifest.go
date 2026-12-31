@@ -3,10 +3,13 @@ package filesystem
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"bnema.dev/zerowrap"
@@ -19,6 +22,9 @@ import (
 type ManifestStorage struct {
 	rootDir string
 	log     zerowrap.Logger
+	// tagsMu makes the read-modify-write of a tags list atomic: a lost tag
+	// would leave its content looking unreferenced.
+	tagsMu sync.Mutex
 }
 
 // NewManifestStorage creates a new filesystem manifest storage instance.
@@ -73,6 +79,22 @@ func (s *ManifestStorage) GetManifest(name, reference string) ([]byte, string, e
 	return data, contentType, nil
 }
 
+// ManifestExists reports whether a manifest is stored, without reading it.
+func (s *ManifestStorage) ManifestExists(name, reference string) (bool, error) {
+	manifestPath, err := s.getManifestPath(name, reference)
+	if err != nil {
+		return false, fmt.Errorf("invalid path: %w", err)
+	}
+	info, err := os.Stat(manifestPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to stat manifest: %w", err)
+	}
+	return info.Mode().IsRegular(), nil
+}
+
 // PutManifest stores a manifest.
 func (s *ManifestStorage) PutManifest(name, reference, contentType string, data []byte) error {
 	manifestPath, err := s.getManifestPath(name, reference)
@@ -86,7 +108,7 @@ func (s *ManifestStorage) PutManifest(name, reference, contentType string, data 
 	}
 
 	// Write manifest file
-	if err := os.WriteFile(manifestPath, data, 0600); err != nil {
+	if err := writeFileAtomic(manifestPath, data); err != nil {
 		return fmt.Errorf("failed to write manifest: %w", err)
 	}
 
@@ -102,15 +124,10 @@ func (s *ManifestStorage) PutManifest(name, reference, contentType string, data 
 			Msg("failed to store manifest content type")
 	}
 
-	// Update tags list
+	// Prune treats a tag missing from the list as unreferenced content, so the
+	// push fails and the client retries it.
 	if err := s.updateTagsList(name, reference); err != nil {
-		s.log.Warn().
-			Str(zerowrap.FieldLayer, "adapter").
-			Str(zerowrap.FieldAdapter, "filesystem").
-			Err(err).
-			Str("name", name).
-			Str("reference", reference).
-			Msg("failed to update tags list")
+		return fmt.Errorf("failed to update tags list: %w", err)
 	}
 
 	// Mirror tag-addressed manifests under their content digest so
@@ -209,12 +226,56 @@ func (s *ManifestStorage) ListTags(name string) ([]string, error) {
 	return tags, nil
 }
 
+// ListTagFiles returns the tags that have a stored manifest file. Content
+// type sidecars, digest manifests and temporary files are not tags.
+func (s *ManifestStorage) ListTagFiles(name string) ([]string, error) {
+	tagsPath, err := s.getTagsPath(name)
+	if err != nil {
+		return nil, fmt.Errorf("invalid path: %w", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(filepath.Dir(tagsPath), "manifests"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read manifests directory: %w", err)
+	}
+
+	tags := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		file := entry.Name()
+		if entry.IsDir() || strings.HasSuffix(file, ".contenttype") ||
+			validation.IsDigest(file) || validation.ValidateReference(file) != nil {
+			continue
+		}
+		tags = append(tags, file)
+	}
+	return tags, nil
+}
+
 // ListRepositories returns all repository names.
 func (s *ManifestStorage) ListRepositories() ([]string, error) {
 	reposDir := filepath.Join(s.rootDir, "repositories")
 
 	var repositories []string
-	err := filepath.Walk(reposDir, func(path string, info os.FileInfo, err error) error {
+	err := filepath.Walk(reposDir, repositoryCollector(reposDir, &repositories))
+
+	if err != nil {
+		return nil, fmt.Errorf("failed to list repositories: %w", err)
+	}
+
+	return repositories, nil
+}
+
+// repositoryCollector appends every directory below reposDir that holds
+// manifests. Gordon never removes or renames these directories, so ignoring a
+// vanished entry cannot hide a repository, and its blobs, from prune.
+func repositoryCollector(reposDir string, repositories *[]string) filepath.WalkFunc {
+	return func(path string, info os.FileInfo, err error) error {
+		if vanished(reposDir, path, err) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -229,18 +290,12 @@ func (s *ManifestStorage) ListRepositories() ([]string, error) {
 			// Check if this directory contains manifests
 			manifestsDir := filepath.Join(path, "manifests")
 			if _, err := os.Stat(manifestsDir); err == nil {
-				repositories = append(repositories, relPath)
+				*repositories = append(*repositories, relPath)
 			}
 		}
 
 		return nil
-	})
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to list repositories: %w", err)
 	}
-
-	return repositories, nil
 }
 
 // GetManifestModTime returns the manifest modification time.
@@ -328,7 +383,7 @@ func (s *ManifestStorage) putManifestContentType(name, reference, contentType st
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(contentTypePath, []byte(contentType), 0600)
+	return writeFileAtomic(contentTypePath, []byte(contentType))
 }
 
 // putManifestByDigest mirrors one manifest under its content digest so
@@ -341,7 +396,7 @@ func (s *ManifestStorage) putManifestByDigest(name, digest, contentType string, 
 	if err := os.MkdirAll(filepath.Dir(manifestPath), 0750); err != nil {
 		return fmt.Errorf("failed to create manifest directory: %w", err)
 	}
-	if err := os.WriteFile(manifestPath, data, 0600); err != nil {
+	if err := writeFileAtomic(manifestPath, data); err != nil {
 		return fmt.Errorf("failed to write digest manifest: %w", err)
 	}
 	return s.putManifestContentType(name, digest, contentType)
@@ -376,6 +431,8 @@ func (s *ManifestStorage) updateTagsList(name, reference string) error {
 	if validation.IsDigest(reference) {
 		return nil
 	}
+	s.tagsMu.Lock()
+	defer s.tagsMu.Unlock()
 
 	tags, err := s.ListTags(name)
 	if err != nil {
@@ -396,6 +453,9 @@ func (s *ManifestStorage) updateTagsList(name, reference string) error {
 }
 
 func (s *ManifestStorage) removeFromTagsList(name, reference string) error {
+	s.tagsMu.Lock()
+	defer s.tagsMu.Unlock()
+
 	tags, err := s.ListTags(name)
 	if err != nil {
 		return err
@@ -430,7 +490,7 @@ func (s *ManifestStorage) saveTagsList(name string, tags []string) error {
 		return fmt.Errorf("failed to marshal tags: %w", err)
 	}
 
-	if err := os.WriteFile(tagsPath, data, 0600); err != nil {
+	if err := writeFileAtomic(tagsPath, data); err != nil {
 		return fmt.Errorf("failed to write tags file: %w", err)
 	}
 

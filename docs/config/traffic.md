@@ -13,6 +13,17 @@ protocol = "smart_tcp"
 trusted_cidrs = []
 ```
 
+App hosts, external routes, and the registry, admin, and CI hosts belong to one entrypoint: `edge`, or the only route-capable one. Another `smart_tcp` or `tls_mux` entrypoint answers `404` for them, so it cannot be used to bypass the `trusted_cidrs` of the first one. It still serves ACME HTTP-01 challenges, HTTPS redirects, CA onboarding, and its own TLS passthrough routers. To serve every host on an additional entrypoint too, opt in:
+
+```toml
+[entrypoints.tailnet]
+address = "100.64.0.1:443"
+protocol = "smart_tcp"
+http_routes = true
+```
+
+With several `smart_tcp` or `tls_mux` entrypoints and none named `edge`, only the entrypoints with `http_routes = true` serve hosts. If `server.ci_domain` is set, or authentication is enabled and `server.registry_domain` (or its fallback `server.gordon_domain`) is set, and none of them does, Gordon refuses to start or reload: name one entrypoint `edge`, or set `http_routes = true`.
+
 Do not treat `entrypoints.edge.address` as an HTTP port or an HTTPS port. It is one TCP socket that sniffs each new connection and dispatches the original byte stream.
 
 Supported entrypoint protocols are `smart_tcp`, `tls_mux`, `tcp`, and `udp`. `smart_tcp` is the primary public edge model; `tls_mux` can also serve app HTTP hosts through TLS fallback, `tcp` and `udp` are for explicit L4 services, and UDP remains separate from the TCP entrypoint.
@@ -205,6 +216,33 @@ service = "network_service:postgres:db"
 ```
 
 If `max_connections` is omitted or set to `0`, Gordon applies the safe runtime default of `1024` active connections per entrypoint.
+
+An app TCP interface needs a `tcp` entrypoint without a configured router. `gordon apps apply` and `gordon apps deploy` refuse an app that claims an entrypoint with a configured router, or a host that belongs to `server.*`, `external_routes`, or a TLS passthrough router. If such a conflict appears later, after a configuration change, only the conflicting interface loses its route, and Gordon logs a warning.
+
+## Limits per Source
+
+One client address cannot use up an entrypoint. The limits apply to every entrypoint protocol; an IPv6 client is counted by its `/64` network.
+
+```toml
+[traffic]
+source_limit_exempt = ["198.51.100.0/24"]
+
+[traffic.tcp]
+max_connections_per_source = 256
+
+[traffic.udp]
+max_sessions_per_source = 1024
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `traffic.tcp.max_connections_per_source` | `256` | Open TCP connections of one source on one entrypoint |
+| `traffic.udp.max_sessions_per_source` | `1024` | UDP sessions of one source on one entrypoint |
+| `traffic.source_limit_exempt` | `[]` | Addresses and networks without these limits |
+
+`0` selects the default. Loopback and private peers are never limited, because a container gateway or a local reverse proxy carries the connections of many clients. The networks in `api.rate_limit.trusted_proxies` and `server.proxy_allowed_ips` are exempt for the same reason. Add any other proxy, CDN, or large shared address to `source_limit_exempt`. If Gordon itself only sees a gateway address, limit connections in front of it.
+
+UDP source addresses can be forged, so the UDP limit does not replace upstream filtering.
 
 ## UDP Routers
 

@@ -50,6 +50,26 @@ func TestRuntimeGuard_VolumeNames(t *testing.T) {
 	require.NoError(t, guard.Check(cfg))
 }
 
+// A destination carrying engine mount syntax would let a manifest choose
+// mount options, and with Podman an overlay upper directory on the host.
+func TestRuntimeGuard_MountOptionsInDestination(t *testing.T) {
+	var guard domain.RuntimeGuard
+	for _, dest := range []string{"/data:O,upperdir=/srv/host,workdir=/srv/work", "/data:U", "/data,ro=false", "/data\x00"} {
+		cfg := guardConfig()
+		cfg.Volumes = map[string]string{dest: "gordon-blog--web--vol--data"}
+		err := guard.Check(cfg)
+		require.ErrorIs(t, err, domain.ErrRuntimeGuard, dest)
+		assert.NotContains(t, err.Error(), "/srv/host")
+
+		cfg = guardConfig()
+		cfg.ReadOnlyVolumes = map[string]string{dest: "gordon-blog--web--vol--data"}
+		require.ErrorIs(t, guard.Check(cfg), domain.ErrRuntimeGuard, dest)
+
+		cfg = guardConfig(domain.ContainerBind{Name: "conf", Source: "/srv/conf", Destination: dest})
+		require.ErrorIs(t, guard.Check(cfg), domain.ErrRuntimeGuard, dest)
+	}
+}
+
 func TestRuntimeGuard_ProtectedBinds(t *testing.T) {
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")

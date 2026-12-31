@@ -51,17 +51,23 @@ func GetLocalServices(cliConfigPath string) (*LocalServices, error) {
 	v.SetDefault("server.data_dir", app.DefaultDataDir())
 
 	// Configure viper with config file paths
-	app.ConfigureViper(v, cliConfigPath)
+	if err := app.ConfigureViper(v, cliConfigPath); err != nil {
+		return nil, err
+	}
 
 	// Read config file
 	if err := v.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
-			return nil, fmt.Errorf("failed to read config file: %w", err)
+			return nil, fmt.Errorf("failed to read config file: %w", app.RedactParseError(err, v.ConfigFileUsed()))
 		}
 		// Config file not found is OK for some operations
 	}
 	// The same overrides as the server, so both see the same data directory.
 	app.EnableEnvOverrides(v)
+	dataDir, err := app.ApplyDataDir(v)
+	if err != nil {
+		return nil, err
+	}
 
 	// Create config service (without event bus for CLI operations)
 	configSvc := config.NewService(v, nil)
@@ -77,7 +83,7 @@ func GetLocalServices(cliConfigPath string) (*LocalServices, error) {
 
 	return &LocalServices{
 		configSvc:  configSvc,
-		dataDir:    app.ResolveDataDir(v.GetString("server.data_dir")),
+		dataDir:    dataDir,
 		tlsEnabled: tlsEnabled,
 		configFile: v.ConfigFileUsed(),
 	}, nil

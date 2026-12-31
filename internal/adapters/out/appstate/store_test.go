@@ -2,6 +2,7 @@ package appstate_test
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -43,7 +44,10 @@ func testIntentAfter(app, rev, supersedes string) domain.AppApplyIntent {
 		Spec: domain.AppSpec{
 			Name: app,
 			Services: []domain.AppService{
-				{Name: "web", Image: "img:1", StopGrace: 10 * time.Second},
+				{
+					Name: "web", Image: "img:1", StopGrace: 10 * time.Second,
+					HTTP: []domain.AppHTTPInterface{{Host: app + ".example.com", Port: 8080}},
+				},
 			},
 		},
 		Reservations: []domain.AppListenerReservation{
@@ -644,4 +648,242 @@ func TestStore_DesiredWithoutCapabilitiesLoads(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Nil(t, desired.Spec.Services[0].Capabilities)
+}
+
+func TestStore_OperationJournalsAreBounded(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.AcceptApply(ctx, testIntent("blog", "rev-1")))
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	op := func(i int, outcome string) domain.AppOperation {
+		return domain.AppOperation{App: "blog", Op: fmt.Sprintf("op-%04d", i), StartedAt: start.Add(time.Duration(i) * time.Second), Outcome: outcome}
+	}
+	require.NoError(t, store.SaveOperation(ctx, op(0, "")))
+	require.NoError(t, store.SaveOperation(ctx, op(1, "failed")))
+	require.NoError(t, store.SaveRecoveryInhibition(ctx, domain.AppRecoveryInhibition{
+		App: "blog", Service: "web", ContainerID: "c1", Reason: domain.AppInhibitReplacementPending, Operation: "op-0001",
+	}))
+	const total = domain.AppOperationRetention + 50
+	for i := 2; i < total; i++ {
+		_, claimed, err := store.ClaimOperation(ctx, op(i, "succeeded"))
+		require.NoError(t, err)
+		require.True(t, claimed)
+	}
+	exists := func(i int) bool {
+		_, err := store.LoadOperation(ctx, "blog", op(i, "").Op)
+		if err != nil {
+			require.ErrorIs(t, err, domain.ErrAppOperationNotFound)
+		}
+		return err == nil
+	}
+	require.True(t, exists(0), "an unfinished journal is kept")
+	require.True(t, exists(1), "a journal named by a recovery inhibition is kept")
+	kept := 0
+	for i := 2; i < total; i++ {
+		if exists(i) {
+			kept++
+		}
+	}
+	require.Equal(t, domain.AppOperationRetention, kept)
+	require.False(t, exists(2))
+	require.True(t, exists(total-1))
+
+	replay, claimed, err := store.ClaimOperation(ctx, op(total-1, ""))
+	require.NoError(t, err)
+	require.False(t, claimed)
+	require.Equal(t, "succeeded", replay.Outcome)
+}
+
+// Applying a manifest must not free a host or an entrypoint that the running
+// service still uses.
+func TestStore_ReservationsCoverDesiredAndActive(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	hosts := func() []string {
+		checkpoint, err := store.LoadCheckpoint(ctx)
+		require.NoError(t, err)
+		var hosts []string
+		for _, res := range checkpoint.Reservations {
+			if res.App == "blog" {
+				hosts = append(hosts, res.Proto+":"+res.Host+fmt.Sprint(res.Port))
+			}
+		}
+		return hosts
+	}
+	running := domain.AppService{
+		HTTP: []domain.AppHTTPInterface{{Host: "old.example.com", Port: 8080}},
+		TCP:  []domain.AppTCPInterface{{Entrypoint: "game", Port: 25565, Publish: "0.0.0.0:25565"}},
+	}
+	require.NoError(t, store.SaveActive(ctx, domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
+		"web": {Container: "c-1", Spec: running},
+	}}))
+	require.NoError(t, store.RegisterBackendBinds(ctx, []domain.AppListenerReservation{backendClaim("blog", "web", "c-1", 42000)}))
+	require.NoError(t, store.AcceptApply(ctx, testIntent("blog", "rev-1")))
+	require.ElementsMatch(t, []string{"http:blog.example.com0", "http:old.example.com0", "tcp:25565", "tcp:42000"}, hosts())
+
+	running.HTTP[0].Host, running.TCP = "blog.example.com", nil
+	require.NoError(t, store.SaveActive(ctx, domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
+		"web": {Container: "c-1", Spec: running},
+	}}))
+	require.ElementsMatch(t, []string{"http:blog.example.com0", "tcp:42000"}, hosts())
+
+	require.NoError(t, store.ReleaseBackendBinds(ctx, "blog", "c-1"))
+	require.NoError(t, store.RetireApp(ctx, "blog"))
+	require.Empty(t, hosts())
+}
+
+func nameClaims(t *testing.T, store *appstate.Store) []string {
+	t.Helper()
+	checkpoint, err := store.LoadCheckpoint(context.Background())
+	require.NoError(t, err)
+	var claims []string
+	for _, res := range checkpoint.Reservations {
+		if res.Proto == "dns" || res.Proto == "dns-private" {
+			claims = append(claims, res.Proto+" "+res.Host)
+		}
+	}
+	return claims
+}
+
+// A running app keeps its names until it leaves the network.
+func TestStore_NameClaimsSurviveWhileActive(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	require.NoError(t, store.SaveActive(ctx, domain.AppActive{
+		App:      "blog",
+		Networks: []domain.AppSharedNetwork{{Network: "backend", Services: []string{"web"}, Aliases: []string{"front"}}},
+		Services: map[string]domain.AppEffectiveService{"web": {Container: "c-1"}},
+	}))
+	want := []string{"dns backend/blog--web", "dns backend/front", "dns-private backend/web"}
+	require.ElementsMatch(t, want, nameClaims(t, store))
+
+	// The desired manifest no longer joins the network.
+	require.NoError(t, store.AcceptApply(ctx, testIntent("blog", "rev-1")))
+	require.ElementsMatch(t, want, nameClaims(t, store))
+
+	require.NoError(t, store.SaveActive(ctx, domain.AppActive{App: "blog"}))
+	require.Empty(t, nameClaims(t, store))
+}
+
+// Revisions saved by older versions carry no name claims.
+func TestStore_ReplaceBackendBindsAddsMissingNameClaims(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	intent := testIntent("blog", "rev-1")
+	intent.Spec.Networks = []domain.AppSharedNetwork{{Network: "backend", Services: []string{"web"}}}
+	require.NoError(t, store.AcceptApply(ctx, intent))
+	require.NoError(t, appstate.CorruptCheckpointForTest(store, func([]byte) []byte {
+		return []byte(fmt.Sprintf(`{"version":%d}`, domain.AppStoreVersion))
+	}))
+	require.Empty(t, nameClaims(t, store))
+
+	require.NoError(t, store.ReplaceBackendBinds(ctx, nil))
+	require.ElementsMatch(t, []string{"dns backend/blog--web", "dns-private backend/web"}, nameClaims(t, store))
+}
+
+// nameIntent builds a revision of blog, joining backend with web and db when
+// joined is set.
+func nameIntent(rev, supersedes string, joined bool) domain.AppApplyIntent {
+	intent := testIntentAfter("blog", rev, supersedes)
+	intent.Spec.Services = append(intent.Spec.Services, domain.AppService{Name: "db"})
+	if joined {
+		intent.Spec.Networks = []domain.AppSharedNetwork{{Network: "backend", Services: []string{"web", "db"}}}
+	}
+	return intent
+}
+
+func webActive(webRevision string) domain.AppActive {
+	return domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
+		"web": {Container: "c-web", EffectiveRevision: webRevision},
+		"db":  {Container: "c-db", EffectiveRevision: "rev-0"},
+	}}
+}
+
+// ACTIVE records shared networks only once the whole app converged. A service
+// that already runs on a new network must keep its names meanwhile.
+func TestStore_NameClaimsOfPartlyDeployedApp(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	require.NoError(t, store.AcceptApply(ctx, nameIntent("rev-0", "", false)))
+	require.NoError(t, store.AcceptApply(ctx, nameIntent("rev-1", "rev-0", true)))
+	// web deployed, db failed: no converged networks.
+	require.NoError(t, store.SaveActive(ctx, webActive("rev-1")))
+	require.NoError(t, store.AcceptApply(ctx, nameIntent("rev-2", "rev-1", false)))
+
+	require.ElementsMatch(t, []string{
+		"dns backend/blog--web", "dns-private backend/web", "dns-private backend/db",
+	}, nameClaims(t, store))
+	checkpoint, err := store.LoadCheckpoint(ctx)
+	require.NoError(t, err)
+	other := domain.AppSpec{
+		Name:     "shop",
+		Services: []domain.AppService{{Name: "api"}},
+		Networks: []domain.AppSharedNetwork{{Network: "backend", Services: []string{"api"}, Aliases: []string{"web"}}},
+	}
+	require.ErrorIs(t,
+		domain.CheckReservations(checkpoint.Reservations, domain.ReservationsFor(other), "shop"),
+		domain.ErrAppReservationConflict)
+
+	require.NoError(t, store.SaveActive(ctx, webActive("rev-2")))
+	require.Empty(t, nameClaims(t, store))
+}
+
+func TestStore_NameClaimsWithMissingEffectiveRevision(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	active := webActive("rev-gone")
+	active.Networks = []domain.AppSharedNetwork{{Network: "backend", Services: []string{"web"}}}
+
+	require.NoError(t, store.SaveActive(ctx, active))
+
+	require.ElementsMatch(t, []string{
+		"dns backend/blog--web", "dns-private backend/web", "dns-private backend/db",
+	}, nameClaims(t, store))
+}
+
+// An unchanged service keeps the revision that created it. A service removed
+// since, and gone from ACTIVE, must not stay reserved through that revision.
+func TestStore_NameOfRemovedServiceIsReleased(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	require.NoError(t, store.AcceptApply(ctx, nameIntent("rev-1", "", true)))
+	webOnly := testIntentAfter("blog", "rev-2", "rev-1")
+	webOnly.Spec.Networks = []domain.AppSharedNetwork{{Network: "backend", Services: []string{"web"}}}
+	require.NoError(t, store.AcceptApply(ctx, webOnly))
+
+	active := webActive("rev-1")
+	delete(active.Services, "db")
+	active.Networks = webOnly.Spec.Networks
+	require.NoError(t, store.SaveActive(ctx, active))
+
+	require.ElementsMatch(t, []string{"dns backend/blog--web", "dns-private backend/web"}, nameClaims(t, store))
+}
+
+func TestStore_SetServiceBinds(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	require.NoError(t, store.SaveActive(ctx, webActive("rev-1")))
+	before, err := store.LoadCheckpoint(ctx)
+	require.NoError(t, err)
+
+	for name, generation := range map[string][3]string{
+		"other container": {"web", "c-other", "rev-1"},
+		"other revision":  {"web", "c-web", "rev-2"},
+		"unknown service": {"gone", "c-web", "rev-1"},
+	} {
+		err := store.SetServiceBinds(ctx, "blog", generation[0], generation[1], generation[2], map[int]int{80: 4000}, nil)
+		require.ErrorIs(t, err, domain.ErrAppStateConflict, name)
+	}
+	active, _, err := store.LoadActive(ctx, "blog")
+	require.NoError(t, err)
+	assert.Empty(t, active.Services["web"].BackendBinds)
+
+	require.NoError(t, store.SetServiceBinds(ctx, "blog", "web", "c-web", "rev-1", map[int]int{80: 4000}, map[int]int{53: 4001}))
+	active, _, err = store.LoadActive(ctx, "blog")
+	require.NoError(t, err)
+	assert.Equal(t, map[int]int{80: 4000}, active.Services["web"].BackendBinds)
+	assert.Equal(t, map[int]int{53: 4001}, active.Services["web"].UDPBackendBinds)
+	after, err := store.LoadCheckpoint(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
 }

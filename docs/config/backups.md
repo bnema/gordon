@@ -49,6 +49,8 @@ monthly = 12
 | `backups.databases.storage_dir` | `""` | Root backup directory; defaults to `{server.data_dir}/backups` |
 | `backups.databases.retention.*` | `0` | Number of backups to keep per DB and schedule tier |
 
+`storage_dir` accepts `~` and `~/...` for the home directory of the account that runs Gordon. Gordon refuses to start if the current directory holds that path literally, for example `./~/.gordon/backups`.
+
 ## Volume backups to S3
 
 ```toml

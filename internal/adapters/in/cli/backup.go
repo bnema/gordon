@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"text/tabwriter"
@@ -173,9 +174,16 @@ func runBackupRun(ctx context.Context, plane ControlPlane, app, service, databas
 		return err
 	}
 	if backupRunFailed(job.Status) {
-		return fmt.Errorf("backup %s failed: %s", job.ID, job.Error)
+		return backupFailure("backup", job.ID, job.Error, job.Diagnostics)
 	}
 	return nil
+}
+
+func backupFailure(kind, id, message, diagnostics string) error {
+	if diagnostics != "" {
+		message += "\n" + diagnostics
+	}
+	return errors.New(sanitizeErrorText(fmt.Sprintf("%s %s failed: %s", kind, id, message)))
 }
 
 func printBackupRun(out io.Writer, job dto.BackupJob, jsonOut bool) error {
@@ -315,7 +323,7 @@ func runVolumeBackupRun(ctx context.Context, plane ControlPlane, app, service, v
 		return err
 	}
 	if backupRunFailed(job.Status) {
-		return fmt.Errorf("volume backup %s failed: %s", job.ID, job.Error)
+		return backupFailure("volume backup", job.ID, job.Error, job.Diagnostics)
 	}
 	return nil
 }

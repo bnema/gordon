@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"time"
 
 	"bnema.dev/zerowrap"
 
@@ -71,6 +72,7 @@ func (si *serviceInit) initApps() error {
 	if si.svc.volumeSvc != nil {
 		si.svc.volumeSvc.WithPrunePorts(store, si.svc.runtime, si.svc.gcBarrier)
 	}
+	si.svc.publishInstallation(si.cfg)
 	registryDomain := si.svc.configSvc.GetRegistryDomain()
 	resolver := si.svc.newImageResolver(registryDomain)
 	// The publisher is the single serialized HTTP/L4 boundary: raw
@@ -78,6 +80,10 @@ func (si *serviceInit) initApps() error {
 	// through it. It resolves writers/permission paths late-bound.
 	si.svc.appTrafficPublisher = newAppTrafficPublisher(si.svc, si.cfg)
 	limits, err := containerResourceLimits(si.cfg)
+	if err != nil {
+		return err
+	}
+	strictProfile, err := strictContainerProfile(si.cfg)
 	if err != nil {
 		return err
 	}
@@ -101,12 +107,16 @@ func (si *serviceInit) initApps() error {
 			Prefix:   si.cfg.NetworkIsolation.Prefix,
 			Internal: si.cfg.NetworkIsolation.Internal,
 		},
-		Limits:      limits,
-		ImagePolicy: si.svc.ImagePolicy,
-		Traffic:     si.svc.appTrafficPublisher,
-		SecretFiles: secretFiles,
-		Guard:       guard,
-		Manifests:   si.svc.manifestStorage,
+		Limits:        limits,
+		StrictProfile: strictProfile,
+		ImagePolicy:   si.svc.ImagePolicy,
+		Installation:  si.svc.installation.Load,
+		Traffic:       si.svc.appTrafficPublisher,
+		SecretFiles:   secretFiles,
+		Guard:         guard,
+		Manifests:     si.svc.manifestStorage,
+		// The publisher and every mutation wait for PrepareBoot.
+		GateOnBootPreparation: true,
 	}, si.log).WithGCBarrier(si.svc.gcBarrier)
 	// createServices runs before any listener starts, so no deploy can
 	// race this sweep of secret files left by crashes or downgrades.
@@ -131,7 +141,8 @@ func (si *serviceInit) initApps() error {
 	si.svc.appDeploySvc.SetCapabilityPolicies(capabilityPolicies)
 	appSvcImpl := newAppDaemonService(si.ctx, store, si.svc.appDeploySvc, appsecrets.NewStore(si.log), si.log).
 		WithResourceLimits(limits).
-		WithEntrypoints(appEntrypointListeners(si.cfg)).
+		WithInstallation(si.svc.installation.Load).
+		WithReadiness(si.svc.appDeploySvc.Prepared).
 		WithGCBarrier(si.svc.gcBarrier).
 		WithImagePolicy(si.svc.ImagePolicy).
 		WithBindPolicies(mountPolicies).
@@ -140,7 +151,7 @@ func (si *serviceInit) initApps() error {
 	si.svc.appSvcImpl = appSvcImpl
 	si.svc.appSvc = appSvcImpl
 	// Health checks resolve from ACTIVE state (loopback backends).
-	si.svc.healthSvc = health.NewService(store, si.svc.runtime, httpprober.New(), si.log)
+	si.svc.healthSvc = health.NewService(preparedAppState{AppStateReader: store, ready: si.svc.appDeploySvc.Prepared}, si.svc.runtime, httpprober.New(), si.log)
 	// ACTIVE-derived host index for the proxy: rebuilt after every
 	// activation and at boot. Wired here (store is open); the proxy
 	// itself was built earlier in initRuntimeAndProxy.
@@ -149,6 +160,30 @@ func (si *serviceInit) initApps() error {
 		si.svc.proxySvc.WithAppTargets(si.svc.appHostIndex)
 	}
 	return nil
+}
+
+// preparedAppState hides the recorded backend binds until the boot
+// preparation succeeded, so read-only health probes never dial them.
+type preparedAppState struct {
+	out.AppStateReader
+	ready func() bool
+}
+
+// LoadActive implements out.AppStateReader.
+func (s preparedAppState) LoadActive(ctx context.Context, app string) (domain.AppActive, bool, error) {
+	// Asked first: binds read before the preparation ended are the old ones.
+	ready := s.ready()
+	active, ok, err := s.AppStateReader.LoadActive(ctx, app)
+	if err != nil || ready {
+		return active, ok, err
+	}
+	services := make(map[string]domain.AppEffectiveService, len(active.Services))
+	for name, service := range active.Services {
+		service.BackendBinds, service.UDPBackendBinds = nil, nil
+		services[name] = service
+	}
+	active.Services = services
+	return active, ok, nil
 }
 
 // newImageResolver builds the app image resolver over the installation
@@ -223,17 +258,6 @@ func (s *appRouteSource) GetExternalRoutes() map[string]string {
 	return s.external()
 }
 
-// GetRoutes implements the public-TLS RouteSource as a consumer-local
-// adapter: host-only entries, Image explicitly unused (no app meaning).
-func (s *appRouteSource) GetRoutes(context.Context) []domain.Route {
-	hosts := s.AppHosts()
-	routes := make([]domain.Route, 0, len(hosts))
-	for _, h := range hosts {
-		routes = append(routes, domain.Route{Domain: h.Host})
-	}
-	return routes
-}
-
 // appRoutes returns the shared ACTIVE-derived route source, late-bound
 // to the host index built in initApps.
 func (si *serviceInit) appRoutes() *appRouteSource {
@@ -261,16 +285,6 @@ func appEntrypointPolicies(cfg Config) map[string]apptraffic.EntrypointPolicy {
 	return policies
 }
 
-// appEntrypointListeners maps installation entrypoints to the canonical
-// listener an app L4 publish declaration must match exactly.
-func appEntrypointListeners(cfg Config) map[string]domain.EntryPointListener {
-	listeners := make(map[string]domain.EntryPointListener, len(cfg.EntryPoints))
-	for name, entry := range cfg.EntryPoints {
-		listeners[name] = domain.EntryPointListener{Address: entry.Address, Protocol: entry.Protocol}
-	}
-	return listeners
-}
-
 // rebuildAppHostIndex re-projects ACTIVE state into the proxy host index
 // and applies the full HTTP/L4 traffic graph through the serialized
 // publisher. Call after every activation (deploy/start/restart/stop/
@@ -286,7 +300,8 @@ func rebuildAppHostIndex(ctx context.Context, svc *services) error {
 // reconcileAppsAtBoot reconciles declarative apps intended to run,
 // rebuilds the proxy host index from reconciled ACTIVE state, then
 // starts the single periodic recovery monitor. Failures only warn: the
-// monitor still starts so a partially failed boot self-heals.
+// monitor still starts so a partially failed boot self-heals, including a
+// failed boot preparation, which it retries.
 func reconcileAppsAtBoot(ctx context.Context, svc *services, log zerowrap.Logger) {
 	if svc.appDeploySvc == nil {
 		return
@@ -303,4 +318,15 @@ func reconcileAppsAtBoot(ctx context.Context, svc *services, log zerowrap.Logger
 		svc.appMonitor = newAppMonitor(svc.appDeploySvc, log)
 	}
 	svc.appMonitor.Start(ctx)
+}
+
+// stopBootRecovery ends the app recoveries still running since boot, before the
+// state and the runtime they use are torn down. An error forbids that teardown.
+func stopBootRecovery(svc *services) error {
+	if svc.appDeploySvc == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return svc.appDeploySvc.StopBoot(ctx)
 }

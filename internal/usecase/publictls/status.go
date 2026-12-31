@@ -12,7 +12,7 @@ import (
 // Status returns the current public TLS status.
 func (s *Service) Status(ctx context.Context) domain.PublicTLSStatus {
 	// Collect route domains outside the lock so route source methods
-	// (GetRoutes/GetExternalRoutes) are not called while holding s.mu.
+	// (AppHosts/GetExternalRoutes) are not called while holding s.mu.
 	routeDomains := collectRouteDomains(ctx, s.deps.Routes)
 
 	s.mu.Lock()

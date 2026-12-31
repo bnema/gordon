@@ -54,18 +54,24 @@ type services struct {
 	// imagePolicy is the current installation image-source policy,
 	// published with each set-image generation. Consumers read it through
 	// ImagePolicy.
-	imagePolicy           atomic.Pointer[domain.ImageSourcePolicy]
-	runtime               *docker.Runtime
-	eventBus              *eventbus.InMemory
-	metrics               *telemetry.Metrics
-	blobStorage           *filesystem.BlobStorage
-	manifestStorage       *filesystem.ManifestStorage
-	backupStorage         *filesystem.BackupStorage
-	volumeBackupStore     out.VolumeBackupStorage
-	volumeBackupCfg       domain.VolumeBackupConfig
-	logWriter             *logwriter.LogWriter
-	tokenStore            out.TokenStore
-	configSvc             *config.Service
+	imagePolicy       atomic.Pointer[domain.ImageSourcePolicy]
+	runtime           *docker.Runtime
+	eventBus          *eventbus.InMemory
+	metrics           *telemetry.Metrics
+	blobStorage       *filesystem.BlobStorage
+	manifestStorage   *filesystem.ManifestStorage
+	backupStorage     *filesystem.BackupStorage
+	volumeBackupStore out.VolumeBackupStorage
+	volumeBackupCfg   domain.VolumeBackupConfig
+	logWriter         *logwriter.LogWriter
+	tokenStore        out.TokenStore
+	configSvc         *config.Service
+	// imagePruneKeepLast is images.prune.keep_last of the accepted config,
+	// read by every scheduled prune.
+	imagePruneKeepLast atomic.Int64
+	// installation holds the interfaces the current config owns, replaced on
+	// every reload.
+	installation          atomic.Pointer[domain.InstallationInterfaces]
 	containerSvc          *container.Service
 	backupSvc             *backup.Service
 	volumeBackupSvc       *backup.VolumeService
@@ -101,6 +107,7 @@ type services struct {
 	appMonitor           *appMonitor
 	reloadCoordinator    *reloadCoordinator
 	publicTLSSvc         in.PublicTLSService
+	appCertificates      *appCertificates
 	publicTLSRuntime     publicTLSRuntime
 	trafficManager       *trafficadapter.Manager
 	tlsHTTPEntryPoints   map[string]struct{}
@@ -204,9 +211,11 @@ func createServicesWithOptions(ctx context.Context, v *viper.Viper, cfg Config, 
 		return nil, err
 	}
 
-	runtime := &reloadRuntime{v: v, svc: si.svc, log: log}
-	si.svc.reloadCoordinator = newReloadCoordinator(v, si.svc.configSvc, si.svc.proxySvc, nil, si.svc.eventBus, si.svc.publicTLSSvc, runtime.Apply, log)
+	si.svc.imagePruneKeepLast.Store(int64(si.cfg.Images.Prune.KeepLast))
+	runtime := &reloadRuntime{svc: si.svc, log: log}
+	si.svc.reloadCoordinator = newReloadCoordinator(configFileReader(v), si.svc.configSvc, si.svc.proxySvc, nil, si.svc.publicTLSSvc, runtime.Apply, log)
 	si.svc.reloadCoordinator.SetHandoverConfig(si.cfg.Handover)
+	si.svc.reloadCoordinator.SetStartupConfig(si.cfg)
 
 	si.initHandlers()
 
@@ -318,7 +327,14 @@ func (si *serviceInit) initPublicTLS() error {
 		Msg("public ACME TLS initialized (runtime start deferred)")
 
 	si.svc.publicTLSSvc = svc
-	si.svc.publicTLSRuntime = svc
+	si.svc.appCertificates = newAppCertificates(svc,
+		func() []out.AppHost { return si.svc.appHostIndex.AppHosts() },
+		func(ctx context.Context) {
+			if si.svc.reloadCoordinator != nil {
+				si.svc.reloadCoordinator.requestReconcile(ctx)
+			}
+		})
+	si.svc.publicTLSRuntime = startingRuntime{publicTLSRuntime: svc, certificates: si.svc.appCertificates}
 	return nil
 }
 
@@ -373,6 +389,18 @@ func (si *serviceInit) initRuntimeProxyAndTraffic() error {
 	return nil
 }
 
+// strictContainerProfile parses containers.security_profile.
+func strictContainerProfile(cfg Config) (bool, error) {
+	switch cfg.Containers.SecurityProfile {
+	case "", "compat":
+		return false, nil
+	case "strict":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid containers.security_profile %q: use compat or strict", cfg.Containers.SecurityProfile)
+	}
+}
+
 func containerResourceLimits(cfg Config) (deployment.ResourceLimits, error) {
 	limits := deployment.ResourceLimits{PidsLimit: cfg.Containers.PidsLimit}
 	if cfg.Containers.MemoryLimit != "" {
@@ -393,9 +421,7 @@ func containerResourceLimits(cfg Config) (deployment.ResourceLimits, error) {
 func (si *serviceInit) initRuntimeAndProxy() error {
 	var err error
 
-	if si.svc.containerSvc, err = createContainerService(si.ctx, si.v, si.cfg, si.svc, si.log); err != nil {
-		return err
-	}
+	si.svc.containerSvc = createContainerService(si.cfg, si.svc)
 
 	if si.svc.backupStorage, si.svc.backupSvc, err = createBackupService(si.cfg, si.svc, si.log); err != nil {
 		return err
@@ -627,7 +653,7 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	if cfg.Server.MaxProxyBodySize != "" {
 		parsedSize, err := bytesize.Parse(cfg.Server.MaxProxyBodySize)
 		if err != nil {
-			return nil, log.WrapErrWithFields(err, "invalid server.max_proxy_body_size configuration", map[string]any{"value": cfg.Server.MaxProxyBodySize})
+			return nil, fmt.Errorf("invalid server.max_proxy_body_size configuration: %w", err)
 		}
 		maxProxyBodySize = parsedSize
 	}
@@ -636,7 +662,7 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	if cfg.Server.MaxBlobChunkSize != "" {
 		parsedSize, err := bytesize.Parse(cfg.Server.MaxBlobChunkSize)
 		if err != nil {
-			return nil, log.WrapErrWithFields(err, "invalid server.max_blob_chunk_size configuration", map[string]any{"value": cfg.Server.MaxBlobChunkSize})
+			return nil, fmt.Errorf("invalid server.max_blob_chunk_size configuration: %w", err)
 		}
 		maxBlobChunkSize = parsedSize
 	}
@@ -645,7 +671,7 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	if cfg.Server.MaxBlobSize != "" {
 		parsedSize, err := bytesize.Parse(cfg.Server.MaxBlobSize)
 		if err != nil {
-			return nil, log.WrapErrWithFields(err, "invalid server.max_blob_size configuration", map[string]any{"value": cfg.Server.MaxBlobSize})
+			return nil, fmt.Errorf("invalid server.max_blob_size configuration: %w", err)
 		}
 		maxBlobSize = parsedSize
 	}
@@ -654,7 +680,7 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	if cfg.Server.MaxProxyResponseSize != "" {
 		parsedSize, err := bytesize.Parse(cfg.Server.MaxProxyResponseSize)
 		if err != nil {
-			return nil, log.WrapErrWithFields(err, "invalid server.max_proxy_response_size configuration", map[string]any{"value": cfg.Server.MaxProxyResponseSize})
+			return nil, fmt.Errorf("invalid server.max_proxy_response_size configuration: %w", err)
 		}
 		maxProxyResponseSize = parsedSize
 	}
@@ -665,22 +691,69 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	}
 	// 0 means no limit (as documented in proxy.Config)
 
+	perHost, err := requestShare("server.max_concurrent_requests_per_host", cfg.Server.MaxRequestsPerHost, maxConcurrentConns, 80)
+	if err != nil {
+		return nil, log.WrapErr(err, "invalid request share configuration")
+	}
+	perClient, err := requestShare("server.max_concurrent_requests_per_client", cfg.Server.MaxRequestsPerClient, maxConcurrentConns, 5)
+	if err != nil {
+		return nil, log.WrapErr(err, "invalid request share configuration")
+	}
+	if cfg.Server.MaxRequestsPerClient == -1 {
+		perClient = defaultClientShare(perClient, perHost, maxConcurrentConns)
+	}
+
 	registryDomain, _ := resolveRegistryDomains(cfg)
 
 	return &proxyConfigResult{
 		proxyConfig: proxy.Config{
 			RegistryDomain:     registryDomain,
 			CIDomain:           cfg.Server.CIDomain,
-			RegistryPort:       cfg.Server.RegistryPort,
 			MaxBodySize:        maxProxyBodySize,
 			MaxResponseSize:    maxProxyResponseSize,
 			MaxConcurrentConns: maxConcurrentConns,
-			MaxHold:            cfg.Handover.MaxHold,
-			MaxHeldRequests:    cfg.Handover.MaxHeldRequests,
+
+			MaxRequestsPerClient: perClient,
+			MaxRequestsPerHost:   perHost,
+
+			MaxHold:         cfg.Handover.MaxHold,
+			MaxHeldRequests: cfg.Handover.MaxHeldRequests,
 		},
 		maxBlobChunkSize: maxBlobChunkSize,
 		maxBlobSize:      maxBlobSize,
 	}, nil
+}
+
+// requestShare resolves the share of one client or host in the concurrent
+// requests. -1 selects percent of total, at least 1, or no limit when the
+// total has none.
+func requestShare(key string, value, total, percent int) (int, error) {
+	switch {
+	case value < -1:
+		return 0, fmt.Errorf("invalid %s: must be -1 or greater", key)
+	case value >= 0:
+		return value, nil
+	case total == 0:
+		return 0, nil
+	}
+	return max(1, int(int64(total)*int64(percent)/100)), nil
+}
+
+// minDefaultClientShare keeps the computed client share usable with a low
+// total: one browser sends many requests at once over HTTP/2.
+const minDefaultClientShare = 50
+
+// defaultClientShare raises a computed client share to the minimum, within the
+// host share and the total. 0 means no limit, for each value.
+func defaultClientShare(share, perHost, total int) int {
+	if total == 0 {
+		return 0
+	}
+	share = min(max(share, minDefaultClientShare), total)
+	if perHost > 0 {
+		share = min(share, perHost)
+	}
+	return share
 }
 
 // buildDNSConfig parses the raw dns config section into a publictls.DNSConfig.
@@ -721,41 +794,11 @@ func buildDNSConfig(cfg Config) (publictls.DNSConfig, error) {
 	return dnsCfg, nil
 }
 
-func buildContainerServiceConfig(_ context.Context, v *viper.Viper, _ Config, _ *services, _ zerowrap.Logger) (container.Config, error) {
-	return container.Config{
-		NetworkPrefix: v.GetString("network_isolation.network_prefix"),
-	}, nil
+func buildContainerServiceConfig(cfg Config) container.Config {
+	return container.Config{NetworkPrefix: cfg.NetworkIsolation.Prefix}
 }
 
 // createContainerService creates the container service with configuration.
-func createContainerService(ctx context.Context, v *viper.Viper, cfg Config, svc *services, log zerowrap.Logger) (*container.Service, error) {
-	containerConfig, err := buildContainerServiceConfig(ctx, v, cfg, svc, log)
-	if err != nil {
-		return nil, err
-	}
-	return container.NewService(svc.runtime, svc.eventBus, svc.logWriter, containerConfig), nil
-}
-
-// registerEventHandlers registers event handlers. Push-triggered
-// route creation (auto-route, previews, image-pushed deploy) is
-// retired: pushes transfer OCI content only and apps deploy
-// explicitly via `gordon apps deploy`. The pre-v3 route-engine
-// deploy arms (config-reload redeploy, manual SIGUSR2 deploy,
-// secrets-changed redeploy) are removed with the declarative-apps
-// cutover: reload never activates app state, and app secret changes
-// take effect on explicit deploy.
-func registerEventHandlers(ctx context.Context, svc *services) (func(), error) {
-	// Proxy cache invalidation on config reload (clears stale targets for removed routes)
-	configReloadProxyHandler := proxy.NewConfigReloadProxyHandler(ctx, svc.proxySvc)
-	if err := svc.eventBus.Subscribe(configReloadProxyHandler); err != nil {
-		return nil, fmt.Errorf("failed to subscribe config reload proxy handler: %w", err)
-	}
-
-	cleanup := func() {
-		if svc.reloadCoordinator != nil {
-			svc.reloadCoordinator.Stop()
-		}
-	}
-
-	return cleanup, nil
+func createContainerService(cfg Config, svc *services) *container.Service {
+	return container.NewService(svc.runtime, svc.eventBus, svc.logWriter, buildContainerServiceConfig(cfg))
 }

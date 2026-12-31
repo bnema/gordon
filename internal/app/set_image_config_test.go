@@ -11,12 +11,9 @@ import (
 
 	"bnema.dev/zerowrap"
 	"github.com/spf13/viper"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
-	outmocks "github.com/bnema/gordon/internal/boundaries/out/mocks"
 	"github.com/bnema/gordon/internal/domain"
-	"github.com/bnema/gordon/internal/usecase/apptraffic"
 )
 
 const setImageTOML = `
@@ -87,9 +84,9 @@ func TestSetImageConfig(t *testing.T) {
 }
 
 func TestSetImageReloadSnapshot(t *testing.T) {
-	v, cfg := readSetImageConfig(t, setImageTOML)
+	_, cfg := readSetImageConfig(t, setImageTOML)
 	svc := &services{}
-	r := &reloadRuntime{v: v, svc: svc}
+	r := &reloadRuntime{svc: svc}
 	require.NoError(t, r.Apply(context.Background(), cfg))
 	before := svc.setImageSnapshot.Load()
 	require.NotNil(t, before)
@@ -137,7 +134,7 @@ func TestSetImageConfigLoadAndReloadFailClosed(t *testing.T) {
 	v, cfg, err := initConfig(path)
 	require.NoError(t, err)
 	svc := &services{}
-	runtime := &reloadRuntime{v: v, svc: svc}
+	runtime := &reloadRuntime{svc: svc}
 	require.NoError(t, runtime.Apply(context.Background(), cfg))
 	before := svc.setImageSnapshot.Load()
 	invalid := setImageTOML + "typo = true\n"
@@ -145,24 +142,9 @@ func TestSetImageConfigLoadAndReloadFailClosed(t *testing.T) {
 	_, _, err = initConfig(path)
 	require.ErrorContains(t, err, "unknown set_image_policies key")
 	require.NoError(t, v.ReadInConfig())
-	coordinator := &reloadCoordinator{v: v, applyRuntime: runtime.Apply, log: zerowrap.Default()}
-	require.ErrorContains(t, coordinator.applyLoadedConfig(context.Background(), time.Now()), "unknown set_image_policies key")
+	coordinator := &reloadCoordinator{configSvc: &reloadRecorder{}, applyRuntime: runtime.Apply, log: zerowrap.Default()}
+	require.ErrorContains(t, coordinator.applyConfig(context.Background(), v, time.Now()), "unknown set_image_policies key")
 	require.Same(t, before, svc.setImageSnapshot.Load())
-}
-
-func TestSetImageStartupRejectsAppHostCollision(t *testing.T) {
-	state := outmocks.NewMockAppState(t)
-	svc, _ := newPublisherServices(state)
-	var cfg Config
-	cfg.Auth.Enabled = true
-	cfg.Server.CIDomain = "blog.example.com"
-	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
-	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(servedActive("c-1", 32770), true, nil).Once()
-	svc.appTrafficPublisher = newAppTrafficPublisher(svc, cfg)
-	si := &serviceInit{ctx: context.Background(), cfg: cfg, svc: svc}
-	require.ErrorContains(t, si.initSetImageSnapshot(), "collides with an app host")
-	require.Nil(t, svc.setImageSnapshot.Load())
 }
 
 func TestCIDomainHostnameValidation(t *testing.T) {
@@ -218,9 +200,8 @@ func TestSetImagePolicyErrorRedactsIdentifiers(t *testing.T) {
 func TestSetImageCIAppHostCanonicalCollisions(t *testing.T) {
 	var cfg Config
 	cfg.Server.CIDomain = " CI.EXAMPLE "
+	owned := installationInterfaces(cfg, nil)
 	for _, host := range []string{"ci.example", "CI.EXAMPLE", " ci.example ", "ci.example."} {
-		index := apptraffic.NewHostIndex()
-		index.Replace([]apptraffic.RouteEntry{{Kind: "http", Host: host, Backend: domain.AppBackend{Host: "127.0.0.1", Port: 8080, ContainerID: "c-1"}}})
-		require.ErrorContains(t, validateCIAppHosts(cfg, index), "collides with an app host")
+		require.ErrorContains(t, owned.CheckHost(host), "server.ci_domain")
 	}
 }

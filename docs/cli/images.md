@@ -46,7 +46,7 @@ gordon images push [image] [options]
 | `--build-arg` | Additional build args (repeatable, `KEY=VALUE`) |
 | `--tag` | Override pushed version tag (default: tag ref from CI, then `git describe --tags --dirty`) |
 | `--remote, -r` | Remote name or URL (e.g., prod, https://gordon.mydomain.com) |
-| `--token` | Stored authentication token for remote |
+| `--token-file` | Read the remote token from a mode 0600 file; `GORDON_TOKEN` also sets it |
 | `--oidc-audience` | Audience requested from the runner ID token endpoint; overrides `GORDON_OIDC_AUDIENCE` |
 
 ### Description
@@ -96,7 +96,7 @@ pulls. See [CI Deployment](../deployment/generic-ci.md).
 
 In stored-token mode, `gordon images push` authenticates in two ways:
 
-- **Admin API** (tag listing for inference): uses `--token` or `$GORDON_TOKEN` as Bearer token
+- **Admin API** (tag listing for inference): exchanges `--token-file` or `$GORDON_TOKEN` for a short-lived token. When several remotes are saved, select one with `--remote`: Gordon does not send this token to every saved remote
 - **Registry push**: automatically exchanges the token for a short-lived registry access token via `/auth/token` -- no `docker login` required
 
 Stored-token pipelines use a single secret (`GORDON_TOKEN`). The token
@@ -250,7 +250,9 @@ Gordon prunes by ownership, not by name or age. Each candidate gets one verdict:
 | `protected` | A durable fact claims it: a desired or active app service (including stopped apps), a recovery inhibition, a staged or committed apply intent, an unfinished operation journal entry, container use, a pending upload, an ownership record, or the OCI closure of any of those. It survives. |
 | `unknown` | A fact needed to prove it safe was missing, unreadable, or unsupported. It survives. |
 
-Runtime images used by any container, running or stopped, always survive. Registry blobs reachable from a retained or protected manifest survive, including blobs shared with another tag. When a retained manifest cannot be read, the blobs whose safety depended on it become `unknown` rather than eligible.
+Runtime images used by any container, running or stopped, always survive. Registry blobs reachable from a retained or protected manifest survive, including blobs shared with another tag. When a retained manifest cannot be read, the blobs whose safety depended on it, and tags of the same repository outside the window, become `unknown` rather than eligible.
+
+A tag that is stored on disk but missing from the tags index stops the deletion of blobs until you push it again. The report names the tag. When a tag deletion fails, that run deletes no blob and the report carries a warning.
 
 A tag whose name is a manifest read in a retained closure of the same repository (for example a legacy `tags.json` entry such as `sha256:...`) is `protected`, together with its own content, so retention never removes a manifest that a retained index or digest pin needs. While any retained manifest is unreadable, digest-named tags outside the window stay `unknown`.
 

@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"bnema.dev/zerowrap"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
+	configusecase "github.com/bnema/gordon/internal/usecase/config"
 )
 
 type blockingReloader struct {
@@ -22,15 +24,17 @@ type blockingReloader struct {
 	release chan struct{}
 }
 
-func (r *blockingReloader) Reload(ctx context.Context) error {
+func (r *blockingReloader) Decode(ctx context.Context, _ *viper.Viper) (configusecase.Config, error) {
 	r.entered <- ctx
 	<-r.release // Model a reload dependency that ignores cancellation until released.
-	return nil
+	return configusecase.Config{}, nil
 }
+
+func (r *blockingReloader) Publish(configusecase.Config) {}
 
 func TestReloadStopDoesNotWaitForRunningReload(t *testing.T) {
 	r := &blockingReloader{make(chan context.Context, 1), make(chan struct{})}
-	c := newReloadCoordinator(nil, r, nil, nil, nil, nil, nil, zerowrap.Default())
+	c := newReloadCoordinator(staticConfig(viper.New()), r, &proxyRecorder{}, nil, nil, nil, zerowrap.Default())
 	done := make(chan error, 1)
 	go func() { done <- c.Trigger(context.Background()) }()
 	var reloadCtx context.Context
@@ -264,7 +268,7 @@ func TestDrainIngressKeepsRegistryAvailableForAdmittedFrontend(t *testing.T) {
 
 func TestSignalReloadWorkerStopsWhileCoordinatorBusy(t *testing.T) {
 	r := &blockingReloader{make(chan context.Context, 1), make(chan struct{})}
-	c := newReloadCoordinator(nil, r, nil, nil, nil, nil, nil, zerowrap.Default())
+	c := newReloadCoordinator(staticConfig(viper.New()), r, &proxyRecorder{}, nil, nil, nil, zerowrap.Default())
 	running := make(chan error, 1)
 	go func() { running <- c.Trigger(context.Background()) }()
 	select {
@@ -295,7 +299,7 @@ func TestSignalReloadWorkerStopsWhileCoordinatorBusy(t *testing.T) {
 
 func TestTrailingReloadWaitingBehindBlockedReloadExitsOnStop(t *testing.T) {
 	r := &blockingReloader{make(chan context.Context, 1), make(chan struct{})}
-	c := newReloadCoordinator(nil, r, nil, nil, nil, nil, nil, zerowrap.Default())
+	c := newReloadCoordinator(staticConfig(viper.New()), r, &proxyRecorder{}, nil, nil, nil, zerowrap.Default())
 	running := make(chan error, 1)
 	go func() { running <- c.Trigger(context.Background()) }()
 	select {
@@ -307,7 +311,7 @@ func TestTrailingReloadWaitingBehindBlockedReloadExitsOnStop(t *testing.T) {
 	entered, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		close(entered)
-		c.runTrailingReload(trailingCtx, 0, true)
+		c.runTrailingReload(trailingCtx, 0)
 		close(done)
 	}()
 	<-entered

@@ -86,7 +86,7 @@ func TestDeployHandover(t *testing.T) {
 								}).Once()
 								runtime.EXPECT().InspectContainer(mock.Anything, "new").Return(&domain.Container{ID: "new", StartedAt: time.Now()}, nil).Once()
 								if failure == "ready" {
-									runtime.EXPECT().GetContainerLogs(mock.Anything, "new", false).Return(io.NopCloser(strings.NewReader("diagnostic\n")), nil).Once()
+									runtime.EXPECT().GetContainerLogs(mock.Anything, "new", failLogTailLines, false).Return(io.NopCloser(strings.NewReader("diagnostic\n")), nil).Once()
 								}
 							}
 						}
@@ -182,7 +182,7 @@ func TestDeployHandoverPrepareFailureKeepsCandidateID(t *testing.T) {
 	runtime.EXPECT().ListNetworks(mock.Anything).Return([]*domain.NetworkInfo{}, nil)
 	runtime.EXPECT().CreateNetwork(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	runtime.EXPECT().CreateContainer(mock.Anything, mock.Anything).Return(&domain.Container{ID: "new"}, nil).Once()
-	runtime.EXPECT().ConnectContainerToNetwork(mock.Anything, "new", shared).Return(assert.AnError).Once()
+	runtime.EXPECT().ConnectContainerToNetwork(mock.Anything, "new", shared, []string{"blog--web"}).Return(assert.AnError).Once()
 	runtime.EXPECT().RemoveContainer(mock.Anything, "new", true).Return(nil).Once()
 	state.EXPECT().ReleaseBackendBinds(mock.Anything, "blog", "new").Return(nil).Once()
 	svc := NewService(Deps{State: state, Runtime: runtime, Traffic: traffic, Handover: HandoverConfig{MaxHold: time.Minute}}, zerowrap.Default())

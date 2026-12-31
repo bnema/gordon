@@ -158,7 +158,7 @@ func TestRuntime_GetContainerLogsReportsNotFoundSentinel(t *testing.T) {
 	defer server.Close()
 
 	runtime := newRuntimeForHTTPServer(t, server)
-	_, err := runtime.GetContainerLogs(context.Background(), "gone", false)
+	_, err := runtime.GetContainerLogs(context.Background(), "gone", 10, false)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, domain.ErrContainerNotFound)
 }

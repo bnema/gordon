@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
+	"github.com/bnema/gordon/internal/adapters/in/sourcelimit"
 	"github.com/bnema/gordon/internal/domain"
 )
 
@@ -52,6 +54,10 @@ type entryPointRuntime struct {
 	smartTLSDone      chan struct{}
 
 	rawFallbackTrusted []*net.IPNet
+
+	// sources counts what each client address holds on this entrypoint, so a
+	// single source cannot use up the entrypoint total.
+	sources sourcelimit.Limiter[netip.Prefix]
 }
 
 type trackedTCPConn struct {
@@ -157,7 +163,7 @@ func (r *entryPointRuntime) refreshTLSHTTPServer(entryPointName string) {
 	}
 	config, ok := r.manager.tlsHTTPServer(entryPointName)
 	if !ok || config.Handler == nil || config.TLSConfig == nil {
-		r.stopTLSHTTPServer(r.ctx, 0)
+		r.retireTLSHTTPServer()
 		return
 	}
 	r.replaceTLSHTTPServer(entryPoint, config)
@@ -195,7 +201,7 @@ func (r *entryPointRuntime) replaceTLSHTTPServer(entryPoint domain.EntryPoint, c
 			trafficWarn(r.ctx).Err(err).Str("entrypoint", entryPoint.Name).Msg("tls mux https server stopped with error")
 		}
 	}()
-	stopTLSHTTPServer(r.ctx, entryPoint.Name, oldListener, oldServer, oldDone, 0)
+	r.retireHTTPServer(oldListener, oldServer, oldDone, "tls_mux HTTPS: "+entryPoint.Name)
 }
 
 func (r *entryPointRuntime) routeToHTTPS(tracked *trackedTCPConn, conn net.Conn) bool {
@@ -274,7 +280,9 @@ func (r *entryPointRuntime) acceptLoop() {
 
 func (r *entryPointRuntime) handleTCPConn(client net.Conn) {
 	options := effectiveTCPOptions(snapshotTCPOptions(r.manager.snapshot.Load()))
-	if !r.reserveConnection(options.MaxConnections) {
+	releaseSource, ok := r.reserveSource(client.RemoteAddr(), options.MaxConnectionsPerSource)
+	if !ok || !r.reserveConnection(options.MaxConnections) {
+		releaseSource()
 		r.counters.totalRefused.Add(1)
 		_ = client.Close()
 		r.activeWG.Done()
@@ -285,10 +293,12 @@ func (r *entryPointRuntime) handleTCPConn(client net.Conn) {
 	tracked.onDone = func() {
 		r.untrack(tracked)
 		r.releaseConnection()
+		releaseSource()
 		r.activeWG.Done()
 	}
 	if !r.track(tracked) {
 		r.releaseConnection()
+		releaseSource()
 		_ = client.Close()
 		r.activeWG.Done()
 		return
@@ -720,6 +730,24 @@ func isExpectedCopyError(err error) bool {
 	return false
 }
 
+// reserveSource takes a slot of the peer's own limit. The release function is
+// never nil.
+func (r *entryPointRuntime) reserveSource(peer net.Addr, limit int) (release func(), ok bool) {
+	source, limited := sourcelimit.SourceOf(peerAddr(peer), r.manager.sourceLimitExempt())
+	if !limited {
+		return func() {}, true
+	}
+	release, ok = r.sources.Acquire(source, limit)
+	if !ok {
+		if r.sources.ShouldWarn(time.Now()) {
+			trafficWarn(r.ctx).Str("entrypoint", r.entryPointSnapshot().Name).Stringer("source", source).Int("limit", limit).
+				Msg("source reached traffic.tcp.max_connections_per_source; add known proxies to traffic.source_limit_exempt")
+		}
+		return func() {}, false
+	}
+	return release, true
+}
+
 func (r *entryPointRuntime) reserveConnection(maxConnections int) bool {
 	active := r.counters.activeTCPConnections.Add(1)
 	if maxConnections > 0 && active > int64(maxConnections) {
@@ -793,39 +821,26 @@ func (r *entryPointRuntime) stop(ctx context.Context, drainTimeout time.Duration
 }
 
 func (r *entryPointRuntime) stopTLSHTTPServer(ctx context.Context, drainTimeout time.Duration) {
+	// Not held while draining: a second stop must reach its own deadline.
+	r.tlsHTTPReplaceMu.Lock()
+	listener, server, done := r.takeTLSHTTPServer()
+	r.tlsHTTPReplaceMu.Unlock()
+	stopHTTPServer(ctx, listener, server, done, drainTimeout, "tls_mux HTTPS: "+r.entryPointSnapshot().Name)
+}
+
+func (r *entryPointRuntime) retireTLSHTTPServer() {
 	r.tlsHTTPReplaceMu.Lock()
 	defer r.tlsHTTPReplaceMu.Unlock()
-	r.stopTLSHTTPServerLocked(ctx, drainTimeout)
+	listener, server, done := r.takeTLSHTTPServer()
+	r.retireHTTPServer(listener, server, done, "tls_mux HTTPS: "+r.entryPointSnapshot().Name)
 }
 
-func (r *entryPointRuntime) stopTLSHTTPServerLocked(ctx context.Context, drainTimeout time.Duration) {
+func (r *entryPointRuntime) takeTLSHTTPServer() (*tlsHTTPListener, *http.Server, chan struct{}) {
 	r.mu.Lock()
-	listener := r.tlsHTTPListener
-	server := r.tlsHTTPServer
-	done := r.tlsHTTPDone
-	r.tlsHTTPListener = nil
-	r.tlsHTTPServer = nil
-	r.tlsHTTPDone = nil
-	r.mu.Unlock()
-
-	stopTLSHTTPServer(ctx, r.entryPointSnapshot().Name, listener, server, done, drainTimeout)
-}
-
-func stopTLSHTTPServer(ctx context.Context, entryPointName string, listener *tlsHTTPListener, server *http.Server, done chan struct{}, drainTimeout time.Duration) {
-	if listener == nil || server == nil || done == nil {
-		return
-	}
-	_ = listener.Close()
-	if drainTimeout <= 0 {
-		drainTimeout = defaultTCPOptions().DrainTimeout
-	}
-	shutdownCtx, cancel := context.WithTimeout(ctx, drainTimeout)
-	defer cancel()
-	listener.drain.Shutdown(shutdownCtx, server, "tls_mux HTTPS: "+entryPointName)
-	select {
-	case <-done:
-	case <-ctx.Done():
-	}
+	defer r.mu.Unlock()
+	listener, server, done := r.tlsHTTPListener, r.tlsHTTPServer, r.tlsHTTPDone
+	r.tlsHTTPListener, r.tlsHTTPServer, r.tlsHTTPDone = nil, nil, nil
+	return listener, server, done
 }
 
 func (r *entryPointRuntime) waitActive(ctx context.Context, drainTimeout time.Duration) bool {
@@ -890,11 +905,11 @@ func (r *entryPointRuntime) updateEntryPoint(entryPoint domain.EntryPoint, trust
 		conn.close()
 	}
 	if previousProtocol == domain.EntryPointProtocolTLSMux && entryPoint.Protocol != domain.EntryPointProtocolTLSMux {
-		r.stopTLSHTTPServer(r.ctx, 0)
+		r.retireTLSHTTPServer()
 	}
 	if previousProtocol == domain.EntryPointProtocolSmartTCP && entryPoint.Protocol != domain.EntryPointProtocolSmartTCP {
-		r.stopSmartTCPHTTPServer(r.ctx, 0)
-		r.stopSmartTCPTLSServer(r.ctx, 0)
+		r.retireSmartTCPHTTPServer()
+		r.retireSmartTCPTLSServer()
 	}
 	if entryPoint.Protocol == domain.EntryPointProtocolSmartTCP {
 		r.refreshSmartTCPHTTPServer(entryPoint.Name)

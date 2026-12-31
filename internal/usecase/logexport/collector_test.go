@@ -201,6 +201,17 @@ func TestCollector_ReconcileWrapsStateErrors(t *testing.T) {
 	assert.ErrorIs(t, err, loadErr)
 }
 
+func TestCollector_ReconcileSkipsCorruptApp(t *testing.T) {
+	state := mocks.NewMockAppStateReader(t)
+	state.EXPECT().ListApps(mock.Anything).Return([]string{"broken", "shop"}, nil)
+	state.EXPECT().LoadActive(mock.Anything, "broken").Return(domain.AppActive{}, false, domain.ErrAppStateCorrupt)
+	state.EXPECT().LoadActive(mock.Anything, "shop").Return(domain.AppActive{}, false, nil)
+	c := NewCollector(state, newBlockingStreamer(), mocks.NewMockLogExporter(t))
+	defer c.stopAll()
+
+	require.NoError(t, c.Reconcile(context.Background()))
+}
+
 func TestCollector_RecreatedFollowResumesFromSavedCursor(t *testing.T) {
 	state := mocks.NewMockAppStateReader(t)
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil)

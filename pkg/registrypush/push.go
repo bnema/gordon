@@ -564,7 +564,7 @@ func (p *Pusher) finalizeBlobUpload(ctx context.Context, baseURL, uploadURL, dig
 }
 
 func (p *Pusher) httpClient() *http.Client {
-	client := &http.Client{Transport: p.transport, Timeout: p.timeout}
+	client := &http.Client{Transport: p.transport, Timeout: p.timeout, CheckRedirect: sameOriginRedirect}
 	if p.tlsOnly {
 		client.Transport = tlsOnlyTransport{next: p.transport}
 		client.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
@@ -572,6 +572,25 @@ func (p *Pusher) httpClient() *http.Client {
 		}
 	}
 	return client
+}
+
+// ErrCrossOriginRedirect is returned when the registry redirects a request to
+// another origin.
+var ErrCrossOriginRedirect = errors.New("refusing to follow a registry redirect to another origin")
+
+// sameOriginRedirect follows redirects only within the original scheme, host
+// and port, or from http to https on the same host: net/http would forward the Authorization header to subdomains and
+// to plain HTTP on the same host.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	from, to := via[0].URL, req.URL
+	upgrade := from.Scheme == "http" && to.Scheme == "https" && from.Hostname() == to.Hostname()
+	if !upgrade && (to.Scheme != from.Scheme || to.Host != from.Host) {
+		return fmt.Errorf("%w: %s://%s", ErrCrossOriginRedirect, req.URL.Scheme, req.URL.Host)
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
 }
 
 // tlsOnlyTransport refuses any request that is not https before it is sent.

@@ -430,7 +430,7 @@ func TestDeploy_ReadinessFailureJournalsFailureAndRemovesCandidate(t *testing.T)
 
 	var order []string
 	expectSequentialCreate(state, runtime, &order, "c-new", 18080)
-	runtime.EXPECT().GetContainerLogs(mock.Anything, "c-new", false).Return(nil, assert.AnError).Once()
+	runtime.EXPECT().GetContainerLogs(mock.Anything, "c-new", mock.Anything, false).Return(nil, assert.AnError).Once()
 	runtime.EXPECT().RemoveContainer(mock.Anything, "c-new", true).RunAndReturn(
 		func(context.Context, string, bool) error {
 			recordEvent(&order, "remove-candidate")
@@ -495,7 +495,7 @@ func TestDeploy_CandidateCleanupFailureStaysVisible(t *testing.T) {
 	state.EXPECT().LoadDesired(mock.Anything, "blog").Return(rev, true, nil)
 
 	expectSequentialCreate(state, runtime, nil, "c-new", 18080)
-	runtime.EXPECT().GetContainerLogs(mock.Anything, "c-new", false).Return(nil, assert.AnError).Once()
+	runtime.EXPECT().GetContainerLogs(mock.Anything, "c-new", mock.Anything, false).Return(nil, assert.AnError).Once()
 	runtime.EXPECT().RemoveContainer(mock.Anything, "c-new", true).Return(assert.AnError).Once()
 
 	svc := deployment.NewService(deployment.Deps{
@@ -660,7 +660,7 @@ func TestDeploy_MultiServiceStopsAtFirstFailure(t *testing.T) {
 	runtime.EXPECT().UpdateRestartPolicy(mock.Anything, mock.Anything, domain.RestartPolicyAlways).Return(nil).Maybe()
 	runtime.EXPECT().StartContainer(mock.Anything, "c-beta").Return(nil).Once()
 	runtime.EXPECT().InspectContainer(mock.Anything, "c-beta").Return(&domain.Container{ID: "c-beta", Status: "running", StartedAt: executionStartedAt}, nil).Maybe()
-	runtime.EXPECT().GetContainerLogs(mock.Anything, "c-beta", false).Return(nil, assert.AnError).Once()
+	runtime.EXPECT().GetContainerLogs(mock.Anything, "c-beta", mock.Anything, false).Return(nil, assert.AnError).Once()
 	runtime.EXPECT().RemoveContainer(mock.Anything, "c-beta", true).Return(nil).Once()
 	state.EXPECT().ReleaseBackendBinds(mock.Anything, "blog", "c-beta").Return(nil).Once()
 
@@ -789,7 +789,7 @@ func TestDeploy_VolumeReplacementPreventsOverlappingWriters(t *testing.T) {
 	runtime.EXPECT().InspectContainer(mock.Anything, "c-new").Return(&domain.Container{ID: "c-new", Status: "running", StartedAt: executionStartedAt}, nil).Maybe()
 	runtime.EXPECT().GetContainerBackendBinds(mock.Anything, "c-new", mock.Anything).Return(
 		[]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 18081, Protocol: domain.NetworkProtocolTCP}}, nil).Once()
-	runtime.EXPECT().GetContainerLogs(mock.Anything, "c-new", false).Return(nil, assert.AnError).Once()
+	runtime.EXPECT().GetContainerLogs(mock.Anything, "c-new", mock.Anything, false).Return(nil, assert.AnError).Once()
 	// The failed replacement removes its candidate once. Boot reconciliation
 	// retries it because a terminal failed operation cannot know the earlier
 	// removal succeeded without re-checking the runtime; that retry fails, so

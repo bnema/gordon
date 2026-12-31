@@ -21,7 +21,7 @@ app.toml                      # Declarative app manifest
 3. Register required secret values without placing them in the manifest:
 
    ```bash
-   gordon apps secrets set APP --service SERVICE KEY
+   gordon apps secrets set APP --service SERVICE --stdin --key KEY
    ```
 
 4. Deploy the accepted revision:

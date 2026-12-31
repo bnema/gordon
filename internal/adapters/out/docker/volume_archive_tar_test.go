@@ -2,17 +2,22 @@ package docker
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
 
+	"github.com/moby/moby/api/types/container"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"bnema.dev/zerowrap"
+
+	"github.com/bnema/gordon/internal/domain"
 )
 
 func TestClassifyVanishedTarFailure(t *testing.T) {
@@ -44,6 +49,60 @@ func TestClassifyVanishedTarFailure(t *testing.T) {
 			assert.Equal(t, tt.want, ok)
 		})
 	}
+}
+
+// stdcopyFrame builds one multiplexed Docker stream frame.
+func stdcopyFrame(stream byte, payload string) []byte {
+	header := make([]byte, 8, 8+len(payload))
+	header[0] = stream
+	binary.BigEndian.PutUint32(header[4:], uint32(len(payload)))
+	return append(header, payload...)
+}
+
+// File names in the volume decide how much tar prints, so the daemon keeps a
+// fixed amount and still drains the stream and delivers the archive.
+func TestStreamVolumeArchiveLogs_BoundsStderr(t *testing.T) {
+	line := "tar: ./" + strings.Repeat("a", 1000) + ": No such file or directory\n"
+	for _, tt := range []struct {
+		name string
+		code int64
+	}{{"success", 0}, {"failure", 1}} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var logs bytes.Buffer
+				for range 1000 {
+					logs.Write(stdcopyFrame(2, line))
+				}
+				logs.Write(stdcopyFrame(1, "archive"))
+				status := make(chan container.WaitResponse, 1)
+				status <- container.WaitResponse{StatusCode: tt.code}
+				pr, pw := io.Pipe()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					streamVolumeArchiveLogs(io.NopCloser(&logs), pw, status, nil, func() error { return nil }, zerowrap.Default())
+				}()
+				data, err := io.ReadAll(pr)
+				<-done
+				assert.Equal(t, "archive", string(data))
+				if tt.code == 0 {
+					require.NoError(t, err)
+					return
+				}
+				// Truncated diagnostics can hide a real error, so they are never
+				// accepted as "only vanished files".
+				require.Contains(t, domain.CommandOutput(err), "output truncated")
+				assert.NotContains(t, err.Error(), "aaaa")
+				assert.Less(t, len(domain.CommandOutput(err)), maxVolumeArchiveStderr)
+			})
+		})
+	}
+}
+
+// The archive is the helper's stdout: a log driver would keep a second copy
+// of the app's files outside the backup storage.
+func TestVolumeArchiveHostConfig_DisablesContainerLogs(t *testing.T) {
+	assert.Equal(t, "none", volumeArchiveHostConfig("vol").LogConfig.Type)
 }
 
 func TestCloseVolumeArchivePipe(t *testing.T) {
@@ -79,7 +138,8 @@ func TestCloseVolumeArchivePipe(t *testing.T) {
 			case tt.wantErr != nil:
 				require.ErrorIs(t, err, tt.wantErr)
 			case tt.errSubstr != "":
-				require.ErrorContains(t, err, tt.errSubstr)
+				require.ErrorContains(t, err, "exited with code")
+				require.Contains(t, err.Error()+"\n"+domain.CommandOutput(err), tt.errSubstr)
 			default:
 				require.NoError(t, err, "reader must see clean EOF")
 			}

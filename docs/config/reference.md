@@ -19,8 +19,11 @@ data_dir = "~/.gordon"                       # Data directory (varies by install
 max_blob_chunk_size = "95MB"                 # Max size per registry blob upload chunk
 max_blob_size = "1GB"                        # Max cumulative size per registry blob/layer upload
 registry_allowed_ips = []                    # IPs or CIDR ranges allowed to access the registry (empty = allow all)
-proxy_allowed_ips = []                       # IPs or CIDR ranges allowed to reach HTTP proxy paths (empty = allow all, e.g. Cloudflare IPs)
+proxy_allowed_ips = []                       # IPs or CIDR ranges allowed to reach apps over HTTP and HTTPS (empty = allow all)
 registry_listen_address = ""                 # Bind address for registry (empty = all interfaces, "127.0.0.1" = loopback only)
+max_concurrent_connections = 10000           # Concurrent proxy requests of all hosts (0 = no limit)
+max_concurrent_requests_per_client = -1      # Per client address (-1 = 5% of the total, at least 50, 0 = no limit)
+max_concurrent_requests_per_host = -1        # Per host (-1 = 80% of the total, 0 = no limit)
 
 [server.http]                                # Registry HTTP server timeouts (Go durations)
 read_header_timeout = "10s"                  # Max time to read request headers
@@ -111,7 +114,7 @@ file_path = ""                               # Required when output = "file"
 max_size = 100                               # Max size in MB before rotation (file output)
 max_backups = 3                              # Number of old files to keep (file output)
 max_age = 28                                 # Days to keep old files (file output)
-exclude_health_checks = true                 # Skip noisy readiness/liveness requests
+exclude_health_checks = true                 # Skip health checks made on this host
 syslog_identifier = "gordon-access"         # Journald identifier when output = "journald"
 
 # =============================================================================
@@ -279,8 +282,11 @@ keep_last = 3                                # Keep N newest tags per repository
 | `server.max_blob_chunk_size` | `"95MB"` | Max size per registry blob upload chunk |
 | `server.max_blob_size` | `"1GB"` | Max cumulative size per registry blob/layer upload |
 | `server.registry_allowed_ips` | `[]` | IPs or CIDR ranges allowed to access the registry (empty = allow all) |
-| `server.proxy_allowed_ips` | `[]` | IPs or CIDR ranges allowed to reach the proxy (empty = allow all) |
+| `server.proxy_allowed_ips` | `[]` | IPs or CIDR ranges allowed to reach apps over HTTP and HTTPS (empty = allow all) |
 | `server.registry_listen_address` | `""` | Bind address for registry (empty = all interfaces) |
+| `server.max_concurrent_connections` | `10000` | Concurrent proxy requests of all hosts (`0` = no limit) |
+| `server.max_concurrent_requests_per_client` | `-1` | Per client address (`-1` = 5% of the total, at least 50, `0` = no limit). See [Request Limits](./server.md#request-limits) |
+| `server.max_concurrent_requests_per_host` | `-1` | Per host (`-1` = 80% of the total, `0` = no limit) |
 | `server.http.read_header_timeout` | `"10s"` | Registry servers: max time to read request headers (env `GORDON_SERVER_HTTP_READ_HEADER_TIMEOUT`) |
 | `server.http.read_timeout` | `"5m"` | Registry servers: max time to read a whole request (env `GORDON_SERVER_HTTP_READ_TIMEOUT`) |
 | `server.http.write_timeout` | `"5m"` | Registry servers: max time to write a whole response (env `GORDON_SERVER_HTTP_WRITE_TIMEOUT`) |
@@ -293,6 +299,10 @@ keep_last = 3                                # Keep N newest tags per repository
 | `entrypoints.<name>.address` | none | Deployment-selected listen address; `edge` is conventional for route-capable entrypoints but is not required when exactly one `smart_tcp` or `tls_mux` entrypoint exists |
 | `entrypoints.<name>.protocol` | none | Entrypoint protocol: `smart_tcp`, `tls_mux`, `tcp`, or `udp` |
 | `entrypoints.<name>.trusted_cidrs` | `[]` | Peer socket IP allowlist for all traffic on the entrypoint |
+| `entrypoints.<name>.http_routes` | `false` | Serve every HTTP host on this additional `smart_tcp` or `tls_mux` entrypoint too |
+| `traffic.tcp.max_connections_per_source` | `256` | Open TCP connections of one source address (IPv6 `/64`) per entrypoint |
+| `traffic.udp.max_sessions_per_source` | `1024` | UDP sessions of one source address (IPv6 `/64`) per entrypoint |
+| `traffic.source_limit_exempt` | `[]` | Addresses and networks without a per-source limit |
 | `entrypoints.<name>.raw_fallback` | `""` | TCP router used by smart TCP for unknown non-HTTP/non-TLS bytes |
 | `entrypoints.<name>.raw_fallback_trusted_cidrs` | `[]` | Peer socket IP allowlist for smart TCP raw fallback |
 | `entrypoints.<name>.allow_public_raw_fallback` | `false` | Explicit acknowledgement for public raw fallback exposure |
@@ -324,7 +334,7 @@ keep_last = 3                                # Keep N newest tags per repository
 | `logging.access_log.max_size` | `100` | 100 MB for file output |
 | `logging.access_log.max_backups` | `3` | Keep 3 old files for file output |
 | `logging.access_log.max_age` | `28` | 28 days for file output |
-| `logging.access_log.exclude_health_checks` | `true` | Skip health-check requests |
+| `logging.access_log.exclude_health_checks` | `true` | Skip health checks made on this host; never a relayed request ([details](logging.md#access-log)) |
 | `logging.access_log.syslog_identifier` | `"gordon-access"` | Journald identifier |
 | `telemetry.enabled` | `false` | Enable OTLP telemetry export |
 | `telemetry.endpoint` | `""` | OTLP HTTP endpoint URL |
@@ -499,7 +509,8 @@ or fragment. Unknown issuer/policy keys, undeclared policy issuers, invalid
 app/service/repository names, wildcards (`*`), and duplicate
 `(issuer, subject, app, service)` grants are rejected. Duplicate issuer
 declarations are also rejected. `ci_domain` requires `auth.enabled` and must
-not equal `gordon_domain`, a legacy registry domain, or a served app host.
+not equal `gordon_domain`, `registry_domain` (whatever its port), a legacy
+registry domain, or a served app host.
 `ci_domain` must be a public DNS hostname, not an IP, URL, wildcard, or
 host with a port or trailing dot (matching route-domain validation).
 Surrounding whitespace and case are ignored in host comparisons; collision

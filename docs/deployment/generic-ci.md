@@ -133,6 +133,11 @@ Set-image requires an `Idempotency-Key`: 1–128 characters from
 `A–Z a–z 0–9 - _ . ~`, other than `.` or `..` alone. JSON accepts only `service`, `image`,
 and optional `expected_revision`, with a 4 KiB body limit.
 
+Gordon keeps the last 200 finished operations of each app. Repeating a key returns
+its stored result while that operation is kept; an older key starts a new
+operation. Send `expected_revision` so that a very late retry cannot deploy an old
+image again.
+
 | Status | Meaning |
 |--------|---------|
 | `202` | Accepted, still running; poll by key |

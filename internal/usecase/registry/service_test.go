@@ -74,11 +74,11 @@ func TestService_PutManifest_Success(t *testing.T) {
 	manifest := &domain.Manifest{
 		Name:        "myapp",
 		Reference:   "latest",
-		ContentType: "application/vnd.docker.distribution.manifest.v2+json",
-		Data:        []byte(`{"schemaVersion": 2}`),
+		ContentType: "application/vnd.docker.distribution.manifest.list.v2+json",
+		Data:        []byte(`{"schemaVersion":2,"manifests":[]}`),
 	}
 
-	manifestStorage.EXPECT().PutManifest("myapp", "latest", "application/vnd.docker.distribution.manifest.v2+json", manifest.Data).Return(nil)
+	manifestStorage.EXPECT().PutManifest("myapp", "latest", "application/vnd.docker.distribution.manifest.list.v2+json", manifest.Data).Return(nil)
 	eventBus.EXPECT().Publish(domain.EventImagePushed, mock.AnythingOfType("domain.ImagePushedPayload")).Return(nil)
 
 	digest, err := svc.PutManifest(ctx, manifest)
@@ -94,14 +94,14 @@ func TestService_PutManifest_RecordsPushMetrics(t *testing.T) {
 	svc := NewService(mocks.NewMockBlobStorage(t), manifestStorage, nil)
 	svc.SetMetrics(metrics)
 
-	data := []byte(`{"schemaVersion": 2}`)
-	manifestStorage.EXPECT().PutManifest("myapp", "latest", "application/vnd.oci.image.manifest.v1+json", data).Return(nil)
+	data := []byte(`{"schemaVersion":2,"manifests":[]}`)
+	manifestStorage.EXPECT().PutManifest("myapp", "latest", "application/vnd.oci.image.index.v1+json", data).Return(nil)
 	metrics.EXPECT().RecordImagePush(mock.Anything, "myapp", "latest", int64(len(data))).Return()
 
 	_, err := svc.PutManifest(testContext(), &domain.Manifest{
 		Name:        "myapp",
 		Reference:   "latest",
-		ContentType: "application/vnd.oci.image.manifest.v1+json",
+		ContentType: "application/vnd.oci.image.index.v1+json",
 		Data:        data,
 	})
 
@@ -135,7 +135,7 @@ func TestService_PutManifest_RejectsUnknownChildManifest(t *testing.T) {
 	manifestStorage := mocks.NewMockManifestStorage(t)
 	svc := NewService(blobStorage, manifestStorage, nil)
 
-	manifestStorage.EXPECT().GetManifest("index", child).Return(nil, "", domain.ErrManifestNotFound)
+	manifestStorage.EXPECT().ManifestExists("index", child).Return(false, nil)
 
 	manifest := &domain.Manifest{
 		Name:        "index",
@@ -164,7 +164,7 @@ func TestService_PutManifest_RejectsMalformedChildDigest(t *testing.T) {
 	_, err := svc.PutManifest(testContext(), manifest)
 
 	require.ErrorIs(t, err, domain.ErrManifestBlobUnknown)
-	manifestStorage.AssertNotCalled(t, "GetManifest", mock.Anything, mock.Anything)
+	manifestStorage.AssertNotCalled(t, "ManifestExists", mock.Anything, mock.Anything)
 }
 
 func TestService_PutManifest_SHA512DigestDoesNotPublishEvent(t *testing.T) {
@@ -239,8 +239,8 @@ func TestService_PutManifest_RejectsDigestMismatch(t *testing.T) {
 	manifest := &domain.Manifest{
 		Name:        "myapp",
 		Reference:   "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-		ContentType: "application/vnd.oci.image.manifest.v1+json",
-		Data:        []byte(`{"schemaVersion":2}`),
+		ContentType: "application/vnd.oci.image.index.v1+json",
+		Data:        []byte(`{"schemaVersion":2,"manifests":[]}`),
 	}
 
 	_, err := svc.PutManifest(testContext(), manifest)
@@ -312,11 +312,11 @@ func TestService_PutManifest_StorageError(t *testing.T) {
 	manifest := &domain.Manifest{
 		Name:        "myapp",
 		Reference:   "latest",
-		ContentType: "application/vnd.docker.distribution.manifest.v2+json",
-		Data:        []byte(`{"schemaVersion": 2}`),
+		ContentType: "application/vnd.docker.distribution.manifest.list.v2+json",
+		Data:        []byte(`{"schemaVersion":2,"manifests":[]}`),
 	}
 
-	manifestStorage.EXPECT().PutManifest("myapp", "latest", "application/vnd.docker.distribution.manifest.v2+json", manifest.Data).Return(errors.New("storage full"))
+	manifestStorage.EXPECT().PutManifest("myapp", "latest", "application/vnd.docker.distribution.manifest.list.v2+json", manifest.Data).Return(errors.New("storage full"))
 
 	_, err := svc.PutManifest(ctx, manifest)
 
@@ -335,11 +335,11 @@ func TestService_PutManifest_EventPublishError(t *testing.T) {
 	manifest := &domain.Manifest{
 		Name:        "myapp",
 		Reference:   "latest",
-		ContentType: "application/vnd.docker.distribution.manifest.v2+json",
-		Data:        []byte(`{"schemaVersion": 2}`),
+		ContentType: "application/vnd.docker.distribution.manifest.list.v2+json",
+		Data:        []byte(`{"schemaVersion":2,"manifests":[]}`),
 	}
 
-	manifestStorage.EXPECT().PutManifest("myapp", "latest", "application/vnd.docker.distribution.manifest.v2+json", manifest.Data).Return(nil)
+	manifestStorage.EXPECT().PutManifest("myapp", "latest", "application/vnd.docker.distribution.manifest.list.v2+json", manifest.Data).Return(nil)
 	eventBus.EXPECT().Publish(domain.EventImagePushed, mock.Anything).Return(errors.New("event bus error"))
 
 	// Should still succeed - event publish error is logged but doesn't fail the operation
@@ -359,11 +359,11 @@ func TestService_PutManifest_NilEventBus(t *testing.T) {
 	manifest := &domain.Manifest{
 		Name:        "myapp",
 		Reference:   "latest",
-		ContentType: "application/vnd.docker.distribution.manifest.v2+json",
-		Data:        []byte(`{"schemaVersion": 2}`),
+		ContentType: "application/vnd.docker.distribution.manifest.list.v2+json",
+		Data:        []byte(`{"schemaVersion":2,"manifests":[]}`),
 	}
 
-	manifestStorage.EXPECT().PutManifest("myapp", "latest", "application/vnd.docker.distribution.manifest.v2+json", manifest.Data).Return(nil)
+	manifestStorage.EXPECT().PutManifest("myapp", "latest", "application/vnd.docker.distribution.manifest.list.v2+json", manifest.Data).Return(nil)
 
 	_, err := svc.PutManifest(ctx, manifest)
 
@@ -757,14 +757,14 @@ func TestPutManifest_PublishesEventForTagReference(t *testing.T) {
 
 	svc := NewService(blobStorage, manifestStorage, eventBus)
 
-	manifestStorage.EXPECT().PutManifest("my-app", "latest", "application/vnd.oci.image.manifest.v1+json", mock.Anything).Return(nil)
+	manifestStorage.EXPECT().PutManifest("my-app", "latest", "application/vnd.oci.image.index.v1+json", mock.Anything).Return(nil)
 	eventBus.EXPECT().Publish(domain.EventImagePushed, mock.Anything).Return(nil).Once()
 
 	manifest := &domain.Manifest{
 		Name:        "my-app",
 		Reference:   "latest",
-		ContentType: "application/vnd.oci.image.manifest.v1+json",
-		Data:        []byte(`{"schemaVersion":2}`),
+		ContentType: "application/vnd.oci.image.index.v1+json",
+		Data:        []byte(`{"schemaVersion":2,"manifests":[]}`),
 	}
 
 	_, err := svc.PutManifest(context.Background(), manifest)

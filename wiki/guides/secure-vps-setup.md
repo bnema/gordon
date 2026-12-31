@@ -174,7 +174,7 @@ gordon remotes use tailnet-reg
 
 # Then use commands normally (auth + admin API)
 gordon auth login
-gordon routes list
+gordon apps list
 gordon backups status
 ```
 

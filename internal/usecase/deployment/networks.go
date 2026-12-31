@@ -46,8 +46,19 @@ type appNetworks struct {
 
 // sharedNetwork ties a declared membership to its derived runtime name.
 type sharedNetwork struct {
-	declared string
-	runtime  string
+	membership domain.AppSharedNetwork
+	runtime    string
+}
+
+// containerHostname is the hostname a service's container is created with.
+// Engines publish the hostname on every joined network, so a service on a
+// shared network takes its app-qualified name; the bare service name stays an
+// alias on the private network only.
+func containerHostname(app, service string, memberships []domain.AppSharedNetwork) string {
+	if len(memberships) == 0 {
+		return service
+	}
+	return domain.AppServiceNetworkName(app, service)
 }
 
 // resolveAppNetworks derives runtime network names from the app UUID and
@@ -59,8 +70,8 @@ func (s *Service) resolveAppNetworks(appID string, memberships []domain.AppShare
 	resolved := appNetworks{private: domain.AppPrivateNetworkName(prefix, appID)}
 	for _, membership := range memberships {
 		resolved.shared = append(resolved.shared, sharedNetwork{
-			declared: membership.Network,
-			runtime:  domain.AppSharedNetworkName(prefix, membership.Network),
+			membership: membership,
+			runtime:    domain.AppSharedNetworkName(prefix, membership.Network),
 		})
 	}
 	return resolved
@@ -88,7 +99,7 @@ func (s *Service) ensureAppNetworks(ctx context.Context, app, appID string, nets
 		return err
 	}
 	for _, shared := range nets.shared {
-		if err := s.ensureNetwork(ctx, byName, shared.runtime, domain.AppSharedNetworkLabels(shared.declared)); err != nil {
+		if err := s.ensureNetwork(ctx, byName, shared.runtime, domain.AppSharedNetworkLabels(shared.membership.Network)); err != nil {
 			return err
 		}
 	}
@@ -101,7 +112,7 @@ func (s *Service) ensureNetwork(ctx context.Context, byName map[string]*domain.N
 		if !domain.NetworkOwnedBy(existing.Labels, labels) {
 			return fmt.Errorf("deployment: network %q exists without Gordon ownership: %w", name, domain.ErrAppStateConflict)
 		}
-		return nil
+		return s.checkNetworkInternal(existing)
 	}
 	config := domain.NetworkConfig{Driver: "bridge", Internal: s.deps.Networks.Internal, Labels: labels}
 	if err := s.deps.Runtime.CreateNetwork(ctx, name, config); err != nil {
@@ -110,13 +121,59 @@ func (s *Service) ensureNetwork(ctx context.Context, byName map[string]*domain.N
 	return nil
 }
 
+// checkNetworkInternal refuses a network that allows the external egress the
+// installation policy blocks. Engines cannot change this on an existing
+// network, and joining it silently would leave the policy without effect.
+func (s *Service) checkNetworkInternal(network *domain.NetworkInfo) error {
+	if !s.deps.Networks.Internal || network.Internal {
+		return nil
+	}
+	return fmt.Errorf("deployment: network %q was created before network_isolation.internal was enabled and still allows external egress; "+
+		"stop every app attached to it, remove the network, then start them again: %w", network.Name, domain.ErrAppStateConflict)
+}
+
+// preflightNetworks applies checkNetworkInternal to the networks the services
+// would join, before any serving container is touched.
+func (s *Service) preflightNetworks(ctx context.Context, appID string, services []pinnedService) error {
+	if !s.deps.Networks.Internal {
+		return nil
+	}
+	names := map[string]struct{}{}
+	for _, p := range services {
+		nets := s.resolveAppNetworks(appID, p.sharedNetworks)
+		if appID != "" {
+			names[nets.private] = struct{}{}
+		}
+		for _, shared := range nets.shared {
+			names[shared.runtime] = struct{}{}
+		}
+	}
+	observed, err := s.deps.Runtime.ListNetworks(ctx)
+	if err != nil {
+		return fmt.Errorf("deployment: list networks: %w", err)
+	}
+	for _, network := range observed {
+		if network == nil {
+			continue
+		}
+		if _, joined := names[network.Name]; joined {
+			if err := s.checkNetworkInternal(network); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // connectSharedNetworks attaches a created container to every declared
 // shared network. The private network is attached at create through
 // NetworkMode; shared memberships are explicit so an app joins only the
-// networks its manifest declares.
-func (s *Service) connectSharedNetworks(ctx context.Context, containerID string, nets appNetworks) error {
+// networks its manifest declares, where it answers only to its app-qualified
+// name and declared aliases.
+func (s *Service) connectSharedNetworks(ctx context.Context, containerID, app, service string, nets appNetworks) error {
 	for _, shared := range nets.shared {
-		if err := s.deps.Runtime.ConnectContainerToNetwork(ctx, containerID, shared.runtime); err != nil {
+		names := domain.SharedNetworkNames(app, service, shared.membership)
+		if err := s.deps.Runtime.ConnectContainerToNetwork(ctx, containerID, shared.runtime, names); err != nil {
 			return fmt.Errorf("deployment: connect %s to network %q: %w", containerID, shared.runtime, err)
 		}
 	}

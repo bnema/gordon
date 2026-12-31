@@ -131,6 +131,11 @@ func (c *Collector) desiredContainers(ctx context.Context) (map[string]domain.Lo
 	activeIDs := map[string]struct{}{}
 	for _, app := range apps {
 		active, found, err := c.state.LoadActive(ctx, app)
+		if errors.Is(err, domain.ErrAppStateCorrupt) {
+			log := zerowrap.FromCtx(ctx)
+			log.Warn().Err(err).Str("app", app).Msg("logexport: app logs are not exported, its state is corrupt")
+			continue
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("logexport: load active state for app %q: %w", app, err)
 		}

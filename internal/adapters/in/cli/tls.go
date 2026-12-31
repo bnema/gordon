@@ -87,7 +87,7 @@ func renderTLSModeSection(out io.Writer, s *dto.TLSStatusResponse) error {
 		return err
 	}
 	if s.SelectionReason != "" {
-		if err := cliWriteLine(out, cliRenderMeta("Reason:", s.SelectionReason)); err != nil {
+		if err := cliWriteLine(out, cliRenderMeta("Reason:", sanitizeErrorText(s.SelectionReason))); err != nil {
 			return err
 		}
 	}
@@ -122,7 +122,7 @@ func renderTLSCertificatesSection(out io.Writer, s *dto.TLSStatusResponse) error
 			}
 		}
 		if cert.LastError != "" {
-			if err := cliWriteLine(out, cliRenderMeta("  Last Error:", cert.LastError)); err != nil {
+			if err := cliWriteLine(out, cliRenderMeta("  Last Error:", sanitizeErrorText(cert.LastError))); err != nil {
 				return err
 			}
 		}
@@ -157,7 +157,7 @@ func renderTLSRouteCoverageSection(out io.Writer, s *dto.TLSStatusResponse) erro
 			}
 		}
 		if route.Error != "" {
-			if err := cliWritef(out, "  error=%s", route.Error); err != nil {
+			if err := cliWritef(out, "  error=%s", sanitizeErrorText(route.Error)); err != nil {
 				return err
 			}
 		}
@@ -182,7 +182,7 @@ func renderTLSErrorsSection(out io.Writer, s *dto.TLSStatusResponse) error {
 	}
 
 	for _, e := range s.Errors {
-		if err := cliWriteLine(out, "  "+e); err != nil {
+		if err := cliWriteLine(out, "  "+sanitizeErrorText(e)); err != nil {
 			return err
 		}
 	}

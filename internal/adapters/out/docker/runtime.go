@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -72,11 +71,6 @@ func (h hijackedReadCloser) Close() error {
 	return nil
 }
 
-type removeOnCloseFile struct {
-	*os.File
-	path string
-}
-
 func (p *pipeReadCloser) Read(b []byte) (int, error) {
 	return p.pr.Read(b)
 }
@@ -102,15 +96,6 @@ func (p *pipeReadCloser) Close() error {
 		}
 	})
 	return closeErr
-}
-
-func (f *removeOnCloseFile) Close() error {
-	closeErr := f.File.Close()
-	removeErr := os.Remove(f.path)
-	if closeErr != nil {
-		return closeErr
-	}
-	return removeErr
 }
 
 // NewRuntime creates a new Docker runtime instance.
@@ -817,11 +802,12 @@ func (r *Runtime) InspectContainer(ctx context.Context, containerID string) (*do
 		capAdd = append([]string(nil), resp.HostConfig.CapAdd...)
 	}
 
-	return &domain.Container{
+	inspected := &domain.Container{
 		ID:           resp.ID,
 		Image:        resp.Config.Image,
 		ImageID:      resp.Image,
 		Name:         name,
+		Hostname:     resp.Config.Hostname,
 		Status:       string(resp.State.Status),
 		ExitCode:     resp.State.ExitCode,
 		Ports:        ports,
@@ -831,7 +817,15 @@ func (r *Runtime) InspectContainer(ctx context.Context, containerID string) (*do
 		StartedAt:    startedAt,
 		Env:          resp.Config.Env,
 		CapAdd:       capAdd,
-	}, nil
+	}
+	if host := resp.HostConfig; host != nil {
+		inspected.MemoryLimit, inspected.MemorySwap = host.Memory, host.MemorySwap
+		inspected.NanoCPUs, inspected.ReadOnlyRootFS = host.NanoCPUs, host.ReadonlyRootfs
+		if host.PidsLimit != nil {
+			inspected.PidsLimit = *host.PidsLimit
+		}
+	}
+	return inspected, nil
 }
 
 // GetContainerLogsSince gets container logs emitted at or after since.
@@ -870,8 +864,8 @@ func (r *Runtime) GetContainerLogsSince(ctx context.Context, containerID string,
 	return logs, nil
 }
 
-// GetContainerLogs gets container logs.
-func (r *Runtime) GetContainerLogs(ctx context.Context, containerID string, follow bool) (io.ReadCloser, error) {
+// GetContainerLogs returns the last tail log entries, then new ones with follow.
+func (r *Runtime) GetContainerLogs(ctx context.Context, containerID string, tail int, follow bool) (io.ReadCloser, error) {
 	ctx = zerowrap.CtxWithFields(ctx, map[string]any{
 		zerowrap.FieldLayer:    "adapter",
 		zerowrap.FieldAdapter:  "docker",
@@ -885,7 +879,7 @@ func (r *Runtime) GetContainerLogs(ctx context.Context, containerID string, foll
 		ShowStderr: true,
 		Follow:     follow,
 		Timestamps: true,
-		Tail:       "10000",
+		Tail:       strconv.Itoa(max(tail, 0)),
 	})
 	if err != nil {
 		if cerrdefs.IsNotFound(err) {
@@ -1757,6 +1751,9 @@ func volumeArchiveContainerConfig(imageRef, cmd string) *container.Config {
 func volumeArchiveHostConfig(volumeName string) *container.HostConfig {
 	return &container.HostConfig{
 		AutoRemove: false,
+		// The archive is this container's stdout. The runtime's default log
+		// driver would keep a second copy of it outside the backup storage.
+		LogConfig: container.LogConfig{Type: "none"},
 		Mounts: []mount.Mount{{
 			Type:     mount.TypeVolume,
 			Source:   volumeName,
@@ -1797,6 +1794,34 @@ func (r *Runtime) attachVolumeArchiveStream(ctx context.Context, containerID str
 	return stream, nil
 }
 
+// maxVolumeArchiveStderr bounds the helper diagnostics kept in memory. Tar
+// prints file names chosen by the workload, so their total size is untrusted.
+const maxVolumeArchiveStderr = 64 << 10
+
+// truncatingBuffer keeps the first limit bytes and discards the rest without
+// failing, so the stream it belongs to keeps draining.
+type truncatingBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (w *truncatingBuffer) Write(p []byte) (int, error) {
+	keep := min(len(p), w.limit-w.buf.Len())
+	_, _ = w.buf.Write(p[:keep])
+	w.truncated = w.truncated || keep < len(p)
+	return len(p), nil
+}
+
+// String returns the kept output. The marker line also keeps truncated output
+// from being classified as "only vanished files".
+func (w *truncatingBuffer) String() string {
+	if w.truncated {
+		return w.buf.String() + "\ngordon: output truncated"
+	}
+	return w.buf.String()
+}
+
 func streamVolumeArchiveLogs(logs io.ReadCloser, pw *io.PipeWriter, statusCh <-chan container.WaitResponse, errCh <-chan error, cleanup func() error, log zerowrap.Logger) {
 	defer logs.Close()
 	defer func() {
@@ -1805,7 +1830,7 @@ func streamVolumeArchiveLogs(logs io.ReadCloser, pw *io.PipeWriter, statusCh <-c
 		}
 	}()
 
-	var stderr bytes.Buffer
+	stderr := truncatingBuffer{limit: maxVolumeArchiveStderr}
 	_, copyErr := stdcopy.StdCopy(pw, &stderr, logs)
 	statusCode, waitErr := waitForVolumeArchiveContainer(statusCh, errCh)
 	closeVolumeArchivePipe(pw, copyErr, waitErr, statusCode, stderr.String(), log)
@@ -1847,7 +1872,7 @@ func closeVolumeArchivePipe(pw *io.PipeWriter, copyErr, waitErr error, statusCod
 			_ = pw.Close()
 			return
 		}
-		_ = pw.CloseWithError(fmt.Errorf("volume archive helper exited with code %d: %s", statusCode, strings.TrimSpace(stderr)))
+		_ = pw.CloseWithError(domain.NewCommandOutputError(fmt.Sprintf("volume archive helper exited with code %d", statusCode), []byte(stderr)))
 	default:
 		_ = pw.Close()
 	}
@@ -2111,6 +2136,7 @@ func (r *Runtime) ListNetworks(ctx context.Context) ([]*domain.NetworkInfo, erro
 			Driver:     net.Driver,
 			Containers: containers,
 			Labels:     net.Labels,
+			Internal:   networkInspect.Network.Internal,
 		})
 	}
 
@@ -2138,7 +2164,7 @@ func (r *Runtime) NetworkExists(ctx context.Context, name string) (bool, error) 
 }
 
 // ConnectContainerToNetwork connects a container to a network.
-func (r *Runtime) ConnectContainerToNetwork(ctx context.Context, containerName, networkName string) error {
+func (r *Runtime) ConnectContainerToNetwork(ctx context.Context, containerName, networkName string, aliases []string) error {
 	ctx = zerowrap.CtxWithFields(ctx, map[string]any{
 		zerowrap.FieldLayer:   "adapter",
 		zerowrap.FieldAdapter: "docker",
@@ -2150,7 +2176,7 @@ func (r *Runtime) ConnectContainerToNetwork(ctx context.Context, containerName, 
 
 	_, err := r.client.NetworkConnect(ctx, networkName, client.NetworkConnectOptions{
 		Container:      containerName,
-		EndpointConfig: &network.EndpointSettings{},
+		EndpointConfig: &network.EndpointSettings{Aliases: aliases},
 	})
 	if err != nil {
 		return log.WrapErr(err, "failed to connect container to network")
@@ -2315,90 +2341,54 @@ func (r *Runtime) CopyFromContainer(ctx context.Context, containerID, srcPath st
 	return reader, nil
 }
 
-// extractFileFromTar extracts a single file from a tar archive.
+// extractFileFromTar streams a single file from a tar archive. The archive of a
+// copied file holds one entry, named by its path or its basename. Nothing is
+// written to the host: the container decides how large the file is. A second
+// match fails the stream before its end, so the caller discards the copy.
 func extractFileFromTar(reader io.ReadCloser, targetPath string) (io.ReadCloser, error) {
 	tr := tar.NewReader(reader)
-	targetName := normalizedTarPath(targetPath)
-	targetBase := filepath.Base(targetName)
-	var fallback *removeOnCloseFile
-	fallbackMatches := 0
+	header, err := nextTarMatch(tr, targetPath)
+	if err != nil {
+		_ = reader.Close()
+		if errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("file not found in container: %s", targetPath)
+		}
+		return nil, err
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		defer reader.Close()
+		if _, err := io.CopyN(pw, tr, header.Size); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		_, err := nextTarMatch(tr, targetPath)
+		switch {
+		case err == nil:
+			err = fmt.Errorf("ambiguous matches in container archive for: %s", targetPath)
+		case errors.Is(err, io.EOF):
+			err = nil
+		}
+		_ = pw.CloseWithError(err)
+	}()
+	return &pipeReadCloser{pr: pr, pw: pw, original: reader}, nil
+}
 
+// nextTarMatch advances to the next regular file named targetPath or its
+// basename. It returns io.EOF at the end of the archive.
+func nextTarMatch(tr *tar.Reader, targetPath string) (*tar.Header, error) {
+	targetName := normalizedTarPath(targetPath)
 	for {
 		header, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
 		if err != nil {
-			cleanupFallback(fallback)
-			_ = reader.Close()
 			return nil, err
 		}
 		if header.Typeflag != tar.TypeReg {
 			continue
 		}
-
-		headerName := normalizedTarPath(header.Name)
-		if headerName == targetName {
-			cleanupFallback(fallback)
-			return streamCurrentTarFile(reader, tr, header.Size), nil
+		if name := normalizedTarPath(header.Name); name == targetName || name == filepath.Base(targetName) {
+			return header, nil
 		}
-		if headerName == targetBase {
-			fallbackMatches++
-			if fallbackMatches == 1 {
-				fallback, err = bufferCurrentTarFile(tr, header.Size)
-				if err != nil {
-					_ = reader.Close()
-					return nil, err
-				}
-			}
-		}
-	}
-
-	_ = reader.Close()
-	if fallbackMatches == 1 {
-		if _, err := fallback.Seek(0, io.SeekStart); err != nil {
-			cleanupFallback(fallback)
-			return nil, err
-		}
-		return fallback, nil
-	}
-	cleanupFallback(fallback)
-	if fallbackMatches > 1 {
-		return nil, fmt.Errorf("ambiguous basename matches in container archive for: %s", targetPath)
-	}
-	return nil, fmt.Errorf("file not found in container: %s", targetPath)
-}
-
-func streamCurrentTarFile(reader io.ReadCloser, tr *tar.Reader, size int64) io.ReadCloser {
-	pr, pw := io.Pipe()
-	go func() {
-		defer reader.Close()
-		_, copyErr := io.CopyN(pw, tr, size)
-		if copyErr != nil {
-			_ = pw.CloseWithError(copyErr)
-			return
-		}
-		_ = pw.Close()
-	}()
-	return &pipeReadCloser{pr: pr, pw: pw, original: reader}
-}
-
-func bufferCurrentTarFile(tr *tar.Reader, size int64) (*removeOnCloseFile, error) {
-	file, err := os.CreateTemp("", "gordon-copy-from-container-*")
-	if err != nil {
-		return nil, err
-	}
-	fallback := &removeOnCloseFile{File: file, path: file.Name()}
-	if _, err := io.CopyN(fallback, tr, size); err != nil {
-		cleanupFallback(fallback)
-		return nil, err
-	}
-	return fallback, nil
-}
-
-func cleanupFallback(fallback *removeOnCloseFile) {
-	if fallback != nil {
-		_ = fallback.Close()
 	}
 }
 

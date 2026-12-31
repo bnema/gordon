@@ -4,12 +4,15 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
 	"bnema.dev/zerowrap"
+
+	"github.com/bnema/gordon/internal/adapters/localadmin"
 )
 
 const (
@@ -40,65 +43,49 @@ type InternalCredentials struct {
 	Password string `json:"password"`
 }
 
-// getSecureRuntimeDir returns a secure directory for runtime files.
-// Priority: XDG_RUNTIME_DIR > ~/.gordon/run
-func getSecureRuntimeDir() (string, error) {
-	// Try XDG_RUNTIME_DIR first (typically /run/user/<uid> on Linux)
-	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
-		gordonDir := filepath.Join(runtimeDir, "gordon")
-		if err := os.MkdirAll(gordonDir, 0700); err == nil {
-			return gordonDir, nil
-		}
-	}
-
-	// Fall back to ~/.gordon/run
-	homeDir, err := os.UserHomeDir()
+// runtimeFile returns the path of a file in the owner-only runtime directory,
+// which is created or tightened first. There is no fallback to a shared
+// directory such as /tmp.
+func runtimeFile(name string) (string, error) {
+	dir, err := localadmin.EnsureRuntimeDir()
 	if err != nil {
-		return "", fmt.Errorf("failed to get home directory: %w", err)
+		return "", fmt.Errorf("runtime directory: %w", err)
 	}
-
-	gordonDir := filepath.Join(homeDir, ".gordon", "run")
-	if err := os.MkdirAll(gordonDir, 0700); err != nil {
-		return "", fmt.Errorf("failed to create runtime directory: %w", err)
-	}
-
-	return gordonDir, nil
+	return filepath.Join(dir, name), nil
 }
 
-// getInternalCredentialsFile returns the path to the internal credentials file.
-// SECURITY: Credentials are stored in a secure location with restricted permissions.
-func getInternalCredentialsFile() string {
-	runtimeDir, err := getSecureRuntimeDir()
+// writeRuntimeFile replaces path with a new private file. It never follows a
+// link or keeps the mode of a file that already exists there.
+func writeRuntimeFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*") // created 0600
 	if err != nil {
-		// Fall back to temp dir if we can't get secure dir (shouldn't happen)
-		return filepath.Join(os.TempDir(), "gordon-internal-creds.json")
+		return err
 	}
-	return filepath.Join(runtimeDir, "internal-creds.json")
+	_, err = tmp.Write(data)
+	if err = errors.Join(err, tmp.Close()); err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
 }
 
-// persistInternalCredentials saves the internal registry credentials to a secure file.
-// SECURITY: Credentials are stored in XDG_RUNTIME_DIR or ~/.gordon/run with 0600 permissions.
-// The file is cleaned up on graceful shutdown but may persist if Gordon crashes.
-// These credentials are for internal loopback communication only and are regenerated on each start.
+const internalCredentialsFile = "internal-creds.json"
+
+// persistInternalCredentials saves the internal registry credentials for the
+// CLI of the same user. They are for loopback use only and are regenerated on
+// each start. The file is removed on graceful shutdown.
 func persistInternalCredentials(username, password string) error {
-	creds := InternalCredentials{
-		Username: username,
-		Password: password,
-	}
-	data, err := json.Marshal(creds)
+	data, err := json.Marshal(InternalCredentials{Username: username, Password: password})
 	if err != nil {
 		return fmt.Errorf("failed to marshal credentials: %w", err)
 	}
-
-	credFile := getInternalCredentialsFile()
-
-	// Ensure parent directory exists with secure permissions
-	if err := os.MkdirAll(filepath.Dir(credFile), 0700); err != nil {
-		return fmt.Errorf("failed to create credentials directory: %w", err)
+	path, err := runtimeFile(internalCredentialsFile)
+	if err != nil {
+		return err
 	}
-
-	// Write file with restrictive permissions (owner read/write only)
-	if err := os.WriteFile(credFile, data, 0600); err != nil {
+	if err := writeRuntimeFile(path, data); err != nil {
 		return fmt.Errorf("failed to write credentials file: %w", err)
 	}
 	return nil
@@ -106,39 +93,18 @@ func persistInternalCredentials(username, password string) error {
 
 // cleanupInternalCredentials removes the internal credentials file.
 func cleanupInternalCredentials() {
-	_ = os.Remove(getInternalCredentialsFile())
+	if path, err := runtimeFile(internalCredentialsFile); err == nil {
+		_ = os.Remove(path)
+	}
 }
 
-// getInternalCredentialsCandidates returns candidate file paths in priority order:
-// 1. XDG_RUNTIME_DIR/gordon/ (set by systemd for the daemon)
-// 2. /run/user/<uid>/gordon/ (well-known systemd default, for CLI in shells without XDG_RUNTIME_DIR)
-// 3. ~/.gordon/run/ (fallback for non-systemd environments)
-// 4. os.TempDir() (last resort, matches getInternalCredentialsFile fallback path)
+// getInternalCredentialsCandidates returns the paths the daemon may have used,
+// in its own order of preference.
 func getInternalCredentialsCandidates() []string {
 	var candidates []string
-
-	// 1. XDG_RUNTIME_DIR (set in daemon's environment)
-	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
-		candidates = append(candidates, filepath.Join(runtimeDir, "gordon", "internal-creds.json"))
+	for _, dir := range localadmin.ClientDirCandidates() {
+		candidates = append(candidates, filepath.Join(dir, internalCredentialsFile))
 	}
-
-	// 2. /run/user/<uid>/gordon/ (systemd default, may not be in CLI's env)
-	uid := os.Getuid()
-	sysRuntime := filepath.Join("/run/user", fmt.Sprintf("%d", uid), "gordon", "internal-creds.json")
-	// Avoid duplicate if XDG_RUNTIME_DIR already points here
-	if len(candidates) == 0 || candidates[0] != sysRuntime {
-		candidates = append(candidates, sysRuntime)
-	}
-
-	// 3. ~/.gordon/run/ fallback
-	if homeDir, err := os.UserHomeDir(); err == nil {
-		candidates = append(candidates, filepath.Join(homeDir, ".gordon", "run", "internal-creds.json"))
-	}
-
-	// 4. os.TempDir() last resort — matches the fallback path in getInternalCredentialsFile,
-	// ensuring GetInternalCredentials can find credentials even when getSecureRuntimeDir fails.
-	candidates = append(candidates, filepath.Join(os.TempDir(), "gordon-internal-creds.json"))
-
 	return candidates
 }
 

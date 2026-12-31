@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"bnema.dev/zerowrap"
@@ -588,4 +589,42 @@ func TestHandler_BlobUpload_PUT_FinalizeUnderMaxBlobSize(t *testing.T) {
 
 	assert.Equal(t, http.StatusCreated, rec.Code)
 	assert.Equal(t, "sha256:a3ed95caeb02ffe68cdd9fd84406680ae93d633cb16422d00e8a7c22955b46d4", rec.Header().Get("Docker-Content-Digest"))
+}
+
+// Client mistakes and exhausted limits get their own registry error, and a
+// busy upload is never canceled for the request that still writes to it.
+func TestHandler_MapsRegistryRefusals(t *testing.T) {
+	const upload = "550e8400-e29b-41d4-a716-446655440000"
+	const digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	for _, tc := range []struct {
+		name, method, path string
+		expect             func(*inmocks.MockRegistryService)
+		status             int
+		code               string
+	}{
+		{"unsupported manifest", http.MethodPut, "/v2/myapp/manifests/x", func(s *inmocks.MockRegistryService) {
+			s.EXPECT().PutManifest(mock.Anything, mock.Anything).Return("", domain.ErrManifestUnsupported)
+		}, http.StatusBadRequest, "MANIFEST_INVALID"},
+		{"reserved name", http.MethodPut, "/v2/myapp/manifests/x", func(s *inmocks.MockRegistryService) {
+			s.EXPECT().PutManifest(mock.Anything, mock.Anything).Return("", domain.ErrManifestNameReserved)
+		}, http.StatusBadRequest, "NAME_INVALID"},
+		{"too many uploads", http.MethodPost, "/v2/myapp/blobs/uploads/", func(s *inmocks.MockRegistryService) {
+			s.EXPECT().StartUpload(mock.Anything, "myapp").Return("", domain.ErrTooManyUploads)
+		}, http.StatusTooManyRequests, "TOOMANYREQUESTS"},
+		{"busy upload", http.MethodPut, "/v2/myapp/blobs/uploads/" + upload + "?digest=" + digest, func(s *inmocks.MockRegistryService) {
+			s.EXPECT().AppendBlobChunk(mock.Anything, "myapp", upload, mock.Anything, mock.Anything, mock.Anything).Return(0, nil)
+			s.EXPECT().FinishUpload(mock.Anything, "myapp", upload, digest).Return(domain.ErrUploadInUse)
+		}, http.StatusConflict, "BLOB_UPLOAD_INVALID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := inmocks.NewMockRegistryService(t)
+			tc.expect(svc)
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}"))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			NewHandler(svc, testLogger(), 1<<20).ServeHTTP(rec, req)
+			assert.Equal(t, tc.status, rec.Code)
+			assert.Contains(t, rec.Body.String(), tc.code)
+		})
+	}
 }

@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +28,10 @@ type BlobStorage struct {
 	rootDir     string
 	log         zerowrap.Logger
 	uploadLocks sync.Map
+
+	// pendingMu makes counting unfinished uploads and adding one atomic.
+	pendingMu sync.Mutex
+	lastSweep time.Time
 }
 
 // NewBlobStorage creates a new filesystem blob storage instance.
@@ -100,9 +106,10 @@ func (s *BlobStorage) PutBlob(digest string, data io.Reader, size int64) error {
 		return fmt.Errorf("failed to create blob directory: %w", err)
 	}
 
-	// Create temporary file first
-	tmpPath := blobPath + ".tmp"
-	file, err := os.Create(tmpPath)
+	// Create temporary file first. The name is unique: two writers of one
+	// digest sharing a file could publish it while one still writes to it.
+	tmpPath := blobPath + "." + uuid.NewString() + ".tmp"
+	file, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666) //nolint:gosec // same mode as os.Create, umask applies
 	if err != nil {
 		return fmt.Errorf("failed to create temporary blob file: %w", err)
 	}
@@ -121,11 +128,17 @@ func (s *BlobStorage) PutBlob(digest string, data io.Reader, size int64) error {
 		return fmt.Errorf("blob size mismatch: expected %d, got %d", size, written)
 	}
 
+	if err := syncAndClose(file); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to sync blob data: %w", err)
+	}
+
 	// Move to final location
 	if err := os.Rename(tmpPath, blobPath); err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("failed to move blob to final location: %w", err)
 	}
+	syncDir(filepath.Dir(blobPath))
 
 	s.log.Info().
 		Str(zerowrap.FieldLayer, "adapter").
@@ -191,6 +204,10 @@ func (s *BlobStorage) ListBlobs() ([]string, error) {
 
 	digests := make([]string, 0)
 	err := filepath.Walk(blobsDir, func(path string, info os.FileInfo, err error) error {
+		// A vanished blob is only one prune candidate less.
+		if vanished(blobsDir, path, err) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -243,6 +260,12 @@ func (s *BlobStorage) GetBlobModTime(digest string) (time.Time, error) {
 
 // StartBlobUpload starts a new blob upload and returns the upload UUID.
 func (s *BlobStorage) StartBlobUpload(name string) (string, error) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	if err := s.admitUpload(name); err != nil {
+		return "", err
+	}
+
 	uploadID := uuid.New().String()
 
 	uploadPath, err := s.getUploadPath(uploadID)
@@ -296,9 +319,11 @@ func (s *BlobStorage) verifyUploadRepository(uploadPath, name string) error {
 	return nil
 }
 
-// uploadRepoPath returns the sidecar recording an upload's repository.
+// uploadRepoSuffix names the sidecar recording an upload's repository.
+const uploadRepoSuffix = ".repo"
+
 func uploadRepoPath(uploadPath string) string {
-	return uploadPath + ".repo"
+	return uploadPath + uploadRepoSuffix
 }
 
 // AppendBlobChunk appends data to an in-progress upload.
@@ -311,8 +336,13 @@ func (s *BlobStorage) AppendBlobChunk(name, uuid string, data io.Reader, content
 		return 0, err
 	}
 
-	mu := s.getUploadLock(uuid)
-	mu.Lock()
+	// Clients send the chunks of one upload one after the other, so a held lock
+	// is another request: refuse, or a final PUT waits behind a slow PATCH. The
+	// lock is released before the caller can answer the client.
+	mu, err := s.tryLockUpload(uuid)
+	if err != nil {
+		return 0, err
+	}
 	defer mu.Unlock()
 
 	file, err := os.OpenFile(uploadPath, os.O_WRONLY|os.O_APPEND, 0600)
@@ -329,8 +359,31 @@ func (s *BlobStorage) AppendBlobChunk(name, uuid string, data io.Reader, content
 	if err != nil {
 		return 0, fmt.Errorf("failed to get file info: %w", err)
 	}
-	originalSize := fi.Size()
+	written, err := writeChunk(file, data, fi.Size(), contentLength, maxBlobSize)
+	if err != nil {
+		return 0, err
+	}
 
+	fi, err = file.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get file info: %w", err)
+	}
+
+	s.log.Debug().
+		Str(zerowrap.FieldLayer, "adapter").
+		Str(zerowrap.FieldAdapter, "filesystem").
+		Str("uuid", uuid).
+		Str("name", name).
+		Int64("chunk_size", written).
+		Int64("total_size", fi.Size()).
+		Msg("appended chunk to blob upload")
+
+	return fi.Size(), nil
+}
+
+// writeChunk appends data to an upload of originalSize bytes and returns the
+// bytes written. A chunk that exceeds maxBlobSize is not kept.
+func writeChunk(file *os.File, data io.Reader, originalSize, contentLength, maxBlobSize int64) (int64, error) {
 	if maxBlobSize > 0 {
 		remaining := maxBlobSize - originalSize
 		if remaining < 0 || (contentLength >= 0 && contentLength > remaining) {
@@ -350,22 +403,7 @@ func (s *BlobStorage) AppendBlobChunk(name, uuid string, data io.Reader, content
 		}
 		return 0, domain.ErrBlobSizeExceeded
 	}
-
-	fi, err = file.Stat()
-	if err != nil {
-		return 0, fmt.Errorf("failed to get file info: %w", err)
-	}
-
-	s.log.Debug().
-		Str(zerowrap.FieldLayer, "adapter").
-		Str(zerowrap.FieldAdapter, "filesystem").
-		Str("uuid", uuid).
-		Str("name", name).
-		Int64("chunk_size", written).
-		Int64("total_size", fi.Size()).
-		Msg("appended chunk to blob upload")
-
-	return fi.Size(), nil
+	return written, nil
 }
 
 // GetBlobUpload returns a writer for the upload.
@@ -425,15 +463,26 @@ func (s *BlobStorage) FinishBlobUpload(name, uuid, digest string) error {
 		return err
 	}
 
-	mu := s.getUploadLock(uuid)
-	mu.Lock()
-	var finalized bool
+	// The caller holds the registry lock prune waits for, and an append holds
+	// this one for as long as its client keeps sending: refuse, never wait.
+	mu, err := s.tryLockUpload(uuid)
+	if err != nil {
+		return err
+	}
+	var gone bool
 	defer func() {
 		mu.Unlock()
-		if finalized {
+		if gone {
 			s.cleanupUploadLock(uuid)
 		}
 	}()
+
+	// An upload file is never created again, so the lock of a missing one can go
+	// even while another request still has it.
+	if _, err := os.Stat(uploadPath); errors.Is(err, fs.ErrNotExist) {
+		gone = true
+		return fmt.Errorf("%w: %s", domain.ErrUploadNotFound, uuid)
+	}
 
 	blobPath, err := s.getBlobPath(digest)
 	if err != nil {
@@ -457,11 +506,17 @@ func (s *BlobStorage) FinishBlobUpload(name, uuid, digest string) error {
 		return fmt.Errorf("failed to mark blob as finalized: %w", err)
 	}
 
+	// Appends do not sync: flush the whole upload once, before publishing it.
+	if err := syncFile(uploadPath); err != nil {
+		return fmt.Errorf("failed to sync blob data: %w", err)
+	}
+
 	// Move upload file to blob location.
 	if err := os.Rename(uploadPath, blobPath); err != nil {
 		return fmt.Errorf("failed to move upload to blob location: %w", err)
 	}
-	finalized = true
+	syncDir(filepath.Dir(blobPath))
+	gone = true
 	_ = os.Remove(uploadRepoPath(uploadPath))
 
 	if err := s.recordBlobOwnership(name, digest); err != nil {
@@ -576,8 +631,8 @@ func (s *BlobStorage) CleanupStaleUploads(maxAge time.Duration) (int, int64, err
 		if entry.IsDir() {
 			continue
 		}
-		if strings.HasSuffix(entry.Name(), ".repo") {
-			uploadPath := filepath.Join(uploadsDir, strings.TrimSuffix(entry.Name(), ".repo"))
+		if strings.HasSuffix(entry.Name(), uploadRepoSuffix) {
+			uploadPath := filepath.Join(uploadsDir, strings.TrimSuffix(entry.Name(), uploadRepoSuffix))
 			if _, err := os.Stat(uploadPath); os.IsNotExist(err) {
 				if err := os.Remove(filepath.Join(uploadsDir, entry.Name())); err != nil && !os.IsNotExist(err) {
 					s.log.Warn().Err(err).Str("file", entry.Name()).Msg("failed to remove orphan upload sidecar")
@@ -592,46 +647,56 @@ func (s *BlobStorage) CleanupStaleUploads(maxAge time.Duration) (int, int64, err
 			continue
 		}
 
-		if info.ModTime().Before(cutoff) {
-			path := filepath.Join(uploadsDir, entry.Name())
-
-			mu := s.getUploadLock(entry.Name())
-			mu.Lock()
-			currentInfo, err := os.Stat(path)
-			if err != nil {
-				mu.Unlock()
-				if !os.IsNotExist(err) {
-					s.log.Warn().Err(err).Str("file", entry.Name()).Msg("failed to stat stale upload")
-				}
-				continue
-			}
-			if !currentInfo.ModTime().Before(cutoff) {
-				mu.Unlock()
-				continue
-			}
-			size := currentInfo.Size()
-			if err := os.Remove(path); err != nil {
-				mu.Unlock()
-				s.log.Warn().Err(err).Str("file", entry.Name()).Msg("failed to remove stale upload")
-				continue
-			}
-			_ = os.Remove(uploadRepoPath(path))
-
-			mu.Unlock()
-			s.cleanupUploadLock(entry.Name())
+		if !info.ModTime().Before(cutoff) {
+			continue
+		}
+		if size, ok := s.removeStaleUpload(uploadsDir, entry.Name(), cutoff); ok {
 			removed++
 			bytesReclaimed += size
-
-			s.log.Info().
-				Str(zerowrap.FieldLayer, "adapter").
-				Str(zerowrap.FieldAdapter, "filesystem").
-				Str("uuid", entry.Name()).
-				Int64("size", size).
-				Msg("removed stale upload")
 		}
 	}
 
 	return removed, bytesReclaimed, nil
+}
+
+// removeStaleUpload deletes one upload that is still older than cutoff and
+// reports its size. Prune holds the process-wide GC locks here, and an append
+// holds the upload lock for as long as its client keeps sending, so a locked
+// upload counts as in use and is skipped, never waited for.
+func (s *BlobStorage) removeStaleUpload(uploadsDir, name string, cutoff time.Time) (int64, bool) {
+	path := filepath.Join(uploadsDir, name)
+	mu := s.getUploadLock(name)
+	if !mu.TryLock() {
+		return 0, false
+	}
+	defer mu.Unlock()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.cleanupUploadLock(name)
+		} else {
+			s.log.Warn().Err(err).Str("file", name).Msg("failed to stat stale upload")
+		}
+		return 0, false
+	}
+	if !info.ModTime().Before(cutoff) {
+		return 0, false
+	}
+	if err := os.Remove(path); err != nil {
+		s.log.Warn().Err(err).Str("file", name).Msg("failed to remove stale upload")
+		return 0, false
+	}
+	_ = os.Remove(uploadRepoPath(path))
+	s.cleanupUploadLock(name)
+
+	s.log.Info().
+		Str(zerowrap.FieldLayer, "adapter").
+		Str(zerowrap.FieldAdapter, "filesystem").
+		Str("uuid", name).
+		Int64("size", info.Size()).
+		Msg("removed stale upload")
+	return info.Size(), true
 }
 
 // Helper methods for path generation with security validation
@@ -705,6 +770,15 @@ func (s *BlobStorage) getOwnershipPath(name, digest string) (string, error) {
 func (s *BlobStorage) getUploadLock(uuid string) *sync.Mutex {
 	v, _ := s.uploadLocks.LoadOrStore(uuid, &sync.Mutex{})
 	return v.(*sync.Mutex)
+}
+
+// tryLockUpload locks one upload, or reports ErrUploadInUse without waiting.
+func (s *BlobStorage) tryLockUpload(uuid string) (*sync.Mutex, error) {
+	mu := s.getUploadLock(uuid)
+	if !mu.TryLock() {
+		return nil, fmt.Errorf("%w: %s", domain.ErrUploadInUse, uuid)
+	}
+	return mu, nil
 }
 
 func (s *BlobStorage) cleanupUploadLock(uuid string) {

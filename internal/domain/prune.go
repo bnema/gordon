@@ -960,9 +960,16 @@ func ImageRefRoots(kind ProtectionRootKind, imageRef, owner string) []Protection
 	}
 	if name != "" {
 		if repository, tag, ok := splitImageTag(name); ok {
-			tagRef := RegistryTagRef{Repository: repository, Tag: tag}
-			if tagRef.Valid() {
-				roots = append(roots, ProtectionRoot{Kind: kind, Ref: tagRef.Key(), Owner: owner})
+			// The registry inventory names repositories without a host, so a
+			// host-qualified image protects both spellings.
+			repositories := []string{repository}
+			if local := ImageRefRepository(name); local != repository {
+				repositories = append(repositories, local)
+			}
+			for _, repository := range repositories {
+				if tagRef := (RegistryTagRef{Repository: repository, Tag: tag}); tagRef.Valid() {
+					roots = append(roots, ProtectionRoot{Kind: kind, Ref: tagRef.Key(), Owner: owner})
+				}
 			}
 		} else if ValidOCIDigest(name) {
 			roots = append(roots, ProtectionRoot{Kind: kind, Ref: name, Owner: owner})

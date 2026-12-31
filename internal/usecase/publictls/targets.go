@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bnema/gordon/internal/boundaries/out"
 	"github.com/bnema/gordon/internal/domain"
@@ -17,8 +18,14 @@ type CertificateTarget struct {
 	Challenge domain.ACMEChallengeMode
 }
 
+// zoneLookupTimeout bounds all zone lookups of one reconcile run, so an
+// unreachable DNS API cannot hold the reconcile lock host after host.
+const zoneLookupTimeout = 2 * time.Minute
+
 // DeriveCertificateTargets derives certificate targets from routes and external
-// routes based on the given ACME challenge mode.
+// routes based on the given ACME challenge mode. hostErrs holds the hosts that
+// were skipped because no target could be derived for them; an error is
+// returned only when no host has a target.
 func DeriveCertificateTargets(
 	ctx context.Context,
 	mode domain.ACMEChallengeMode,
@@ -26,16 +33,16 @@ func DeriveCertificateTargets(
 	external map[string]string,
 	additionalHosts []string,
 	resolver out.CloudflareZoneResolver,
-) ([]CertificateTarget, error) {
+) (targets []CertificateTarget, hostErrs map[string]error, err error) {
 	hosts := routeHosts(appHosts, external, additionalHosts)
 
 	switch mode {
 	case domain.ACMEChallengeHTTP01:
-		return deriveHTTP01Targets(hosts), nil
+		return deriveHTTP01Targets(hosts), nil, nil
 	case domain.ACMEChallengeCloudflareDNS01:
 		return deriveDNS01Targets(ctx, hosts, resolver)
 	default:
-		return nil, fmt.Errorf("unsupported challenge mode: %s", mode)
+		return nil, nil, fmt.Errorf("unsupported challenge mode: %s", mode)
 	}
 }
 
@@ -89,26 +96,49 @@ func deriveHTTP01Targets(hosts []string) []CertificateTarget {
 }
 
 // deriveDNS01Targets creates targets grouped by wildcard base for DNS-01 challenge.
-func deriveDNS01Targets(ctx context.Context, hosts []string, resolver out.CloudflareZoneResolver) ([]CertificateTarget, error) {
+// A host without a readable zone is skipped and reported in the returned map,
+// so it cannot block certificates for the other hosts.
+func deriveDNS01Targets(ctx context.Context, hosts []string, resolver out.CloudflareZoneResolver) ([]CertificateTarget, map[string]error, error) {
 	if resolver == nil {
-		return nil, fmt.Errorf("dns-01 resolver is nil: cannot resolve DNS zones")
+		return nil, nil, fmt.Errorf("dns-01 resolver is nil: cannot resolve DNS zones")
 	}
+	parent := ctx
+	ctx, cancel := context.WithTimeout(parent, zoneLookupTimeout)
+	defer cancel()
+
 	baseSeen := make(map[string]struct{})
+	hostErrs := make(map[string]error)
 	var bases []string
+	var firstErr error
+	skip := func(host string, err error) {
+		hostErrs[host] = err
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 
 	for _, host := range hosts {
 		zone, err := resolver.FindZone(ctx, host)
+		if parent.Err() != nil {
+			return nil, nil, parent.Err()
+		}
 		if err != nil {
-			return nil, fmt.Errorf("find zone for %s: %w", host, err)
+			skip(host, fmt.Errorf("find zone for %s: %w", host, err))
+			continue
 		}
 		base, err := wildcardBase(host, zone.Name)
 		if err != nil {
-			return nil, fmt.Errorf("find wildcard base for %s: %w", host, err)
+			skip(host, fmt.Errorf("find wildcard base for %s: %w", host, err))
+			continue
 		}
 		if _, exists := baseSeen[base]; !exists {
 			baseSeen[base] = struct{}{}
 			bases = append(bases, base)
 		}
+	}
+
+	if len(bases) == 0 && firstErr != nil {
+		return nil, hostErrs, firstErr
 	}
 
 	sort.Strings(bases)
@@ -121,7 +151,7 @@ func deriveDNS01Targets(ctx context.Context, hosts []string, resolver out.Cloudf
 			Challenge: domain.ACMEChallengeCloudflareDNS01,
 		}
 	}
-	return targets, nil
+	return targets, hostErrs, nil
 }
 
 // wildcardBase determines the wildcard base for a host within a zone.
