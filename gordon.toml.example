@@ -1,5 +1,6 @@
 # Gordon example configuration
 # Copy this file to ~/.config/gordon/gordon.toml and adjust for your domain.
+# Filesystem paths accept ~ and ~/... for the home directory of the Gordon user.
 
 [server]
 registry_port = 5000

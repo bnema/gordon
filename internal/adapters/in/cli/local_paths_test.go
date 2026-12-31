@@ -38,10 +38,28 @@ func TestCAInstallIgnoresWorkingDirectory(t *testing.T) {
 	require.NoError(t, os.MkdirAll(configDir, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "gordon.toml"), []byte("[server]\ndata_dir = \"~/.gordon\"\n"+edge), 0o600))
 	want := testFingerprint(t, writeP256Root(t, filepath.Join(home, ".gordon")))
+	_, _, err = runCA(t, "install")
+	require.ErrorContains(t, err, filepath.Join(cwd, "~", ".gordon"))
+	require.Empty(t, *installed)
+
+	require.NoError(t, os.RemoveAll(filepath.Join(cwd, "~")))
 	_, stderr, err := runCA(t, "install")
 	require.NoError(t, err)
 	require.Equal(t, []string{want}, *installed)
 	require.Contains(t, stderr, want)
+}
+
+func TestGetLocalServices_RefusesLiteralTildeDirectory(t *testing.T) {
+	t.Setenv("GORDON_SERVER_DATA_DIR", "")
+	t.Setenv("HOME", t.TempDir())
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	config := filepath.Join(t.TempDir(), "gordon.toml")
+	require.NoError(t, os.WriteFile(config, []byte("[server]\ndata_dir = \"~\"\n"), 0o600))
+	require.NoError(t, os.Mkdir("~", 0o700))
+
+	_, err := GetLocalServices(config)
+	require.ErrorContains(t, err, filepath.Join(cwd, "~"))
 }
 
 func TestTokenRevokeUsesServerDataDir(t *testing.T) {

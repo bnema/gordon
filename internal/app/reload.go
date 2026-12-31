@@ -451,7 +451,7 @@ func (c *reloadCoordinator) checkReload(ctx context.Context) error {
 
 func (c *reloadCoordinator) loadedConfig() (Config, error) {
 	var reloadCfg Config
-	if err := c.v.Unmarshal(&reloadCfg); err != nil {
+	if err := decodeConfig(c.v, &reloadCfg); err != nil {
 		c.log.Error().Err(err).Msg("failed to unmarshal config on reload")
 		return Config{}, fmt.Errorf("failed to unmarshal config on reload: %w", err)
 	}
