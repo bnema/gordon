@@ -81,3 +81,88 @@ func TestCheckReservations_SamePortDifferentProtoCoexists(t *testing.T) {
 	}
 	require.NoError(t, domain.CheckReservations(nil, candidate, "a"))
 }
+
+// namedSpec is an app whose services all exist and whose first one joins the
+// network with the given aliases.
+func namedSpec(app, network string, aliases []string, services ...string) domain.AppSpec {
+	spec := domain.AppSpec{Name: app}
+	for _, name := range services {
+		spec.Services = append(spec.Services, domain.AppService{Name: name})
+	}
+	spec.Networks = []domain.AppSharedNetwork{{Network: network, Services: services[:1], Aliases: aliases}}
+	return spec
+}
+
+func TestCheckReservations_SharedNetworkNames(t *testing.T) {
+	tests := []struct {
+		name          string
+		first, second domain.AppSpec
+		conflict      string
+	}{
+		{
+			name:   "same service name",
+			first:  namedSpec("blog", "backend", nil, "db"),
+			second: namedSpec("shop", "backend", nil, "db"),
+		},
+		{
+			name:     "same alias",
+			first:    namedSpec("blog", "backend", []string{"primary"}, "pg"),
+			second:   namedSpec("shop", "backend", []string{"primary"}, "mysql"),
+			conflict: `name "primary" on shared network "backend"`,
+		},
+		{
+			name:     "alias equals other service name",
+			first:    namedSpec("blog", "backend", nil, "db"),
+			second:   namedSpec("shop", "backend", []string{"db"}, "pg"),
+			conflict: `name "db" on shared network "backend"`,
+		},
+		{
+			name:     "alias equals other unenrolled service name",
+			first:    namedSpec("blog", "backend", nil, "web", "db"),
+			second:   namedSpec("shop", "backend", []string{"db"}, "pg"),
+			conflict: `name "db"`,
+		},
+		{
+			name:     "alias equals other generated name",
+			first:    namedSpec("blog", "backend", nil, "db"),
+			second:   namedSpec("shop", "backend", []string{"blog--db"}, "pg"),
+			conflict: `name "blog--db"`,
+		},
+		{
+			name:   "same alias on different networks",
+			first:  namedSpec("blog", "backend", []string{"primary"}, "pg"),
+			second: namedSpec("shop", "other", []string{"primary"}, "pg"),
+		},
+		{
+			name:   "own alias equals own service name",
+			first:  namedSpec("blog", "backend", []string{"db"}, "db"),
+			second: namedSpec("shop", "backend", nil, "web"),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, order := range [][2]domain.AppSpec{{tc.first, tc.second}, {tc.second, tc.first}} {
+				existing := domain.ReservationsFor(order[0])
+				require.NoError(t, domain.CheckReservations(nil, existing, order[0].Name))
+				candidate := domain.ReservationsFor(order[1])
+				err := domain.CheckReservations(existing, candidate, order[1].Name)
+				if tc.conflict == "" {
+					require.NoError(t, err)
+					continue
+				}
+				require.ErrorIs(t, err, domain.ErrAppReservationConflict)
+				assert.Contains(t, err.Error(), tc.conflict)
+			}
+		})
+	}
+}
+
+func TestActiveReservations_IncludesSharedNetworks(t *testing.T) {
+	spec := namedSpec("blog", "backend", []string{"primary"}, "db", "web")
+	active := domain.AppActive{
+		App:      "blog",
+		Networks: spec.Networks,
+		Services: map[string]domain.AppEffectiveService{"db": {}, "web": {}},
+	}
+	assert.Equal(t, domain.ReservationsFor(spec), domain.ActiveReservations(active))
+}

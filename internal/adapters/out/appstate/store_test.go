@@ -44,7 +44,10 @@ func testIntentAfter(app, rev, supersedes string) domain.AppApplyIntent {
 		Spec: domain.AppSpec{
 			Name: app,
 			Services: []domain.AppService{
-				{Name: "web", Image: "img:1", StopGrace: 10 * time.Second},
+				{
+					Name: "web", Image: "img:1", StopGrace: 10 * time.Second,
+					HTTP: []domain.AppHTTPInterface{{Host: app + ".example.com", Port: 8080}},
+				},
 			},
 		},
 		Reservations: []domain.AppListenerReservation{
@@ -727,4 +730,53 @@ func TestStore_ReservationsCoverDesiredAndActive(t *testing.T) {
 	require.NoError(t, store.ReleaseBackendBinds(ctx, "blog", "c-1"))
 	require.NoError(t, store.RetireApp(ctx, "blog"))
 	require.Empty(t, hosts())
+}
+
+func nameClaims(t *testing.T, store *appstate.Store) []string {
+	t.Helper()
+	checkpoint, err := store.LoadCheckpoint(context.Background())
+	require.NoError(t, err)
+	var claims []string
+	for _, res := range checkpoint.Reservations {
+		if res.Proto == "dns" || res.Proto == "dns-private" {
+			claims = append(claims, res.Proto+" "+res.Host)
+		}
+	}
+	return claims
+}
+
+// A running app keeps its names until it leaves the network.
+func TestStore_NameClaimsSurviveWhileActive(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	require.NoError(t, store.SaveActive(ctx, domain.AppActive{
+		App:      "blog",
+		Networks: []domain.AppSharedNetwork{{Network: "backend", Services: []string{"web"}, Aliases: []string{"front"}}},
+		Services: map[string]domain.AppEffectiveService{"web": {Container: "c-1"}},
+	}))
+	want := []string{"dns backend/blog--web", "dns backend/front", "dns-private backend/web"}
+	require.ElementsMatch(t, want, nameClaims(t, store))
+
+	// The desired manifest no longer joins the network.
+	require.NoError(t, store.AcceptApply(ctx, testIntent("blog", "rev-1")))
+	require.ElementsMatch(t, want, nameClaims(t, store))
+
+	require.NoError(t, store.SaveActive(ctx, domain.AppActive{App: "blog"}))
+	require.Empty(t, nameClaims(t, store))
+}
+
+// Revisions saved by older versions carry no name claims.
+func TestStore_ReplaceBackendBindsAddsMissingNameClaims(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	intent := testIntent("blog", "rev-1")
+	intent.Spec.Networks = []domain.AppSharedNetwork{{Network: "backend", Services: []string{"web"}}}
+	require.NoError(t, store.AcceptApply(ctx, intent))
+	require.NoError(t, appstate.CorruptCheckpointForTest(store, func([]byte) []byte {
+		return []byte(fmt.Sprintf(`{"version":%d}`, domain.AppStoreVersion))
+	}))
+	require.Empty(t, nameClaims(t, store))
+
+	require.NoError(t, store.ReplaceBackendBinds(ctx, nil))
+	require.ElementsMatch(t, []string{"dns backend/blog--web", "dns-private backend/web"}, nameClaims(t, store))
 }

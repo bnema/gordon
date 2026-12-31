@@ -914,9 +914,12 @@ func syncReservationsLocked(tx *bolt.Tx, bucket *bolt.Bucket, app string) error 
 	return putCheckpointLocked(store, checkpoint)
 }
 
+// publicReservationsLocked derives the claims from the stored specs, not from
+// the claims saved with a revision: older versions saved fewer kinds of claim.
 func publicReservationsLocked(bucket *bolt.Bucket, app string) ([]domain.AppListenerReservation, error) {
 	var desired domain.AppDesiredRevision
-	if _, err := getRecord(bucket, keyDesired, &desired, "desired"); err != nil {
+	hasDesired, err := getRecord(bucket, keyDesired, &desired, "desired")
+	if err != nil {
 		return nil, err
 	}
 	var active domain.AppActive
@@ -924,11 +927,13 @@ func publicReservationsLocked(bucket *bolt.Bucket, app string) ([]domain.AppList
 		return nil, err
 	}
 	active.App = app
-	claims := slices.Clone(desired.Reservations)
+	var claims []domain.AppListenerReservation
+	if hasDesired {
+		desired.Spec.Name = app
+		claims = domain.ReservationsFor(desired.Spec)
+	}
 	for _, claim := range domain.ActiveReservations(active) {
-		if !slices.ContainsFunc(claims, func(other domain.AppListenerReservation) bool {
-			return other.Proto == claim.Proto && other.Host == claim.Host && other.IP == claim.IP && other.Port == claim.Port
-		}) {
+		if !slices.Contains(claims, claim) {
 			claims = append(claims, claim)
 		}
 	}

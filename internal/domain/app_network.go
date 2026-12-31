@@ -3,6 +3,7 @@ package domain
 import (
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -28,6 +29,41 @@ const (
 	// derived runtime name can be tied back to exactly one declaration.
 	LabelAppNetworkName = "gordon.app.network.name"
 )
+
+// maxDNSLabelLen is the longest DNS label an engine can publish.
+const maxDNSLabelLen = 63
+
+// AppServiceNetworkName derives the app-qualified DNS name of one service:
+// <app>--<service>, a single DNS label. App names cannot contain "--", so the
+// first "--" always ends the app and short names are unambiguous across apps.
+// Longer names are cut and end with a hash of the full identity.
+func AppServiceNetworkName(app, service string) string {
+	name := app + "--" + NormalizeServiceName(service)
+	if len(name) <= maxDNSLabelLen {
+		return name
+	}
+	sum := sha256.Sum256([]byte(app + "/" + service))
+	suffix := fmt.Sprintf("-%x", sum[:4])
+	return strings.TrimRight(name[:maxDNSLabelLen-len(suffix)], "-") + suffix
+}
+
+// SharedNetworkNames returns the names a service has on one shared network:
+// the generated name, then the declared aliases, without duplicates. Aliases
+// count only when the membership lists exactly one service, because an alias
+// shared by several services would be ambiguous (older stored revisions may
+// still declare one).
+func SharedNetworkNames(app, service string, membership AppSharedNetwork) []string {
+	names := []string{AppServiceNetworkName(app, service)}
+	if len(membership.Services) != 1 {
+		return names
+	}
+	for _, alias := range membership.Aliases {
+		if !slices.Contains(names, alias) {
+			names = append(names, alias)
+		}
+	}
+	return names
+}
 
 // NormalizeNetworkPrefix returns the configured prefix or the default.
 func NormalizeNetworkPrefix(prefix string) string {
