@@ -1863,3 +1863,90 @@ func (_c *MockAppState_SaveRecoveryInhibition_Call) RunAndReturn(run func(ctx co
 	_c.Call.Return(run)
 	return _c
 }
+
+// SetServiceBinds provides a mock function for the type MockAppState
+func (_mock *MockAppState) SetServiceBinds(ctx context.Context, app string, service string, containerID string, revision string, tcp map[int]int, udp map[int]int) error {
+	ret := _mock.Called(ctx, app, service, containerID, revision, tcp, udp)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SetServiceBinds")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string, string, map[int]int, map[int]int) error); ok {
+		r0 = returnFunc(ctx, app, service, containerID, revision, tcp, udp)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockAppState_SetServiceBinds_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SetServiceBinds'
+type MockAppState_SetServiceBinds_Call struct {
+	*mock.Call
+}
+
+// SetServiceBinds is a helper method to define mock.On call
+//   - ctx context.Context
+//   - app string
+//   - service string
+//   - containerID string
+//   - revision string
+//   - tcp map[int]int
+//   - udp map[int]int
+func (_e *MockAppState_Expecter) SetServiceBinds(ctx any, app any, service any, containerID any, revision any, tcp any, udp any) *MockAppState_SetServiceBinds_Call {
+	return &MockAppState_SetServiceBinds_Call{Call: _e.mock.On("SetServiceBinds", ctx, app, service, containerID, revision, tcp, udp)}
+}
+
+func (_c *MockAppState_SetServiceBinds_Call) Run(run func(ctx context.Context, app string, service string, containerID string, revision string, tcp map[int]int, udp map[int]int)) *MockAppState_SetServiceBinds_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		var arg4 string
+		if args[4] != nil {
+			arg4 = args[4].(string)
+		}
+		var arg5 map[int]int
+		if args[5] != nil {
+			arg5 = args[5].(map[int]int)
+		}
+		var arg6 map[int]int
+		if args[6] != nil {
+			arg6 = args[6].(map[int]int)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+			arg4,
+			arg5,
+			arg6,
+		)
+	})
+	return _c
+}
+
+func (_c *MockAppState_SetServiceBinds_Call) Return(err error) *MockAppState_SetServiceBinds_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockAppState_SetServiceBinds_Call) RunAndReturn(run func(ctx context.Context, app string, service string, containerID string, revision string, tcp map[int]int, udp map[int]int) error) *MockAppState_SetServiceBinds_Call {
+	_c.Call.Return(run)
+	return _c
+}

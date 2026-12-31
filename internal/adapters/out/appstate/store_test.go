@@ -858,3 +858,32 @@ func TestStore_NameOfRemovedServiceIsReleased(t *testing.T) {
 
 	require.ElementsMatch(t, []string{"dns backend/blog--web", "dns-private backend/web"}, nameClaims(t, store))
 }
+
+func TestStore_SetServiceBinds(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	require.NoError(t, store.SaveActive(ctx, webActive("rev-1")))
+	before, err := store.LoadCheckpoint(ctx)
+	require.NoError(t, err)
+
+	for name, generation := range map[string][3]string{
+		"other container": {"web", "c-other", "rev-1"},
+		"other revision":  {"web", "c-web", "rev-2"},
+		"unknown service": {"gone", "c-web", "rev-1"},
+	} {
+		err := store.SetServiceBinds(ctx, "blog", generation[0], generation[1], generation[2], map[int]int{80: 4000}, nil)
+		require.ErrorIs(t, err, domain.ErrAppStateConflict, name)
+	}
+	active, _, err := store.LoadActive(ctx, "blog")
+	require.NoError(t, err)
+	assert.Empty(t, active.Services["web"].BackendBinds)
+
+	require.NoError(t, store.SetServiceBinds(ctx, "blog", "web", "c-web", "rev-1", map[int]int{80: 4000}, map[int]int{53: 4001}))
+	active, _, err = store.LoadActive(ctx, "blog")
+	require.NoError(t, err)
+	assert.Equal(t, map[int]int{80: 4000}, active.Services["web"].BackendBinds)
+	assert.Equal(t, map[int]int{53: 4001}, active.Services["web"].UDPBackendBinds)
+	after, err := store.LoadCheckpoint(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
+}

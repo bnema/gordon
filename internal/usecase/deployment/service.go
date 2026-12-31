@@ -128,6 +128,9 @@ type Service struct {
 	// generation, so a native restart is detected without restarting
 	// the workload ourselves.
 	executions executionTracker
+	// unreadable names the apps with an unreadable record that a publication
+	// has already left out, so the monitor does not rebuild on every pass.
+	unreadable sync.Map
 	// boot tracks app recoveries still running after ReconcileBoot.
 	boot bootRecovery
 	// bindMu guards bindPolicies. A config reload replaces the whole
