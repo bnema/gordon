@@ -27,6 +27,10 @@ func installationInterfaces(cfg Config, external map[string]string) *domain.Inst
 	owned.OwnHost(cfg.Server.CIDomain, "server.ci_domain")
 	owned.OwnHost(cfg.Server.GordonDomain, "server.gordon_domain")
 
+	if _, err := traffic.AppHostEntryPoint(cfg.EntryPoints); err != nil {
+		owned.RefuseAppHosts(err)
+	}
+
 	// A passthrough name shadows an app host on every entrypoint that serves
 	// hosts.
 	for _, router := range cfg.Traffic.TLS.Routers {

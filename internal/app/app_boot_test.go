@@ -23,6 +23,11 @@ import (
 	"github.com/bnema/gordon/internal/usecase/traffic"
 )
 
+// edgeConfig is an installation that can serve app hosts.
+func edgeConfig() Config {
+	return Config{EntryPoints: map[string]traffic.EntryPointConfig{"edge": {Address: ":443", Protocol: domain.EntryPointProtocolSmartTCP}}}
+}
+
 // newReadyTrafficPublisher is a publisher past the boot preparation, for tests
 // about publication itself.
 func newReadyTrafficPublisher(svc *services, cfg Config) *appTrafficPublisher {
@@ -157,7 +162,9 @@ func TestStaleRecordedPortIsNeverRouted(t *testing.T) {
 	}
 
 	svc := &services{appState: store, appActivator: apptraffic.NewActivator(zerowrap.Default()), appHostIndex: apptraffic.NewHostIndex()}
-	publisher := newAppTrafficPublisher(svc, Config{})
+	// App hosts are only projected when an entrypoint can serve them.
+	cfg := edgeConfig()
+	publisher := newAppTrafficPublisher(svc, cfg)
 	svc.appTrafficPublisher = publisher
 	svc.appDeploySvc = deployment.NewService(deployment.Deps{
 		State: store, Runtime: runtime, Traffic: publisher, GateOnBootPreparation: true,
@@ -174,7 +181,7 @@ func TestStaleRecordedPortIsNeverRouted(t *testing.T) {
 	}
 
 	require.ErrorIs(t, svc.appDeploySvc.PrepareBoot(ctx), assert.AnError)
-	require.NoError(t, publisher.RebuildWithConfig(ctx, Config{}))
+	require.NoError(t, publisher.RebuildWithConfig(ctx, cfg))
 	require.NoError(t, publisher.RebuildTraffic(ctx))
 	neverReused(svc.appHostIndex)
 	_, err = svc.appDeploySvc.Start(ctx, "a", "refused")

@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -252,6 +253,20 @@ func RouteEntryPoint(entryPoints map[string]EntryPointConfig) (string, error) {
 		}
 		return "", fmt.Errorf("multiple route-capable entrypoints configured without %q: %s", DefaultEdgeEntryPointName, strings.Join(candidates, ", "))
 	}
+}
+
+// AppHostEntryPoint returns the entrypoint that serves app hosts. Unlike
+// RouteEntryPoint it fails when that entrypoint is absent or cannot route HTTP,
+// and the error says how to fix the configuration.
+func AppHostEntryPoint(entryPoints map[string]EntryPointConfig) (string, error) {
+	name, err := RouteEntryPoint(entryPoints)
+	if err == nil && !routeCapableEntryPoint(entryPoints[name].Protocol) {
+		err = errors.New("no smart_tcp or tls_mux entrypoint")
+	}
+	if err != nil {
+		return "", fmt.Errorf("no entrypoint serves app hosts: %w; name a smart_tcp or tls_mux entrypoint %q, or set http_routes = true on one", err, DefaultEdgeEntryPointName)
+	}
+	return name, nil
 }
 
 // ServesHTTPRoutes reports whether an entrypoint serves HTTP hosts. Only the
