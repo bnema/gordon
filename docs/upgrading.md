@@ -57,6 +57,9 @@ On `[[network.shared]]` networks, services no longer answer to their bare servic
 - A volume or bind path inside the container cannot contain `:`, `,` or control characters. This also applies to stored apps: the deploy is refused and the running container stays. Change the path in the manifest and apply again.
 - An app TCP interface needs an entrypoint with `protocol = "tcp"`. `smart_tcp` and `tls_mux` entrypoints are refused. An active app that uses one loses that interface's route.
 - A host or port that another app's running service still uses is refused, even if that app's newest manifest no longer declares it. Deploy that app first.
+- An app has at most 10,000 reservations. Public HTTP hosts, TCP ports, UDP ports and names on shared networks count. On each network the app joins, every service of the app counts once. Each service on that network counts once more, plus once per alias.
+- A shared network name has at most 128 bytes.
+- Gordon checks both limits at apply, also for an unchanged manifest and a dry run. Stored apps keep running and can still be deployed.
 - See also [CPU quotas](#container-security-profile-and-limits), [shared network names](#names-on-shared-networks) and [installation hosts and entrypoints](#entrypoints-and-connection-limits).
 
 ## Registry access through the public domain

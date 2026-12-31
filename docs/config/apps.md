@@ -240,6 +240,12 @@ Alias rules:
 - An app declares one `[[network.shared]]` block per network.
 - A published name belongs to one app on a network. An alias cannot be a name that another app publishes there, or the name of a service of another app that joins the network.
 
+Limits:
+
+- A shared network name has at most 128 bytes.
+- An app has at most 10,000 reservations. Public HTTP hosts, TCP ports, UDP ports and names on shared networks count. On each network the app joins, every service of the app counts once. Each service on that network counts once more, plus once per alias.
+- Gordon checks both limits at apply, also for an unchanged manifest and a dry run. Stored apps keep running and can still be deployed.
+
 ## Telemetry
 
 When [telemetry log export](./telemetry.md#logs) is enabled, the stdout and stderr of every service are exported by default under `service.name = "<app>.<service>"`. `logs = false` opts out; a service setting overrides the app setting:
