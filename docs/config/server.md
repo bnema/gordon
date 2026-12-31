@@ -163,6 +163,8 @@ Gordon automatically includes `server.gordon_domain` in public ACME coverage in 
 
 Gordon limits new ACME certificate orders to `obtain_batch_size` per reconcile run (default `1`) so enabling ACME on an existing multi-route server does not burst through every route and hit Let's Encrypt rate limits. The management hostname consumes a place in the same batch; later reloads, restarts, or other explicit reconcile runs continue issuing remaining certificates.
 
+An app host published while Gordon runs is covered at once: a stored certificate is served immediately. A host that stops being served, for example while its app crashes, keeps its certificate until the next reconcile run or reload. The first time a host appears, Gordon also requests a reconcile run in the background. That run still orders at most `obtain_batch_size` certificates among all the missing ones, so with several hosts missing the new one may wait for a later run.
+
 If the initial ACME reconcile fails (e.g. due to a transient network error or misconfiguration), Gordon logs the failure and keeps serving any existing certificates. The renewal loop retries reconcile work periodically, so missing certificates self-heal after the underlying issue is fixed without requiring a restart.
 
 For Cloudflare Full/Strict, Cloudflare terminates browser TLS at the edge and connects to Gordon over HTTPS. A public ACME certificate served by Gordon is the preferred origin certificate because Cloudflare Strict can validate it without custom origin trust. Cloudflare Flexible mode (HTTPS at the edge, HTTP to Gordon) is not end-to-end HTTPS.

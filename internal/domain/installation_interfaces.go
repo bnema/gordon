@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -14,6 +15,7 @@ type InstallationInterfaces struct {
 	passthrough map[string]string // TLS passthrough SNI, may be a wildcard
 	listeners   map[string]EntryPointListener
 	routers     map[string]string // entrypoint -> configured L4 router
+	noAppHosts  error             // why no app host can be served
 }
 
 // NewInstallationInterfaces starts from the configured entrypoints.
@@ -47,6 +49,19 @@ func (i *InstallationInterfaces) OwnPassthroughSNI(sni, router string) {
 // OwnEntryPoint records the configured L4 router of an entrypoint.
 func (i *InstallationInterfaces) OwnEntryPoint(entryPoint, router string) {
 	i.routers[entryPoint] = router
+}
+
+// RefuseAppHosts records that no entrypoint can serve app hosts, and why.
+func (i *InstallationInterfaces) RefuseAppHosts(reason error) {
+	i.noAppHosts = reason
+}
+
+// CheckAppHosts refuses every app host when no entrypoint can serve them.
+func (i *InstallationInterfaces) CheckAppHosts() error {
+	if i == nil || i.noAppHosts == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrInvalidAppSpec, i.noAppHosts)
 }
 
 // CheckHost refuses a host the installation owns.
@@ -99,7 +114,7 @@ func (i *InstallationInterfaces) CheckSpec(spec AppSpec) error {
 			if !h.IsPublic() {
 				continue
 			}
-			if err := i.CheckHost(h.Host); err != nil {
+			if err := errors.Join(i.CheckAppHosts(), i.CheckHost(h.Host)); err != nil {
 				return fmt.Errorf("service %q: %w", svc.Name, err)
 			}
 		}

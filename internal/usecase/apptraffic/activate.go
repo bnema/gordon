@@ -222,7 +222,14 @@ func (a *Activator) RebuildHostIndex(
 func (a *Activator) admitEntries(projected []RouteEntry, installation *domain.InstallationInterfaces) []RouteEntry {
 	kept := make([]RouteEntry, 0, len(projected))
 	holders := map[string]int{}
+	// One warning for all hosts: the cause is the installation, not an app.
+	noAppHosts := installation.CheckAppHosts()
+	unserved := 0
 	for _, entry := range projected {
+		if entry.Kind == "http" && noAppHosts != nil {
+			unserved++
+			continue
+		}
 		if err := checkInstalled(entry, installation); err != nil {
 			a.log.Warn().Err(err).Str("app", entry.App).Str("service", entry.Service).
 				Msg("apptraffic: interface is not routed, the installation config owns it")
@@ -241,6 +248,9 @@ func (a *Activator) admitEntries(projected []RouteEntry, installation *domain.In
 		}
 		a.log.Warn().Str("app", dropped.App).Str("service", dropped.Service).Str("router", dropped.RouterName).
 			Str("owner", kept[at].App+"/"+kept[at].Service).Msg("apptraffic: interface is not routed, another app uses it")
+	}
+	if unserved > 0 {
+		a.log.Warn().Err(noAppHosts).Int("hosts", unserved).Msg("apptraffic: app HTTP hosts are not routed")
 	}
 	return kept
 }

@@ -631,7 +631,11 @@ func TestBlobStorage_ConcurrentAppendAndFinalize(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, fullyAppended, blobData)
 	} else {
-		assert.Contains(t, finalizeErr.Error(), "digest verification failed")
+		// The finalize either found an append holding the upload and refused,
+		// or ran between two appends and saw partial data.
+		if !errors.Is(finalizeErr, domain.ErrUploadInUse) {
+			assert.ErrorContains(t, finalizeErr, "digest verification failed")
+		}
 
 		appendCount := 0
 		for appendErr := range appendErrs {
