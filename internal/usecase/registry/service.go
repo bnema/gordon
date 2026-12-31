@@ -280,12 +280,15 @@ func (s *Service) validateManifest(ctx context.Context, name, contentType string
 
 // contentTypeMatches reports whether the pushed content type, which is served
 // back to clients, can describe the document: it must equal the media type the
-// document declares. An OCI document may declare none.
+// document declares. An OCI document may declare none: its shape then decides
+// between index and image manifest. A manifests[] list makes it an index even
+// when empty, though Podman sends the image type for that one.
 func contentTypeMatches(contentType string, refs manifest.References) bool {
 	if refs.Declared {
 		return contentType == refs.MediaType
 	}
-	return manifest.References{MediaType: contentType}.Supported()
+	header := manifest.References{MediaType: contentType}
+	return header.Supported() && header.IsIndex() == refs.IsIndex()
 }
 
 // distinct returns the first occurrence of every value, in order.

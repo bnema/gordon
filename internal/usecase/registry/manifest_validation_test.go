@@ -15,8 +15,8 @@ import (
 
 const childDigest = "sha256:a3ed95caeb02ffe68cdd9fd84406680ae93d633cb16422d00e8a7c22955b46d4"
 
-func putManifest(ctx context.Context, svc *Service, name, reference, body string) error {
-	_, err := svc.PutManifest(ctx, &domain.Manifest{Name: name, Reference: reference, ContentType: manifest.MediaTypeOCIManifest, Data: []byte(body)})
+func putManifest(ctx context.Context, svc *Service, name, reference, contentType, body string) error {
+	_, err := svc.PutManifest(ctx, &domain.Manifest{Name: name, Reference: reference, ContentType: contentType, Data: []byte(body)})
 	return err
 }
 
@@ -28,7 +28,7 @@ func TestPutManifest_RefusesDocumentsPruneCannotInterpret(t *testing.T) {
 		`{"schemaVersion":2,"mediaType":"application/vnd.example.unknown","layers":[]}`,
 	} {
 		svc := NewService(mocks.NewMockBlobStorage(t), mocks.NewMockManifestStorage(t), nil)
-		require.ErrorIs(t, putManifest(testContext(), svc, "team/a", "x", body), domain.ErrManifestUnsupported, body)
+		require.ErrorIs(t, putManifest(testContext(), svc, "team/a", "x", manifest.MediaTypeOCIManifest, body), domain.ErrManifestUnsupported, body)
 	}
 }
 
@@ -36,7 +36,7 @@ func TestPutManifest_AcceptsEmptyIndex(t *testing.T) {
 	manifests := mocks.NewMockManifestStorage(t)
 	manifests.EXPECT().PutManifest("team/a", "x", mock.Anything, mock.Anything).Return(nil)
 	svc := NewService(mocks.NewMockBlobStorage(t), manifests, nil)
-	require.NoError(t, putManifest(testContext(), svc, "team/a", "x", `{"schemaVersion":2,"manifests":[]}`))
+	require.NoError(t, putManifest(testContext(), svc, "team/a", "x", manifest.MediaTypeOCIImageIndex, `{"schemaVersion":2,"manifests":[]}`))
 }
 
 // Storage keeps tags under <repository>/manifests and <repository>/tags.json,
@@ -48,7 +48,7 @@ func TestPutManifest_RefusesNamesUsedByStorage(t *testing.T) {
 		{"team/app", "latest.contenttype"},
 	} {
 		svc := NewService(mocks.NewMockBlobStorage(t), mocks.NewMockManifestStorage(t), nil)
-		require.ErrorIs(t, putManifest(testContext(), svc, tc[0], tc[1], body), domain.ErrManifestNameReserved, "%v", tc)
+		require.ErrorIs(t, putManifest(testContext(), svc, tc[0], tc[1], manifest.MediaTypeOCIImageIndex, body), domain.ErrManifestNameReserved, "%v", tc)
 	}
 }
 
@@ -63,14 +63,14 @@ func TestPutManifest_ChecksEachReferenceOnce(t *testing.T) {
 	blobs.EXPECT().BlobOwnedByRepository("team/a", childDigest).Return(true, nil).Once()
 	blobs.EXPECT().GetBlobPath(childDigest).Return("/blob", nil).Once()
 	svc := NewService(blobs, manifests, nil)
-	require.NoError(t, putManifest(testContext(), svc, "team/a", "index", `{"schemaVersion":2,"manifests":[`+repeated+`]}`))
-	require.NoError(t, putManifest(testContext(), svc, "team/a", "image", `{"schemaVersion":2,"layers":[`+repeated+`]}`))
+	require.NoError(t, putManifest(testContext(), svc, "team/a", "index", manifest.MediaTypeOCIImageIndex, `{"schemaVersion":2,"manifests":[`+repeated+`]}`))
+	require.NoError(t, putManifest(testContext(), svc, "team/a", "image", manifest.MediaTypeOCIManifest, `{"schemaVersion":2,"layers":[`+repeated+`]}`))
 }
 
 func TestPutManifest_StopsWhenRequestIsCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(testContext())
 	cancel()
 	svc := NewService(mocks.NewMockBlobStorage(t), mocks.NewMockManifestStorage(t), nil)
-	err := putManifest(ctx, svc, "team/a", "x", `{"schemaVersion":2,"manifests":[{"digest":"`+childDigest+`"}]}`)
+	err := putManifest(ctx, svc, "team/a", "x", manifest.MediaTypeOCIImageIndex, `{"schemaVersion":2,"manifests":[{"digest":"`+childDigest+`"}]}`)
 	require.ErrorIs(t, err, context.Canceled)
 }
