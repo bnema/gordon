@@ -20,7 +20,13 @@ func TestBuildProxyConfig_RequestShares(t *testing.T) {
 		wantErr              string
 	}{
 		{name: "defaults", global: -1, client: -1, host: -1, wantClient: 500, wantHost: 8000},
-		{name: "shares of a set total", global: 200, client: -1, host: -1, wantClient: 10, wantHost: 160},
+		{name: "shares of a set total", global: 2000, client: -1, host: -1, wantClient: 100, wantHost: 1600},
+		{name: "client share is at least 50", global: 100, client: -1, host: -1, wantClient: 50, wantHost: 80},
+		{name: "client share stays within the host share", global: 20, client: -1, host: -1, wantClient: 16, wantHost: 16},
+		{name: "client share stays within an explicit host share", global: -1, client: -1, host: 10, wantClient: 10, wantHost: 10},
+		{name: "client share stays within the total", global: 20, client: -1, host: 0, wantClient: 20},
+		{name: "a host share above the total does not raise the client share", global: 20, client: -1, host: 500, wantClient: 20, wantHost: 500},
+		{name: "explicit client share above the others", global: 20, client: 70, host: -1, wantClient: 70, wantHost: 16},
 		{name: "a computed share is at least one", global: 1, client: -1, host: -1, wantClient: 1, wantHost: 1},
 		{name: "no limit", global: -1},
 		{name: "explicit", global: -1, client: 7, host: 20000, wantClient: 7, wantHost: 20000},

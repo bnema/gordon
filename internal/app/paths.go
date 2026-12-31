@@ -131,13 +131,16 @@ func checkUnexpandedDir(key, configured, expanded string) error {
 	if !startsAtHome(configured) {
 		return nil
 	}
+	// A working directory that cannot be read, such as another user's private
+	// one, holds no data this process could use.
 	literal, err := filepath.Abs(configured)
-	if err != nil {
-		return fmt.Errorf("check %s: %w", key, err)
+	if err == nil {
+		_, err = os.Lstat(literal)
 	}
-	if _, err := os.Lstat(literal); errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 		return nil
-	} else if err != nil {
+	}
+	if err != nil {
 		return fmt.Errorf("check %s: %w", key, err)
 	}
 	return fmt.Errorf("%s %q means %s, but data exists in %s: move it there, or set %s to that absolute path",

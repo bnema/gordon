@@ -22,7 +22,7 @@ registry_allowed_ips = []                    # IPs or CIDR ranges allowed to acc
 proxy_allowed_ips = []                       # IPs or CIDR ranges allowed to reach apps over HTTP and HTTPS (empty = allow all)
 registry_listen_address = ""                 # Bind address for registry (empty = all interfaces, "127.0.0.1" = loopback only)
 max_concurrent_connections = 10000           # Concurrent proxy requests of all hosts (0 = no limit)
-max_concurrent_requests_per_client = -1      # Per client address (-1 = 5% of the total, 0 = no limit)
+max_concurrent_requests_per_client = -1      # Per client address (-1 = 5% of the total, at least 50, 0 = no limit)
 max_concurrent_requests_per_host = -1        # Per host (-1 = 80% of the total, 0 = no limit)
 
 [server.http]                                # Registry HTTP server timeouts (Go durations)
@@ -285,7 +285,7 @@ keep_last = 3                                # Keep N newest tags per repository
 | `server.proxy_allowed_ips` | `[]` | IPs or CIDR ranges allowed to reach apps over HTTP and HTTPS (empty = allow all) |
 | `server.registry_listen_address` | `""` | Bind address for registry (empty = all interfaces) |
 | `server.max_concurrent_connections` | `10000` | Concurrent proxy requests of all hosts (`0` = no limit) |
-| `server.max_concurrent_requests_per_client` | `-1` | Per client address (`-1` = 5% of the total, `0` = no limit). See [Request Limits](./server.md#request-limits) |
+| `server.max_concurrent_requests_per_client` | `-1` | Per client address (`-1` = 5% of the total, at least 50, `0` = no limit). See [Request Limits](./server.md#request-limits) |
 | `server.max_concurrent_requests_per_host` | `-1` | Per host (`-1` = 80% of the total, `0` = no limit) |
 | `server.http.read_header_timeout` | `"10s"` | Registry servers: max time to read request headers (env `GORDON_SERVER_HTTP_READ_HEADER_TIMEOUT`) |
 | `server.http.read_timeout` | `"5m"` | Registry servers: max time to read a whole request (env `GORDON_SERVER_HTTP_READ_TIMEOUT`) |
