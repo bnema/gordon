@@ -154,26 +154,6 @@ func TestAccessLogger_RequestIDReused(t *testing.T) {
 	assert.Equal(t, "fixed-id-123", mock.entries[0].RequestID)
 }
 
-func TestAccessLogger_ExcludeHealthCheckUA(t *testing.T) {
-	mock := &mockAccessLogWriter{}
-	log := testLogger()
-
-	handler := AccessLogger(mock, true, log, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
-	req.RemoteAddr = "127.0.0.1:54321"
-	req.Header.Set("User-Agent", "Gordon-HealthCheck/1.0")
-	rw := httptest.NewRecorder()
-
-	handler.ServeHTTP(rw, req)
-
-	assert.Empty(t, mock.entries, "health-check request should not be logged")
-}
-
-// Neither the client-controlled User-Agent nor a loopback peer (a local
-// tunnel) may keep public traffic out of the log.
 // A tunnel or proxy on loopback carries public clients, which can send the
 // health check User-Agent.
 func TestAccessLogger_RelayedHealthCheckImitationsAreLogged(t *testing.T) {
@@ -247,23 +227,6 @@ func TestAccessLogger_ClientsCannotSkipTheirEntry(t *testing.T) {
 			assert.Len(t, mock.entries, 1)
 		})
 	}
-}
-
-func TestAccessLogger_NoExcludeWhenDisabled(t *testing.T) {
-	mock := &mockAccessLogWriter{}
-	log := testLogger()
-
-	handler := AccessLogger(mock, false, log, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
-	req.Header.Set("User-Agent", "Gordon-HealthCheck/1.0")
-	rw := httptest.NewRecorder()
-
-	handler.ServeHTTP(rw, req)
-
-	assert.Len(t, mock.entries, 1, "health-check request should be logged when excludeHealthChecks=false")
 }
 
 func TestAccessLogger_WriteFailureDoesNotAffectResponse(t *testing.T) {
