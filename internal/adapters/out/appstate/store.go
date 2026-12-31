@@ -1398,30 +1398,43 @@ func (s *Store) SaveOperation(ctx context.Context, op domain.AppOperation) error
 	})
 }
 
-// putOperationLocked stores one journal. A new one first sweeps old journals,
-// so request keys chosen by API and CI callers cannot grow the database that
-// all apps share.
+// putOperationLocked stores one journal. A new one, and one that finishes,
+// first sweeps old journals, so request keys chosen by API and CI callers
+// cannot grow the database that all apps share.
 func putOperationLocked(bucket *bolt.Bucket, op domain.AppOperation) error {
 	ops, err := subBucket(bucket, subOps, true)
 	if err != nil {
 		return err
 	}
-	if ops.Get([]byte(op.Op)) == nil {
-		// An unfinished journal is not one of the finished ones being kept.
-		keep := domain.AppOperationRetention
-		if op.Outcome != "" {
-			keep--
+	raw := ops.Get([]byte(op.Op))
+	switch {
+	case raw == nil:
+		if err := sweepOperationsLocked(bucket, ops, op); err != nil {
+			return err
 		}
-		if err := sweepOperationsLocked(bucket, ops, keep); err != nil {
+	case op.Outcome != "" && isUnfinished(raw):
+		// The outcome of work already done is recorded even when an unreadable
+		// record prevents the sweep, which then deletes nothing.
+		err := sweepOperationsLocked(bucket, ops, op)
+		if _, corrupt := errors.AsType[*corruptRecord](err); err != nil && !corrupt {
 			return err
 		}
 	}
 	return putRecord(ops, []byte(op.Op), op)
 }
 
-// sweepOperationsLocked deletes the oldest terminal journals beyond keep. A
-// journal that is unfinished, or that a recovery inhibition names, stays.
-func sweepOperationsLocked(bucket, ops *bolt.Bucket, keep int) error {
+// isUnfinished reports a readable journal without an outcome.
+func isUnfinished(raw []byte) bool {
+	var journal struct {
+		Outcome string `json:"outcome"`
+	}
+	return unmarshal(raw, &journal, "operation") == nil && journal.Outcome == ""
+}
+
+// sweepOperationsLocked deletes the oldest terminal journals, leaving room for
+// writing if it is one. A journal that is unfinished, as writing still is when
+// stored, or that a recovery inhibition names, stays.
+func sweepOperationsLocked(bucket, ops *bolt.Bucket, writing domain.AppOperation) error {
 	var inhibitions []domain.AppRecoveryInhibition
 	if _, err := getRecord(bucket, keyInhibitions, &inhibitions, "recovery inhibitions"); err != nil {
 		return err
@@ -1429,6 +1442,10 @@ func sweepOperationsLocked(bucket, ops *bolt.Bucket, keep int) error {
 	inUse := make(map[string]struct{}, len(inhibitions))
 	for _, inhibition := range inhibitions {
 		inUse[inhibition.Operation] = struct{}{}
+	}
+	keep := domain.AppOperationRetention
+	if _, ok := inUse[writing.Op]; !ok && writing.Outcome != "" {
+		keep--
 	}
 	type entry struct {
 		key       string
