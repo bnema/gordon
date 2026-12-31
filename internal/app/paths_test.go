@@ -184,6 +184,25 @@ enabled = true
 storage_dir = "~/.gordon/backups"
 `
 
+// A command run from another user's private directory cannot look there.
+func TestApplyDataDir_InaccessibleWorkingDirectory(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can access every directory")
+	}
+	t.Setenv("HOME", t.TempDir())
+	parent := filepath.Join(t.TempDir(), "private")
+	cwd := filepath.Join(parent, "cwd")
+	require.NoError(t, os.MkdirAll(cwd, 0o700))
+	t.Chdir(cwd)
+	require.NoError(t, os.Chmod(parent, 0))
+	t.Cleanup(func() { require.NoError(t, os.Chmod(parent, 0o700)) })
+
+	v := viper.New()
+	v.Set("server.data_dir", "~/.gordon")
+	_, err := ApplyDataDir(v)
+	require.NoError(t, err)
+}
+
 func TestInitConfig_TildePathsSurviveARestart(t *testing.T) {
 	path, home, cwd := writeHomeConfig(t, tildeStateConfig)
 	log := zerowrap.Default()
