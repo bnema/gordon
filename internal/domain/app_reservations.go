@@ -135,19 +135,14 @@ func ActiveReservations(active AppActive) []AppListenerReservation {
 // records shared networks only once the whole app converged, so a partly
 // deployed app publishes names that ActiveReservations does not see.
 func RunningNameReservations(active AppActive, service string, revision AppSpec) []AppListenerReservation {
-	services := map[string]struct{}{}
-	for name := range active.Services {
-		services[name] = struct{}{}
-	}
-	for _, svc := range revision.Services {
-		services[svc.Name] = struct{}{}
-	}
 	var reservations []AppListenerReservation
 	for _, membership := range AppServiceSharedNetworks(revision, service) {
 		for _, name := range SharedNetworkNames(active.App, service, membership) {
 			reservations = append(reservations, nameReservation(reservationProtoDNS, active.App, membership.Network, name, service))
 		}
-		for name := range services {
+		// Short names of running services only: the revision may still
+		// declare removed ones, and the desired spec claims the others.
+		for name := range active.Services {
 			reservations = append(reservations, nameReservation(reservationProtoDNSPrivate, active.App, membership.Network, name, name))
 		}
 	}
