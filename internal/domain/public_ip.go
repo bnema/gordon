@@ -1,4 +1,4 @@
-package oidc
+package domain
 
 import (
 	"net"
@@ -29,12 +29,12 @@ var (
 	sixToFourPrefix = netip.MustParsePrefix("2002::/16")
 )
 
-// isPublicIP reports whether ip is a globally routable unicast address. It
+// IsPublicIP reports whether ip is a globally routable unicast address. It
 // rejects loopback, link-local (incl. 169.254.169.254), RFC 1918, 100.64/10,
 // ULA, unspecified, multicast, other reserved ranges, Teredo and local-use
 // NAT64. Well-known NAT64, SIIT and 6to4 addresses are judged by the IPv4
 // address they embed.
-func isPublicIP(ip net.IP) bool {
+func IsPublicIP(ip net.IP) bool {
 	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
 		return false
