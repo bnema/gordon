@@ -407,6 +407,66 @@ func (_c *MockConfigService_Load_Call) RunAndReturn(run func(ctx context.Context
 	return _c
 }
 
+// LookupExternalRoute provides a mock function for the type MockConfigService
+func (_mock *MockConfigService) LookupExternalRoute(host string) (string, bool) {
+	ret := _mock.Called(host)
+
+	if len(ret) == 0 {
+		panic("no return value specified for LookupExternalRoute")
+	}
+
+	var r0 string
+	var r1 bool
+	if returnFunc, ok := ret.Get(0).(func(string) (string, bool)); ok {
+		return returnFunc(host)
+	}
+	if returnFunc, ok := ret.Get(0).(func(string) string); ok {
+		r0 = returnFunc(host)
+	} else {
+		r0 = ret.Get(0).(string)
+	}
+	if returnFunc, ok := ret.Get(1).(func(string) bool); ok {
+		r1 = returnFunc(host)
+	} else {
+		r1 = ret.Get(1).(bool)
+	}
+	return r0, r1
+}
+
+// MockConfigService_LookupExternalRoute_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'LookupExternalRoute'
+type MockConfigService_LookupExternalRoute_Call struct {
+	*mock.Call
+}
+
+// LookupExternalRoute is a helper method to define mock.On call
+//   - host string
+func (_e *MockConfigService_Expecter) LookupExternalRoute(host any) *MockConfigService_LookupExternalRoute_Call {
+	return &MockConfigService_LookupExternalRoute_Call{Call: _e.mock.On("LookupExternalRoute", host)}
+}
+
+func (_c *MockConfigService_LookupExternalRoute_Call) Run(run func(host string)) *MockConfigService_LookupExternalRoute_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 string
+		if args[0] != nil {
+			arg0 = args[0].(string)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *MockConfigService_LookupExternalRoute_Call) Return(s string, b bool) *MockConfigService_LookupExternalRoute_Call {
+	_c.Call.Return(s, b)
+	return _c
+}
+
+func (_c *MockConfigService_LookupExternalRoute_Call) RunAndReturn(run func(host string) (string, bool)) *MockConfigService_LookupExternalRoute_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // Reload provides a mock function for the type MockConfigService
 func (_mock *MockConfigService) Reload(ctx context.Context) error {
 	ret := _mock.Called(ctx)

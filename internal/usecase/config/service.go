@@ -251,6 +251,14 @@ func (s *Service) GetVolumeConfig() (autoCreate bool, prefix string, preserve bo
 	return s.config.VolumeAutoCreate, s.config.VolumePrefix, s.config.VolumePreserve
 }
 
+// LookupExternalRoute returns the target of one external route.
+func (s *Service) LookupExternalRoute(host string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	target, ok := s.config.ExternalRoutes[host]
+	return target, ok
+}
+
 // GetExternalRoutes returns all configured external routes.
 func (s *Service) GetExternalRoutes() map[string]string {
 	s.mu.RLock()

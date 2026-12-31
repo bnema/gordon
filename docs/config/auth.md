@@ -67,9 +67,14 @@ docker login -u ci-bot -p <token> registry.mydomain.com
 Store a token for remote CLI access:
 
 ```bash
-gordon auth login --token <token>
+# Paste the token, press Enter, then Ctrl-D
+mkdir -p ~/.config/gordon
+install -m 600 /dev/null ~/.config/gordon/token
+cat > ~/.config/gordon/token
+
+gordon auth login --token-file ~/.config/gordon/token
 # or
-gordon remotes set-token prod <token>
+gordon remotes set-token prod --token-file ~/.config/gordon/token
 ```
 
 ## Token Scopes

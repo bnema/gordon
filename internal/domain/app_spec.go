@@ -472,10 +472,22 @@ func (s AppSpec) validateFull() error {
 	if err := checkVolumeOwnership(s); err != nil {
 		return err
 	}
+	return s.validateNetworks()
+}
+
+// validateNetworks checks every shared-network declaration. An app declares
+// one block per network: memberships and diffs are keyed by network name.
+func (s AppSpec) validateNetworks() error {
+	seen := map[string]struct{}{}
 	for i := range s.Networks {
 		if err := s.Networks[i].validate(s); err != nil {
 			return err
 		}
+		name := s.Networks[i].Network
+		if _, ok := seen[name]; ok {
+			return fmt.Errorf("%w: shared network %q is declared more than once", ErrInvalidAppSpec, name)
+		}
+		seen[name] = struct{}{}
 	}
 	return nil
 }
@@ -1082,10 +1094,31 @@ func (n AppSharedNetwork) validate(s AppSpec) error {
 			return fmt.Errorf("%w: shared network %q references unknown service %q", ErrInvalidAppSpec, n.Network, name)
 		}
 	}
+	return n.validateAliases(s)
+}
+
+// validateAliases checks the declared aliases of one membership.
+func (n AppSharedNetwork) validateAliases(s AppSpec) error {
+	if len(n.Aliases) > 0 && len(n.Services) > 1 {
+		return fmt.Errorf("%w: shared network %q aliases need a membership with one service, got %d", ErrInvalidAppSpec, n.Network, len(n.Services))
+	}
+	seen := map[string]struct{}{}
 	for _, alias := range n.Aliases {
 		if !dnsLabelPattern.MatchString(alias) {
 			return fmt.Errorf("%w: shared network %q alias %q must be a DNS label", ErrInvalidAppSpec, n.Network, alias)
 		}
+		if strings.Contains(alias, "--") {
+			return fmt.Errorf("%w: shared network %q alias %q must not contain -- (reserved for generated names)", ErrInvalidAppSpec, n.Network, alias)
+		}
+		if slices.ContainsFunc(s.Services, func(svc AppService) bool {
+			return svc.Name == alias && !slices.Contains(n.Services, svc.Name)
+		}) {
+			return fmt.Errorf("%w: shared network %q alias %q is the name of another service", ErrInvalidAppSpec, n.Network, alias)
+		}
+		if _, ok := seen[alias]; ok {
+			return fmt.Errorf("%w: shared network %q duplicate alias %q", ErrInvalidAppSpec, n.Network, alias)
+		}
+		seen[alias] = struct{}{}
 	}
 	return nil
 }

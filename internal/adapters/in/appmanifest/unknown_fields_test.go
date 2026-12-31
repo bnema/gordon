@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -35,6 +36,43 @@ func TestParseUnknownFieldsCostLittleMemory(t *testing.T) {
 			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20))
 		})
 	}
+}
+
+// A deep key below a free-form value must not cost memory that grows with the
+// square of its depth.
+func TestParseDeepSecretKeyCostsLittleMemory(t *testing.T) {
+	manifest := []byte("name=\"a\"\n[services.web]\nimage=\"i:1\"\nsecrets.K" + strings.Repeat(".a", 50_000) + "=1")
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, _, err := Parse(manifest, "")
+	runtime.ReadMemStats(&after)
+	require.ErrorIs(t, err, domain.ErrInvalidAppSpec)
+	require.ErrorContains(t, err, `secret "K": unknown key "a"`)
+	require.Less(t, len(err.Error()), 4<<10)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(256<<20))
+}
+
+// A field name is accepted only where the decoder also reads it.
+func TestParseFieldNameCase(t *testing.T) {
+	const head = "name=\"a\"\n[services.web]\nimage=\"i:1\"\n"
+	spec, _, err := Parse([]byte(head+"STOP_GRACE=\"5s\""), "")
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Second, spec.Services[0].StopGrace)
+
+	_, _, err = Parse([]byte(head+"\"ſtop_grace\"=\"5s\""), "")
+	require.ErrorIs(t, err, domain.ErrInvalidAppSpec)
+	require.ErrorContains(t, err, "unknown TOML fields or tables: services.web.ſtop_grace")
+}
+
+// One table where a list of tables is declared is checked too.
+func TestParseUnknownFieldInSingleTableList(t *testing.T) {
+	const head = "name=\"a\"\n[services.web]\nimage=\"i:1\"\n[services.web.http]\nhost=\"h.example.com\"\nport=80\n"
+	_, _, err := Parse([]byte(head), "")
+	require.NoError(t, err)
+
+	_, _, err = Parse([]byte(head+"bogus=1"), "")
+	require.ErrorIs(t, err, domain.ErrInvalidAppSpec)
+	require.ErrorContains(t, err, "unknown TOML fields or tables: services.web.http.bogus")
 }
 
 func TestCheckUnknownFields(t *testing.T) {

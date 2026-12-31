@@ -36,11 +36,30 @@ protocol = "smart_tcp"
 | `legacy_registry_domains` | []string | `[]` | Additional Gordon registry hosts treated as aliases during staged migration. See [Upgrading: Staged Registry Host Rename](../upgrading.md#staged-registry-host-rename). |
 | `data_dir` | string | `~/.gordon` | Directory for registry data, logs, and state |
 | `max_proxy_body_size` | string | `"512MB"` | Maximum request body size for proxied requests |
+| `max_concurrent_connections` | int | `10000` | Concurrent requests (not connections) of the public proxy, shared by all hosts. `-1` = default, `0` = no limit |
+| `max_concurrent_requests_per_client` | int | `-1` | Share of one client address. `-1` = 5% of the total (500), `0` = no limit. See [Request Limits](#request-limits) |
+| `max_concurrent_requests_per_host` | int | `-1` | Share of one host. `-1` = 80% of the total (8000), `0` = no limit. See [Request Limits](#request-limits) |
 | `max_blob_chunk_size` | string | `"95MB"` | Maximum request body size for a single registry blob upload chunk |
 | `max_blob_size` | string | `"1GB"` | Maximum cumulative size for one registry blob/layer upload |
 | `registry_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to access the registry (empty = allow all) |
 | `proxy_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to reach apps over HTTP and HTTPS (empty = allow all) |
 | `registry_listen_address` | string | `""` | Bind address for registry (empty = all interfaces) |
+
+### Request Limits
+
+The limits cover app, external-route, CI and registry hosts, over HTTP and HTTPS. A request counts until its response ends, so each open event stream or WebSocket holds one slot.
+
+| Limit reached | Answer |
+|---------------|--------|
+| Client share | `429 Too Many Requests` with `Retry-After` |
+| Host share | `503 Service Unavailable` with `Retry-After` |
+| Total | `503 Service Unavailable` |
+
+- A computed share is at least 1. With a total of `0` there are no default shares, but positive values still apply.
+- The client address follows [`api.rate_limit.trusted_proxies`](./rate-limiting.md#trusted_proxies). IPv6 clients are counted per `/64`.
+- Loopback, private and trusted proxy addresses have no client limit.
+- Without `trusted_proxies`, all users behind one CDN address share one client limit.
+- All hosts that Gordon does not serve share one host limit.
 
 Public application traffic is configured under `[entrypoints]`. The standard edge listener is a `smart_tcp` socket:
 
@@ -250,7 +269,17 @@ The `data_dir` setting controls where Gordon stores data:
 data_dir = "~/.gordon"  # Default for user installations
 ```
 
-The value must be an absolute path or start with `~/`, which is the home directory of the account that runs the command. Gordon refuses any other relative path.
+The value must be `~`, start with `~/`, or be an absolute path. Gordon refuses any other relative path.
+
+Gordon refuses to start if `data_dir` starts with `~` and the current directory holds that path literally, for example `./~/.gordon`. Move the data to the home directory, or set the absolute path of the literal directory.
+
+### Paths
+
+Every filesystem path in `gordon.toml` accepts `~` and `~/...`, which is the home directory of the account that runs Gordon. Other relative paths are resolved against the current directory, except `data_dir`, which refuses them.
+
+### Config File Lookup
+
+Without `--config`, Gordon reads the first `gordon.toml` found in `/etc/gordon` and `~/.config/gordon`. It never reads the current directory. If neither location holds a config file and `./gordon.toml` exists, Gordon stops with an error. Pass `--config` to use that file.
 
 ### Directory Structure
 
@@ -348,7 +377,7 @@ max_blob_size = "1GB"  # Default
 
 ## Registry IP Allowlist
 
-The `registry_allowed_ips` setting restricts registry access to specific IPs or IP ranges. Accepts both CIDR notation (`100.64.0.0/10`) and individual IPs (`203.0.113.50`). When set, only requests from listed addresses (plus localhost) can reach registry and auth endpoints. An empty list allows all traffic (default).
+The `registry_allowed_ips` setting restricts registry access to specific IPs or IP ranges. Accepts both CIDR notation (`100.64.0.0/10`) and individual IPs (`203.0.113.50`). When set, only requests from listed addresses can reach registry and auth endpoints, apart from the localhost exception below. An empty list allows all traffic (default).
 
 ```toml
 [server]
@@ -361,7 +390,7 @@ registry_allowed_ips = [
 **Behavior:**
 - Single IPs are automatically converted to `/32` (IPv4) or `/128` (IPv6)
 - Denied requests receive `403 Forbidden`
-- Localhost (`127.0.0.0/8`, `::1`) is always allowed so Gordon can pull from its own registry
+- Localhost (`127.0.0.0/8`, `::1`) is allowed on the registry port, so Gordon can pull from its own registry. Over the public HTTP and HTTPS entrypoints it is not: a local tunnel or proxy must be listed in `api.rate_limit.trusted_proxies`, so the forwarded client is checked, or its address added to `registry_allowed_ips`
 - Respects `trusted_proxies` for accurate client IP extraction behind reverse proxies
 - Applied before rate limiting and authentication
 - Changes require a Gordon server restart; not picked up by config hot-reload

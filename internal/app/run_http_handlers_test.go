@@ -16,6 +16,7 @@ import (
 
 	"bnema.dev/zerowrap"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	adminhttp "github.com/bnema/gordon/internal/adapters/in/http/admin"
@@ -31,7 +32,7 @@ import (
 func newNotFoundProxyService(t *testing.T) *proxyusecase.Service {
 	t.Helper()
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{}).Maybe()
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false).Maybe()
 	return proxyusecase.NewService(configSvc, proxyusecase.Config{})
 }
 
@@ -285,15 +286,16 @@ func (s stubAppTargets) LookupRoute(host string) (domain.AppBackend, time.Time, 
 
 func (s stubAppTargets) Changed() <-chan struct{} { return nil }
 
-// countingAppTargets records every app host lookup.
+// countingAppTargets records every target resolution. Only a resolution asks
+// for Changed: the host share also looks hosts up, on every request.
 type countingAppTargets struct {
 	stubAppTargets
 	lookups *atomic.Int32
 }
 
-func (c countingAppTargets) LookupRoute(host string) (domain.AppBackend, time.Time, bool) {
+func (c countingAppTargets) Changed() <-chan struct{} {
 	c.lookups.Add(1)
-	return c.stubAppTargets.LookupRoute(host)
+	return c.stubAppTargets.Changed()
 }
 
 func TestCreateHTTPHandlers_HTTPSProxyAllowlist(t *testing.T) {
@@ -335,7 +337,8 @@ func TestCreateHTTPHandlers_HTTPSProxyAllowlist(t *testing.T) {
 			require.True(t, ok)
 
 			configSvc := inmocks.NewMockConfigService(t)
-			configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{"external.example.com": "192.0.2.1:80"}).Maybe()
+			configSvc.EXPECT().LookupExternalRoute("external.example.com").Return("192.0.2.1:80", true).Maybe()
+			configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false).Maybe()
 			proxySvc := proxyusecase.NewService(configSvc, proxyusecase.Config{})
 			proxySvc.WithAppTargets(countingAppTargets{
 				stubAppTargets: stubAppTargets{"app.example.com": {Host: "127.0.0.1", Port: backendAddr.Port, ContainerPort: 8080, ContainerID: "c-app"}},
@@ -403,7 +406,7 @@ func TestCreateHTTPHandlers_RedirectUsesSelectedEntrypointPorts(t *testing.T) {
 		traffic.DefaultEdgeEntryPointName: {Address: ":9443", Protocol: domain.EntryPointProtocolSmartTCP},
 	}
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{}).Maybe()
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false).Maybe()
 	proxySvc := proxyusecase.NewService(configSvc, proxyusecase.Config{})
 	// app.example.com serves from the ACTIVE-derived index in this test.
 	proxySvc.WithAppTargets(stubAppTargets(map[string]domain.AppBackend{

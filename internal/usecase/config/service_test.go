@@ -203,6 +203,12 @@ func TestService_GetExternalRoutes(t *testing.T) {
 	assert.Len(t, routes, 2)
 	assert.Equal(t, "localhost:5000", routes["reg.example.com"])
 	assert.Equal(t, "127.0.0.1:6379", routes["cache.example.com"])
+
+	target, ok := svc.LookupExternalRoute("reg.example.com")
+	assert.True(t, ok)
+	assert.Equal(t, "localhost:5000", target)
+	_, ok = svc.LookupExternalRoute("other.example.com")
+	assert.False(t, ok)
 }
 
 func TestService_GetExternalRoutes_Empty(t *testing.T) {

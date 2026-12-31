@@ -6,10 +6,12 @@ Gordon management commands use the authenticated daemon API. The default local t
 
 Store the server URL and credentials with Gordon's remote configuration commands. Avoid placing tokens directly in shell history, scripts, or repository files.
 
+The examples read the token from the `GORDON_TOKEN` environment variable. To read it from a mode 0600 file instead, pass `--token-file <path>`.
+
 Verify connectivity:
 
 ```bash
-gordon daemon status --remote https://gordon.example.com --token "$GORDON_TOKEN"
+gordon daemon status --remote https://gordon.example.com
 ```
 
 ## App management
@@ -17,11 +19,11 @@ gordon daemon status --remote https://gordon.example.com --token "$GORDON_TOKEN"
 The app name is the canonical workload identity. Domains are routing addresses declared by the manifest.
 
 ```bash
-gordon apps apply --file app.toml --remote https://gordon.example.com --token "$GORDON_TOKEN"
-gordon apps list --remote https://gordon.example.com --token "$GORDON_TOKEN"
-gordon apps show APP --remote https://gordon.example.com --token "$GORDON_TOKEN"
-gordon apps deploy APP --remote https://gordon.example.com --token "$GORDON_TOKEN"
-gordon apps logs APP --service SERVICE --remote https://gordon.example.com --token "$GORDON_TOKEN"
+gordon apps apply --file app.toml --remote https://gordon.example.com
+gordon apps list --remote https://gordon.example.com
+gordon apps show APP --remote https://gordon.example.com
+gordon apps deploy APP --remote https://gordon.example.com
+gordon apps logs APP --service SERVICE --remote https://gordon.example.com
 ```
 
 Lifecycle commands use the same transport:
@@ -49,8 +51,8 @@ gordon backups volume status
 `gordon daemon logs` streams daemon process logs. Workload logs use the app command:
 
 ```bash
-gordon daemon logs --remote https://gordon.example.com --token "$GORDON_TOKEN"
-gordon apps logs APP --service SERVICE --remote https://gordon.example.com --token "$GORDON_TOKEN"
+gordon daemon logs --remote https://gordon.example.com
+gordon apps logs APP --service SERVICE --remote https://gordon.example.com
 ```
 
 ## Security

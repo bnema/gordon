@@ -25,6 +25,7 @@ type unchangedSeed struct {
 	limits      deployment.ResourceLimits
 	policy      *domain.AppContainerPolicy
 	strict      bool
+	networks    []domain.AppSharedNetwork
 	// mutateDesired alters the desired service after the ACTIVE one is seeded.
 	mutateDesired func(*domain.AppService)
 }
@@ -42,8 +43,9 @@ func seedUnchangedApp(t *testing.T, ctx context.Context, store *appstate.Store, 
 	spec.Readiness = domain.AppReadiness{Type: domain.AppReadinessHTTP, Path: "/healthz", Timeout: time.Second}
 	activeRev := testRevision("blog", spec)
 	activeRev.Revision = "rev-0"
+	activeRev.Spec.Networks = seed.networks
 	require.NoError(t, store.SaveIntent(ctx, domain.AppStopIntent{App: "blog"}))
-	require.NoError(t, store.SaveActive(ctx, domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
+	require.NoError(t, store.SaveActive(ctx, domain.AppActive{App: "blog", Networks: seed.networks, Services: map[string]domain.AppEffectiveService{
 		"web": {
 			Container: "c-old", EffectiveRevision: "rev-0", Image: spec.Image, ActivatedBy: "op-created",
 			Digest: restartTestDigest, Spec: activeRev.Spec.Services[0], BackendBinds: seed.binds, Policy: seed.policy,
@@ -52,6 +54,7 @@ func seedUnchangedApp(t *testing.T, ctx context.Context, store *appstate.Store, 
 	require.NoError(t, store.SaveOwnership(ctx, domain.AppOwnership{App: "blog", ID: "app-blog"}))
 	seedRevision(t, ctx, store, "intent-0", "", activeRev)
 	desired := testRevision("blog", spec)
+	desired.Spec.Networks = seed.networks
 	if seed.desiredEnv != nil {
 		desired.Spec.Env = seed.desiredEnv
 	}
@@ -407,4 +410,64 @@ func TestDeploy_KeepsContainerWithCurrentPolicy(t *testing.T) {
 	result, err := svc.Deploy(ctx, deployment.DeployInput{App: "blog", Op: "op-same"})
 	require.NoError(t, err)
 	assert.Equal(t, deployment.ServiceResultUnchanged, result.Services["web"].Result)
+}
+
+// Container names are fixed at creation, so a container older than the
+// app-qualified names is replaced once it is on a shared network.
+func TestDeploy_AppliesSharedNetworkNames(t *testing.T) {
+	backend := []domain.AppSharedNetwork{{Network: "backend", Services: []string{"web"}}}
+	for name, tc := range map[string]struct {
+		networks []domain.AppSharedNetwork
+		hostname string
+		replaced bool
+	}{
+		"bare hostname on a shared network":      {networks: backend, hostname: "web", replaced: true},
+		"qualified hostname on a shared network": {networks: backend, hostname: "blog--web"},
+		"bare hostname without shared network":   {hostname: "web"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc, runtime, _, ctx, _ := unchangedDeployService(t, unchangedSeed{
+				binds: map[int]int{8080: 18080}, networks: tc.networks,
+			})
+			runtime.EXPECT().InspectContainer(mock.Anything, "c-old").
+				Return(&domain.Container{ID: "c-old", Status: "running", Hostname: tc.hostname}, nil)
+			want := deployment.ServiceResultUnchanged
+			if tc.replaced {
+				want = "deployed"
+				shared := domain.AppSharedNetworkName("gordon", "backend")
+				expectReplacement(runtime)
+				runtime.EXPECT().CreateNetwork(mock.Anything, shared, mock.Anything).Return(nil).Once()
+				runtime.EXPECT().ConnectContainerToNetwork(mock.Anything, "c-new", shared, []string{"blog--web"}).Return(nil).Once()
+			}
+
+			result, err := svc.Deploy(ctx, deployment.DeployInput{App: "blog", Op: "op-names"})
+			require.NoError(t, err)
+			assert.Equal(t, want, result.Services["web"].Result)
+		})
+	}
+}
+
+// A volume path stored by an older version must be refused before the serving
+// container is stopped, not when its replacement is created.
+func TestDeploy_RefusesStoredUnsafeVolumePathBeforeStopping(t *testing.T) {
+	svc, runtime, _, ctx, _ := unchangedDeployService(t, unchangedSeed{
+		binds: map[int]int{8080: 18080},
+		mutateDesired: func(s *domain.AppService) {
+			s.Volumes = []domain.AppVolume{{Name: "data", Path: "/data:ro"}}
+		},
+	})
+	// Allowed so that a missing preflight shows up as a stopped container.
+	runtime.EXPECT().VolumeExists(mock.Anything, mock.Anything).Return(false, nil).Maybe()
+	runtime.EXPECT().ListNetworks(mock.Anything).Return([]*domain.NetworkInfo{}, nil).Maybe()
+	runtime.EXPECT().CreateNetwork(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	runtime.EXPECT().CreateVolume(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	runtime.EXPECT().StopContainer(mock.Anything, "c-old", mock.Anything).Return(nil).Maybe()
+	runtime.EXPECT().RemoveContainer(mock.Anything, "c-old", false).Return(nil).Maybe()
+
+	_, err := svc.Deploy(ctx, deployment.DeployInput{App: "blog", Op: "op-volume"})
+
+	require.ErrorIs(t, err, domain.ErrInvalidAppSpec)
+	assert.ErrorContains(t, err, `service "web" volume path "/data:ro"`)
+	assert.ErrorContains(t, err, "change it in the manifest and apply again")
+	runtime.AssertNotCalled(t, "StopContainer", mock.Anything, mock.Anything, mock.Anything)
 }

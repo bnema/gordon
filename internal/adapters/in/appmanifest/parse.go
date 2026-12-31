@@ -408,7 +408,7 @@ func toDomainSecrets(service string, raw map[string]any) (map[string]string, []s
 	for _, key := range slices.Sorted(maps.Keys(raw)) {
 		name, asFile, err := toDomainSecret(raw[key])
 		if err != nil {
-			return nil, nil, fmt.Errorf("%w: service %q secret %q: %s", domain.ErrInvalidAppSpec, service, key, err)
+			return nil, nil, fmt.Errorf("%w: service %q secret %q: %s", domain.ErrInvalidAppSpec, boundFieldName(service), boundFieldName(key), err)
 		}
 		secrets[key] = name
 		if asFile {
@@ -434,7 +434,7 @@ func toDomainSecret(value any) (string, bool, error) {
 func toDomainSecretTable(table map[string]any) (string, bool, error) {
 	for _, key := range slices.Sorted(maps.Keys(table)) {
 		if key != "name" && key != "as" {
-			return "", false, fmt.Errorf("unknown key %q (allowed: name, as)", key)
+			return "", false, fmt.Errorf("unknown key %q (allowed: name, as)", boundFieldName(key))
 		}
 	}
 	name, ok := table["name"].(string)

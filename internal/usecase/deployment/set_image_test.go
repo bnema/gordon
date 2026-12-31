@@ -93,6 +93,8 @@ func (h *setImageHarness) build() {
 
 func (h *setImageHarness) expectRuntime() {
 	r := h.runtime
+	// Inspect reports the hostname each container was created with.
+	var hostnames sync.Map
 	r.EXPECT().PullImageWithOptions(mock.Anything, mock.Anything).Return(nil).Maybe()
 	r.EXPECT().VerifyImageDigest(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	r.EXPECT().InspectImageVolumes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
@@ -102,13 +104,19 @@ func (h *setImageHarness) expectRuntime() {
 		if h.failCreate != "" && cfg.Labels[domain.LabelAppService] == h.failCreate {
 			return nil, fmt.Errorf("create %s refused", h.failCreate)
 		}
-		return &domain.Container{ID: fmt.Sprintf("c-new-%d", h.seq.Add(1)), Name: "web"}, nil
+		id := fmt.Sprintf("c-new-%d", h.seq.Add(1))
+		hostnames.Store(id, cfg.Hostname)
+		return &domain.Container{ID: id, Name: "web"}, nil
 	}).Maybe()
-	r.EXPECT().ConnectContainerToNetwork(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	r.EXPECT().ConnectContainerToNetwork(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	r.EXPECT().UpdateRestartPolicy(mock.Anything, mock.Anything, domain.RestartPolicyAlways).Return(nil).Maybe()
 	r.EXPECT().StartContainer(mock.Anything, mock.Anything).Return(nil).Maybe()
 	r.EXPECT().InspectContainer(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, id string) (*domain.Container, error) {
-		return &domain.Container{ID: id, Status: "running", StartedAt: executionStartedAt}, nil
+		created := &domain.Container{ID: id, Status: "running", StartedAt: executionStartedAt}
+		if hostname, ok := hostnames.Load(id); ok {
+			created.Hostname, _ = hostname.(string)
+		}
+		return created, nil
 	}).Maybe()
 	r.EXPECT().GetContainerBackendBinds(mock.Anything, mock.Anything, mock.Anything).Return(
 		[]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 18081, Protocol: domain.NetworkProtocolTCP}}, nil).Maybe()

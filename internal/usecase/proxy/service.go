@@ -33,7 +33,10 @@ type Config struct {
 	CIDomain           string
 	MaxBodySize        int64 // Maximum request body size in bytes (0 = no limit)
 	MaxResponseSize    int64 // Maximum response body size in bytes (0 = no limit)
-	MaxConcurrentConns int   // Maximum concurrent proxy connections (0 = no limit)
+	MaxConcurrentConns int   // Maximum concurrent proxy requests (0 = no limit)
+	// Concurrent requests of one client address and one host (0 = no limit).
+	MaxRequestsPerClient int
+	MaxRequestsPerHost   int
 }
 
 // TargetProvider resolves a canonical HTTP host to its app backend.
@@ -151,10 +154,14 @@ func (s *Service) GetTarget(ctx context.Context, domainName string) (target *dom
 	log := zerowrap.FromCtx(ctx)
 
 	// Check cache first (generation-guarded: a resolution built before
-	// the latest invalidation is dropped, never served).
+	// the latest invalidation is dropped, never served). The generation is
+	// read before the routes: a reload during resolution must not leave the
+	// old target cached.
 	s.mu.RLock()
-	if cached, exists := s.targets[domainName]; exists {
-		s.mu.RUnlock()
+	cached, exists := s.targets[domainName]
+	gen := s.gen
+	s.mu.RUnlock()
+	if exists {
 		log.Debug().
 			Str("host", cached.target.Host).
 			Int("port", cached.target.Port).
@@ -162,15 +169,8 @@ func (s *Service) GetTarget(ctx context.Context, domainName string) (target *dom
 			Msg("using cached proxy target")
 		return cached.target, nil
 	}
-	s.mu.RUnlock()
 
-	// Check if this is an external route. The generation is read before the
-	// routes: a reload during resolution must not leave the old target cached.
-	s.mu.RLock()
-	gen := s.gen
-	s.mu.RUnlock()
-	externalRoutes := s.configSvc.GetExternalRoutes()
-	if targetAddr, ok := externalRoutes[domainName]; ok {
+	if targetAddr, ok := s.configSvc.LookupExternalRoute(domainName); ok {
 		return s.resolveExternalRoute(ctx, domainName, targetAddr, gen, log)
 	}
 
@@ -457,8 +457,8 @@ func (s *Service) RefreshTargets(ctx context.Context) error {
 }
 
 // UpdateConfig updates the service configuration.
-// Connection limiting uses an atomic counter checked against config, so
-// changing MaxConcurrentConns takes effect immediately without any race.
+// The proxy adapter reads the request limits on every request, so a change
+// takes effect immediately.
 func (s *Service) UpdateConfig(config Config) {
 	s.mu.Lock()
 	s.config = config
@@ -501,16 +501,15 @@ func (s *Service) IsKnownHost(_ context.Context, host string) bool {
 	if s.IsRegistryDomain(canonicalHost) || s.IsCIDomain(canonicalHost) {
 		return true
 	}
-	if _, ok := s.configSvc.GetExternalRoutes()[canonicalHost]; ok {
-		return true
-	}
 	s.mu.RLock()
 	provider := s.appTargets
 	s.mu.RUnlock()
-	if provider == nil {
-		return false
+	if provider != nil {
+		if _, _, ok := provider.LookupRoute(canonicalHost); ok {
+			return true
+		}
 	}
-	_, _, ok = provider.LookupRoute(canonicalHost)
+	_, ok = s.configSvc.LookupExternalRoute(canonicalHost)
 	return ok
 }
 
@@ -556,6 +555,9 @@ func (s *Service) ProxyConfig() in.ProxyServiceConfig {
 		MaxBodySize:        s.config.MaxBodySize,
 		MaxResponseSize:    s.config.MaxResponseSize,
 		MaxConcurrentConns: s.config.MaxConcurrentConns,
+
+		MaxRequestsPerClient: s.config.MaxRequestsPerClient,
+		MaxRequestsPerHost:   s.config.MaxRequestsPerHost,
 	}
 }
 

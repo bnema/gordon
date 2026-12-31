@@ -103,7 +103,7 @@ gordon images prune --dry-run
 gordon images prune --keep-releases 3
 
 # Authentication
-gordon auth login --remote https://gordon.example.com --token $TOKEN
+gordon auth login --remote prod --token-file ~/.config/gordon/token
 gordon auth status
 gordon auth show-token
 gordon auth logout
@@ -113,7 +113,7 @@ gordon auth token revoke <token-id>
 gordon auth internal
 
 # Remotes
-gordon remotes add prod https://gordon.mydomain.com --token $TOKEN
+gordon remotes add prod https://gordon.mydomain.com --token-file ~/.config/gordon/token
 gordon remotes list
 gordon remotes use prod
 
@@ -128,13 +128,13 @@ gordon volumes prune
 |--------|-------------|
 | `-c, --config` | Path to configuration file |
 | `--remote, -r` | Remote name or URL (e.g., prod, https://gordon.mydomain.com) |
-| `--token` | Authentication token for remote |
+| `--token-file` | Read the remote token from a mode 0600 file |
 | `--insecure` | Skip TLS certificate verification for remote HTTPS endpoints |
 
 ### Remote Targeting
 
 The CLI can target remote Gordon instances using client config, an active remote, `--remote`,
-or `GORDON_REMOTE` environment variable. Use `--remote` and `--token` as global overrides
+or `GORDON_REMOTE` environment variable. Use `--remote` and `--token-file` as global overrides
 when you want to bypass your saved configuration.
 
 When no explicit remote is selected and no active remote is configured, Gordon can
@@ -151,15 +151,16 @@ gordon images push myapp --build
 **Important:** The remote URL must be the `gordon_domain` configured on the remote Gordon instance. This is the domain that serves both the container registry and the Admin API.
 
 Use `--insecure` when the remote endpoint uses a self-signed or otherwise untrusted TLS certificate.
-You can make this persistent with `insecure_tls = true` in `[client]` of `~/.config/gordon/gordon.toml`
-or in a specific entry in `~/.config/gordon/remotes.toml`.
+You can also set `GORDON_INSECURE=true`, or make it persistent with `insecure_tls = true` in the entry of the
+remote in `~/.config/gordon/remotes.toml`.
 
 ```bash
-# Using flags (use the gordon_domain from remote Gordon config)
-gordon daemon status --remote https://gordon.example.com --token $TOKEN
+# Using flags (use the gordon_domain from remote Gordon config).
+# The token file must have mode 0600, see `gordon auth login`.
+gordon daemon status --remote https://gordon.example.com --token-file ~/.config/gordon/token
 
 # Against self-signed/private CA endpoint
-gordon --remote https://gordon.example.com --token $TOKEN --insecure daemon status
+gordon --remote https://gordon.example.com --token-file ~/.config/gordon/token --insecure daemon status
 
 # Using environment variables
 export GORDON_REMOTE=https://gordon.example.com

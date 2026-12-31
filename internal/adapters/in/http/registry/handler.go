@@ -14,6 +14,7 @@ import (
 	"bnema.dev/zerowrap"
 
 	"github.com/bnema/gordon/internal/adapters/dto"
+	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	"github.com/bnema/gordon/internal/adapters/in/http/registry/route"
 	"github.com/bnema/gordon/internal/boundaries/in"
 	"github.com/bnema/gordon/internal/domain"
@@ -104,8 +105,8 @@ func (h *Handler) handleRegistryRoutes(w http.ResponseWriter, r *http.Request) {
 		zerowrap.FieldLayer:   "adapter",
 		zerowrap.FieldAdapter: "http",
 		zerowrap.FieldHandler: "registry",
-		zerowrap.FieldMethod:  r.Method,
-		zerowrap.FieldPath:    r.URL.Path,
+		zerowrap.FieldMethod:  httphelper.LogMethod(r.Method),
+		zerowrap.FieldPath:    httphelper.LogValue(r.URL.Path),
 	})
 	r = r.WithContext(ctx)
 
@@ -220,11 +221,11 @@ func (h *Handler) handleGetManifest(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	reference := r.PathValue("reference")
 
-	log.Debug().Str("name", name).Str("reference", reference).Msg("GET manifest")
+	log.Debug().Str("name", httphelper.LogValue(name)).Str("reference", httphelper.LogValue(reference)).Msg("GET manifest")
 
 	manifestData, err := h.registrySvc.GetManifest(ctx, name, reference)
 	if err != nil {
-		log.Warn().Err(err).Str("name", name).Str("reference", reference).Msg("manifest not found")
+		log.Warn().Err(httphelper.LogError(err)).Str("name", httphelper.LogValue(name)).Str("reference", httphelper.LogValue(reference)).Msg("manifest not found")
 		h.sendRegistryError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest not found")
 		return
 	}
@@ -245,10 +246,10 @@ func (h *Handler) handlePutManifest(w http.ResponseWriter, r *http.Request) {
 	reference := r.PathValue("reference")
 
 	contentType := r.Header.Get("Content-Type")
-	log.Debug().Str("name", name).Str("reference", reference).Str("content_type", contentType).Msg("PUT manifest")
+	log.Debug().Str("name", httphelper.LogValue(name)).Str("reference", httphelper.LogValue(reference)).Str("content_type", httphelper.LogValue(contentType)).Msg("PUT manifest")
 
 	if contentType == "" {
-		log.Warn().Str("name", name).Str("reference", reference).Msg("Content-Type header missing")
+		log.Warn().Str("name", httphelper.LogValue(name)).Str("reference", httphelper.LogValue(reference)).Msg("Content-Type header missing")
 		h.sendRegistryError(w, http.StatusBadRequest, "MANIFEST_INVALID", "Content-Type header required")
 		return
 	}
@@ -265,7 +266,7 @@ func (h *Handler) handlePutManifest(w http.ResponseWriter, r *http.Request) {
 			h.sendRegistryError(w, http.StatusRequestEntityTooLarge, "SIZE_INVALID", "manifest exceeds maximum size")
 			return
 		}
-		log.Error().Err(err).Msg("failed to read manifest data")
+		log.Error().Err(httphelper.LogError(err)).Msg("failed to read manifest data")
 		h.sendRegistryError(w, http.StatusBadRequest, "MANIFEST_INVALID", "invalid manifest data")
 		return
 	}
@@ -273,7 +274,7 @@ func (h *Handler) handlePutManifest(w http.ResponseWriter, r *http.Request) {
 	// Parse manifest annotations
 	annotations, err := manifest.ParseManifestAnnotations(data, contentType)
 	if err != nil {
-		log.Warn().Err(err).Str("name", name).Str("reference", reference).Msg("failed to parse manifest annotations")
+		log.Warn().Err(httphelper.LogError(err)).Str("name", httphelper.LogValue(name)).Str("reference", httphelper.LogValue(reference)).Msg("failed to parse manifest annotations")
 		annotations = map[string]string{}
 	}
 
@@ -288,7 +289,7 @@ func (h *Handler) handlePutManifest(w http.ResponseWriter, r *http.Request) {
 
 	digest, err := h.registrySvc.PutManifest(ctx, manifestObj)
 	if err != nil {
-		log.Error().Err(err).Str("name", name).Str("reference", reference).Msg("failed to store manifest")
+		log.Error().Err(httphelper.LogError(err)).Str("name", httphelper.LogValue(name)).Str("reference", httphelper.LogValue(reference)).Msg("failed to store manifest")
 		if errors.Is(err, domain.ErrDigestMismatch) || errors.Is(err, domain.ErrInvalidDigest) {
 			h.sendRegistryError(w, http.StatusBadRequest, "DIGEST_INVALID", "manifest digest does not match content")
 			return
@@ -320,11 +321,11 @@ func (h *Handler) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	digest := r.PathValue("digest")
 
-	log.Debug().Str("name", name).Str("digest", digest).Msg("GET blob")
+	log.Debug().Str("name", httphelper.LogValue(name)).Str("digest", httphelper.LogValue(digest)).Msg("GET blob")
 
 	path, err := h.registrySvc.GetBlobPath(ctx, name, digest)
 	if err != nil {
-		log.Warn().Err(err).Str("name", name).Str("digest", digest).Msg("blob not found")
+		log.Warn().Err(httphelper.LogError(err)).Str("name", httphelper.LogValue(name)).Str("digest", httphelper.LogValue(digest)).Msg("blob not found")
 		h.sendRegistryError(w, http.StatusNotFound, "BLOB_UNKNOWN", "blob not found")
 		return
 	}
@@ -338,16 +339,16 @@ func (h *Handler) handleStartBlobUpload(w http.ResponseWriter, r *http.Request) 
 	log := zerowrap.FromCtx(ctx)
 	name := r.PathValue("name")
 
-	log.Debug().Str("name", name).Msg("starting blob upload")
+	log.Debug().Str("name", httphelper.LogValue(name)).Msg("starting blob upload")
 
 	uuid, err := h.registrySvc.StartUpload(ctx, name)
 	if errors.Is(err, domain.ErrTooManyUploads) {
-		log.Warn().Str("name", name).Msg("blob upload refused: too many unfinished uploads")
+		log.Warn().Str("name", httphelper.LogValue(name)).Msg("blob upload refused: too many unfinished uploads")
 		h.sendRegistryError(w, http.StatusTooManyRequests, "TOOMANYREQUESTS", "too many unfinished uploads")
 		return
 	}
 	if err != nil {
-		log.Error().Err(err).Msg("failed to start blob upload")
+		log.Error().Err(httphelper.LogError(err)).Msg("failed to start blob upload")
 		h.sendRegistryError(w, http.StatusInternalServerError, "BLOB_UPLOAD_UNKNOWN", "failed to start upload")
 		return
 	}
@@ -366,10 +367,10 @@ func (h *Handler) handleBlobUpload(w http.ResponseWriter, r *http.Request) {
 	digest := r.URL.Query().Get("digest")
 
 	log.Debug().
-		Str("name", name).
-		Str("uuid", uuid).
-		Str("digest", digest).
-		Str(zerowrap.FieldMethod, r.Method).
+		Str("name", httphelper.LogValue(name)).
+		Str("uuid", httphelper.LogValue(uuid)).
+		Str("digest", httphelper.LogValue(digest)).
+		Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
 		Msg("handling blob upload chunk")
 
 	// Validate digest if provided (for PUT finalization)
@@ -394,7 +395,7 @@ func (h *Handler) handleBlobUpload(w http.ResponseWriter, r *http.Request) {
 	length, err := h.registrySvc.AppendBlobChunk(ctx, name, uuid, r.Body, r.ContentLength, maxBlobSize)
 	if err != nil {
 		if errors.Is(err, domain.ErrUploadNotFound) {
-			log.Warn().Str("uuid", uuid).Msg("blob upload not found for repository")
+			log.Warn().Str("uuid", httphelper.LogValue(uuid)).Msg("blob upload not found for repository")
 			h.sendRegistryError(w, http.StatusNotFound, "BLOB_UPLOAD_UNKNOWN", "blob upload unknown")
 			return
 		}
@@ -415,7 +416,7 @@ func (h *Handler) handleBlobUpload(w http.ResponseWriter, r *http.Request) {
 			h.sendRegistryError(w, http.StatusRequestEntityTooLarge, "SIZE_INVALID", "blob exceeds maximum size")
 			return
 		}
-		log.Error().Err(err).Msg("failed to append blob chunk")
+		log.Error().Err(httphelper.LogError(err)).Msg("failed to append blob chunk")
 		h.sendRegistryError(w, http.StatusInternalServerError, "BLOB_UPLOAD_UNKNOWN", "failed to append blob chunk")
 		return
 	}
@@ -423,7 +424,7 @@ func (h *Handler) handleBlobUpload(w http.ResponseWriter, r *http.Request) {
 	// If this is the final chunk (PUT request with digest), finalize the upload
 	if r.Method == "PUT" && digest != "" {
 		if err := h.registrySvc.FinishUpload(ctx, name, uuid, digest); err != nil {
-			log.Error().Err(err).Str("digest", digest).Msg("failed to finalize blob upload")
+			log.Error().Err(httphelper.LogError(err)).Str("digest", httphelper.LogValue(digest)).Msg("failed to finalize blob upload")
 			h.sendFinishUploadError(w, ctx, name, uuid, err)
 			return
 		}
@@ -459,7 +460,7 @@ func (h *Handler) sendFinishUploadError(w http.ResponseWriter, ctx context.Conte
 func (h *Handler) cancelUploadAfterError(w http.ResponseWriter, ctx context.Context, name, uuid, message string) bool {
 	if err := h.registrySvc.CancelUpload(ctx, name, uuid); err != nil {
 		log := zerowrap.FromCtx(ctx)
-		log.Error().Err(err).Str("uuid", uuid).Msg(message)
+		log.Error().Err(httphelper.LogError(err)).Str("uuid", httphelper.LogValue(uuid)).Msg(message)
 		h.sendRegistryError(w, http.StatusInternalServerError, "UNKNOWN", "failed to cancel upload")
 		return false
 	}
@@ -471,11 +472,11 @@ func (h *Handler) handleListTags(w http.ResponseWriter, r *http.Request) {
 	log := zerowrap.FromCtx(ctx)
 	name := r.PathValue("name")
 
-	log.Debug().Str("name", name).Msg("listing tags")
+	log.Debug().Str("name", httphelper.LogValue(name)).Msg("listing tags")
 
 	tags, err := h.registrySvc.ListTags(ctx, name)
 	if err != nil {
-		log.Warn().Err(err).Str("name", name).Msg("tags not found")
+		log.Warn().Err(httphelper.LogError(err)).Str("name", httphelper.LogValue(name)).Msg("tags not found")
 		h.sendRegistryError(w, http.StatusNotFound, "NAME_UNKNOWN", "repository not found")
 		return
 	}
@@ -489,6 +490,6 @@ func (h *Handler) handleListTags(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	if err := json.NewEncoder(w).Encode(response); err != nil {
-		log.Error().Err(err).Str("name", name).Msg("failed to encode tags")
+		log.Error().Err(httphelper.LogError(err)).Str("name", httphelper.LogValue(name)).Msg("failed to encode tags")
 	}
 }

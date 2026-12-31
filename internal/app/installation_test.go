@@ -15,6 +15,7 @@ import (
 	inmocks "github.com/bnema/gordon/internal/boundaries/in/mocks"
 	outmocks "github.com/bnema/gordon/internal/boundaries/out/mocks"
 	"github.com/bnema/gordon/internal/domain"
+	proxyusecase "github.com/bnema/gordon/internal/usecase/proxy"
 	"github.com/bnema/gordon/internal/usecase/traffic"
 )
 
@@ -82,8 +83,8 @@ func TestRebuildExcludesOnlyCollidingApps(t *testing.T) {
 		return ok
 	}
 	require.False(t, routed("ci.example.com"))
-	require.False(t, routed("stale.example.com"))
-	for _, host := range []string{"first.example.com", "second.example.com", "victim.example.com"} {
+	// Only the interface on the removed entrypoint is left out, not its app.
+	for _, host := range []string{"first.example.com", "second.example.com", "stale.example.com", "victim.example.com"} {
 		require.True(t, routed(host), host)
 	}
 	require.Len(t, index.L4Entries(), 1)
@@ -93,6 +94,7 @@ func TestRebuildExcludesOnlyCollidingApps(t *testing.T) {
 func TestSecondaryEntryPointServesNoHost(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{}).Maybe()
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 	proxySvc.EXPECT().IsRegistryDomain(mock.Anything).Return(true).Maybe()
 	proxySvc.EXPECT().TrackRegistryRequest().Return().Maybe()
 	proxySvc.EXPECT().ReleaseRegistryRequest().Return().Maybe()
@@ -115,4 +117,32 @@ func TestSecondaryEntryPointServesNoHost(t *testing.T) {
 	rec := httptest.NewRecorder()
 	entryPointHandler(cfg, "public", handler).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://gordon.example.com/", nil))
 	require.Equal(t, http.StatusAccepted, rec.Code, "a single entrypoint serves every host whatever its name")
+}
+
+// An entrypoint that serves no host still answers what comes before the proxy.
+func TestSecondaryEntryPointKeepsChallengeOnboardingAndRedirect(t *testing.T) {
+	cfg := newOnboardingConfig()
+	cfg.EntryPoints["public"] = traffic.EntryPointConfig{Address: ":80", Protocol: domain.EntryPointProtocolSmartTCP}
+	serve := func(svc *services, path string) *httptest.ResponseRecorder {
+		_, httpOut, _ := createHTTPHandlers(svc, cfg, zerowrap.Default(), nil)
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr, req.Host = directAddr, "app.example.com"
+		rec := httptest.NewRecorder()
+		entryPointHandler(cfg, "public", httpOut).ServeHTTP(rec, req)
+		return rec
+	}
+
+	publicTLS := inmocks.NewMockPublicTLSService(t)
+	publicTLS.EXPECT().GetHTTP01Challenge(mock.Anything, "token").Return("key-auth", true)
+	rec := serve(&services{publicTLSSvc: publicTLS}, "/.well-known/acme-challenge/token")
+	require.Equal(t, "key-auth", rec.Body.String())
+
+	rec = serve(&services{caAdapter: newTestCA(t)}, "/.well-known/gordon/ca.crt")
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), "BEGIN CERTIFICATE")
+
+	configSvc := inmocks.NewMockConfigService(t)
+	configSvc.EXPECT().LookupExternalRoute("app.example.com").Return("upstream.example.net:80", true)
+	rec = serve(&services{proxySvc: proxyusecase.NewService(configSvc, proxyusecase.Config{})}, "/page")
+	require.Equal(t, http.StatusPermanentRedirect, rec.Code)
 }

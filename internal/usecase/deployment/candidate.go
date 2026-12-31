@@ -122,7 +122,7 @@ func (s *Service) prepareCandidate(ctx context.Context, app, revision string, p 
 		RestartPolicy:     "",
 		PortPublishes:     backendPublishes(p.spec),
 		NetworkMode:       nets.private,
-		Hostname:          p.spec.Name,
+		Hostname:          containerHostname(app, p.spec.Name, p.sharedNetworks),
 		Aliases:           []string{p.spec.Name},
 		DNS:               dns,
 		DNSOptions:        append([]string(nil), p.spec.DNSOptions...),
@@ -145,7 +145,7 @@ func (s *Service) prepareCandidate(ctx context.Context, app, revision string, p 
 	if err := s.recordCandidate(ctx, app, p.spec.Name, created.ID, journal); err != nil {
 		return preparedCandidate{}, err
 	}
-	if err := s.connectSharedNetworks(ctx, created.ID, nets); err != nil {
+	if err := s.connectSharedNetworks(ctx, created.ID, app, p.spec.Name, nets); err != nil {
 		s.retireCandidate(ctx, app, p.spec.Name, created.ID)
 		return preparedCandidate{Container: created}, err
 	}

@@ -21,6 +21,9 @@ max_blob_size = "1GB"                        # Max cumulative size per registry 
 registry_allowed_ips = []                    # IPs or CIDR ranges allowed to access the registry (empty = allow all)
 proxy_allowed_ips = []                       # IPs or CIDR ranges allowed to reach apps over HTTP and HTTPS (empty = allow all)
 registry_listen_address = ""                 # Bind address for registry (empty = all interfaces, "127.0.0.1" = loopback only)
+max_concurrent_connections = 10000           # Concurrent proxy requests of all hosts (0 = no limit)
+max_concurrent_requests_per_client = -1      # Per client address (-1 = 5% of the total, 0 = no limit)
+max_concurrent_requests_per_host = -1        # Per host (-1 = 80% of the total, 0 = no limit)
 
 [server.http]                                # Registry HTTP server timeouts (Go durations)
 read_header_timeout = "10s"                  # Max time to read request headers
@@ -111,7 +114,7 @@ file_path = ""                               # Required when output = "file"
 max_size = 100                               # Max size in MB before rotation (file output)
 max_backups = 3                              # Number of old files to keep (file output)
 max_age = 28                                 # Days to keep old files (file output)
-exclude_health_checks = true                 # Skip noisy readiness/liveness requests
+exclude_health_checks = true                 # Skip health checks made on this host
 syslog_identifier = "gordon-access"         # Journald identifier when output = "journald"
 
 # =============================================================================
@@ -281,6 +284,9 @@ keep_last = 3                                # Keep N newest tags per repository
 | `server.registry_allowed_ips` | `[]` | IPs or CIDR ranges allowed to access the registry (empty = allow all) |
 | `server.proxy_allowed_ips` | `[]` | IPs or CIDR ranges allowed to reach apps over HTTP and HTTPS (empty = allow all) |
 | `server.registry_listen_address` | `""` | Bind address for registry (empty = all interfaces) |
+| `server.max_concurrent_connections` | `10000` | Concurrent proxy requests of all hosts (`0` = no limit) |
+| `server.max_concurrent_requests_per_client` | `-1` | Per client address (`-1` = 5% of the total, `0` = no limit). See [Request Limits](./server.md#request-limits) |
+| `server.max_concurrent_requests_per_host` | `-1` | Per host (`-1` = 80% of the total, `0` = no limit) |
 | `server.http.read_header_timeout` | `"10s"` | Registry servers: max time to read request headers (env `GORDON_SERVER_HTTP_READ_HEADER_TIMEOUT`) |
 | `server.http.read_timeout` | `"5m"` | Registry servers: max time to read a whole request (env `GORDON_SERVER_HTTP_READ_TIMEOUT`) |
 | `server.http.write_timeout` | `"5m"` | Registry servers: max time to write a whole response (env `GORDON_SERVER_HTTP_WRITE_TIMEOUT`) |
@@ -328,7 +334,7 @@ keep_last = 3                                # Keep N newest tags per repository
 | `logging.access_log.max_size` | `100` | 100 MB for file output |
 | `logging.access_log.max_backups` | `3` | Keep 3 old files for file output |
 | `logging.access_log.max_age` | `28` | 28 days for file output |
-| `logging.access_log.exclude_health_checks` | `true` | Skip health-check requests |
+| `logging.access_log.exclude_health_checks` | `true` | Skip health checks made on this host; never a relayed request ([details](logging.md#access-log)) |
 | `logging.access_log.syslog_identifier` | `"gordon-access"` | Journald identifier |
 | `telemetry.enabled` | `false` | Enable OTLP telemetry export |
 | `telemetry.endpoint` | `""` | OTLP HTTP endpoint URL |

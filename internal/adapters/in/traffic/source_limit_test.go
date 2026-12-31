@@ -52,7 +52,7 @@ func TestSourceLimiter(t *testing.T) {
 	require.False(t, limiter.full(a, 2))
 	require.True(t, limiter.full(a, 1), "a release counts once")
 	releaseB()
-	require.NotContains(t, limiter.held, b)
+	require.Equal(t, 1, limiter.sources.Len(), "a source without slots is forgotten")
 
 	now := time.Now()
 	require.True(t, limiter.shouldWarn(now))

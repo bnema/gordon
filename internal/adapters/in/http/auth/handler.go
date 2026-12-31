@@ -81,8 +81,8 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 		zerowrap.FieldLayer:   "adapter",
 		zerowrap.FieldAdapter: "http",
 		zerowrap.FieldHandler: "auth",
-		zerowrap.FieldMethod:  r.Method,
-		zerowrap.FieldPath:    r.URL.Path,
+		zerowrap.FieldMethod:  httphelper.LogMethod(r.Method),
+		zerowrap.FieldPath:    httphelper.LogValue(r.URL.Path),
 	})
 	log := zerowrap.FromCtx(ctx)
 
@@ -114,7 +114,7 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 	authenticated, parentClaims := h.authenticateTokenCredentials(ctx, r, username, password, log)
 	if !authenticated {
 		log.Debug().
-			Str("username", username).
+			Str("username", httphelper.LogValue(username)).
 			Msg("token request authentication failed")
 		w.Header().Set("WWW-Authenticate", `Basic realm="Gordon Registry"`)
 		w.Header().Set("Content-Type", "application/json")
@@ -139,7 +139,7 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 	ttl := h.authSvc.GetAccessTokenTTL()
 	accessToken, err := h.authSvc.GenerateAccessToken(ctx, username, requestedScopes, ttl)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to generate access token")
+		log.Error().Err(httphelper.LogError(err)).Msg("failed to generate access token")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(dto.ErrorResponse{Error: "internal server error"})
@@ -156,18 +156,18 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	if err := json.NewEncoder(w).Encode(response); err != nil {
-		log.Error().Err(err).Msg("failed to encode token response")
+		log.Error().Err(httphelper.LogError(err)).Msg("failed to encode token response")
 	}
 
 	log.Debug().
-		Str("username", username).
+		Str("username", httphelper.LogValue(username)).
 		Int("expires_in", response.ExpiresIn).
 		Msg("access token issued")
 }
 
 func (h *Handler) authenticateTokenCredentials(ctx context.Context, r *http.Request, username, password string, log zerowrap.Logger) (bool, *domain.TokenClaims) {
 	if httphelper.IsLocalhostRequest(r) && h.isInternalAuth(username, password) {
-		log.Debug().Str("username", username).Msg("internal registry auth accepted")
+		log.Debug().Str("username", httphelper.LogValue(username)).Msg("internal registry auth accepted")
 		return true, &domain.TokenClaims{
 			Subject: username,
 			Scopes:  []string{"push", "pull"},
@@ -191,9 +191,9 @@ func (h *Handler) intersectRequestedScopes(requestedScopes, grantedScopes []stri
 	effective := IntersectScopes(requestedScopes, grantedScopes)
 
 	log.Debug().
-		Strs("requested_scopes", requestedScopes).
-		Strs("granted_scopes", grantedScopes).
-		Strs("effective_scopes", effective).
+		Strs("requested_scopes", httphelper.LogValues(requestedScopes)).
+		Strs("granted_scopes", httphelper.LogValues(grantedScopes)).
+		Strs("effective_scopes", httphelper.LogValues(effective)).
 		Msg("calculated effective scopes from parent token")
 
 	return effective
@@ -265,8 +265,8 @@ func (h *Handler) parseRequestedScopes(r *http.Request, log zerowrap.Logger) []s
 		scope, err := domain.ParseScope(scopeStr)
 		if err != nil {
 			log.Debug().
-				Err(err).
-				Str("scope", scopeStr).
+				Err(httphelper.LogError(err)).
+				Str("scope", httphelper.LogValue(scopeStr)).
 				Msg("invalid scope format, skipping")
 			continue
 		}
@@ -274,8 +274,8 @@ func (h *Handler) parseRequestedScopes(r *http.Request, log zerowrap.Logger) []s
 		// Allow repository and admin scopes
 		if scope.Type != domain.ScopeTypeRepository && scope.Type != domain.ScopeTypeAdmin {
 			log.Debug().
-				Str("scope_type", scope.Type).
-				Str("scope", scopeStr).
+				Str("scope_type", httphelper.LogValue(scope.Type)).
+				Str("scope", httphelper.LogValue(scopeStr)).
 				Msg("unsupported scope type, skipping")
 			continue
 		}
@@ -290,7 +290,7 @@ func (h *Handler) parseRequestedScopes(r *http.Request, log zerowrap.Logger) []s
 	}
 
 	log.Debug().
-		Strs("scopes", validScopes).
+		Strs("scopes", httphelper.LogValues(validScopes)).
 		Msg("parsed requested scopes")
 	return validScopes
 }

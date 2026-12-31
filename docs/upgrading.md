@@ -2,29 +2,146 @@
 
 This guide covers breaking changes and migration steps between major versions.
 
-## Post-quantum internal CA
+## Before you upgrade
 
-New installations create an ML-DSA-65 internal CA. An existing ECDSA P-256 root keeps working after the upgrade and does not change by itself. To replace it, follow [`gordon ca rotate`](./cli/ca.md#gordon-ca-rotate): every device must then trust the new root and support ML-DSA over TLS 1.3. Public ACME and static certificates are not affected.
+If you run v3.10.0 or an earlier v3, read the sections from here down to [v3.0.0](#v300-declarative-apps-breaking). The most disruptive changes come first.
 
-Gordon v3.10.0 and earlier cannot read an ML-DSA CA. Follow [Downgrade Gordon](./cli/ca.md#downgrade-gordon) before going back to one of them.
+Run these checks before you switch to the new version. Replace the paths with your own.
+
+- [ ] Look for settings that behave differently now:
+  ```bash
+  grep -nE 'security_profile|cpu_limit|internal|registry_allowed_ips|proxy_allowed_ips|data_dir|token_secret|secrets_backend' ~/.config/gordon/gordon.toml
+  ```
+- [ ] If `security_profile = "strict"` is already set, set it to `"compat"` until you have [tested your apps](#container-security-profile-and-limits).
+- [ ] If `network_isolation.internal = true`, check each [existing network](#internal-networks).
+- [ ] Look for values in your manifests that may now be [refused](#stricter-app-checks):
+  ```bash
+  grep -nE 'cpus|path *=|aliases|network *=|entrypoint' *.toml
+  ```
+- [ ] Look for [shared networks](#names-on-shared-networks) and for calls between apps that use a bare service name.
+- [ ] If you set `registry_allowed_ips`, [list the real client addresses](#registry-access-through-the-public-domain), also behind a local tunnel or proxy.
+- [ ] Behind a CDN or reverse proxy, set `api.rate_limit.trusted_proxies`, or all its users share one [request limit](#entrypoints-and-connection-limits).
+- [ ] With several `smart_tcp` or `tls_mux` entrypoints and none named `edge`, [choose which serve your hosts](#entrypoints-and-connection-limits).
+- [ ] If a path in `gordon.toml` starts with `~`, [move the data written under the literal directory](#config-file-and-data-directory-resolution).
+- [ ] Look for tokens with [wider scopes than intended](#tokens), and for CI jobs that share a token subject:
+  ```bash
+  gordon auth token list --json
+  ```
+- [ ] Read [Config file and data directory resolution](#config-file-and-data-directory-resolution) and [Entrypoints and connection limits](#entrypoints-and-connection-limits).
+
+## Container security profile and limits
+
+- `containers.security_profile = "strict"` had no effect before. It is enforced now. Any value other than `compat` or `strict` stops Gordon at startup.
+- `strict` gives every app container a read-only root filesystem and only the `NET_BIND_SERVICE` capability, plus your capability grants. Volumes stay writable.
+- Database backups write to `/tmp` inside the database container. Under `strict` they fail unless `/tmp` is writable there.
+- To test one app: set `strict`, restart Gordon, then run `gordon apps deploy <app>` (add `--all` if the app has several services). Then check the app and its backups. Other apps keep their containers until you deploy them, or until Gordon has to rebuild one. To go back, set `compat`, restart and deploy again.
+- Changes to the profile or to `containers` limits need a restart. The next deploy replaces containers that do not have the current settings.
+- A CPU quota above zero and below `0.01` is refused. In `containers.cpu_limit` it stops startup. In a stored app it blocks a redeploy or a rebuild.
+
+## Internal networks
+
+With `network_isolation.internal = true`, Gordon now refuses to deploy or rebuild an app on an older network that is not internal. Check a network with `docker network inspect <network> --format '{{.Internal}}'` (or `podman`). `gordon daemon networks` lists the networks. Follow [Enabling internal networks](./config/network-isolation.md#enabling-internal-networks).
+
+## Names on shared networks
+
+On `[[network.shared]]` networks, services no longer answer to their bare service name.
+
+- Cross-app calls by bare service name stop working after a redeploy. Use `<app>--<service>` or declare an [alias](./config/apps.md#names-on-shared-networks). Calls inside one app do not change.
+- The container hostname of a service on a shared network becomes `<app>--<service>`. Take care with software that stores its hostname, such as RabbitMQ.
+- Redeploy every app that joins a shared network with `gordon apps deploy <app>`. Until then, old containers keep the bare name, also after a restart.
+- A name already used by another app on the network is refused at the next apply or deploy.
+- Aliases on several services, duplicate network blocks, and aliases with `--` or equal to another service of the app are refused at the next apply or image change. A deploy of an already stored revision does not publish aliases of several services.
+
+## Stricter app checks
+
+- A volume or bind path inside the container cannot contain `:`, `,` or control characters. This also applies to stored apps: the deploy is refused and the running container stays. Change the path in the manifest and apply again.
+- An app TCP interface needs an entrypoint with `protocol = "tcp"`. `smart_tcp` and `tls_mux` entrypoints are refused. An active app that uses one loses that interface's route.
+- A host or port that another app's running service still uses is refused, even if that app's newest manifest no longer declares it. Deploy that app first.
+- See also [CPU quotas](#container-security-profile-and-limits), [shared network names](#names-on-shared-networks) and [installation hosts and entrypoints](#entrypoints-and-connection-limits).
+
+## Registry access through the public domain
+
+Gordon now serves the registry domain itself and sees the real client address. Before, these requests looked like they came from localhost.
+
+- `server.registry_allowed_ips` now applies to clients of the public domain. It covers `/v2/` and `/auth/`, which `docker`, CI jobs and the CLI use. Add their addresses, or they get `403 Forbidden`. Behind a proxy or CDN, list the proxy in `api.rate_limit.trusted_proxies` so that Gordon sees the client.
+- Rate limits now count each client separately.
+- `server.registry_allowed_ips` also applies to loopback peers on the public HTTP and HTTPS entrypoints. If a local tunnel or proxy forwards registry traffic, list it in `api.rate_limit.trusted_proxies`, so that Gordon checks the forwarded client, or add its address to `server.registry_allowed_ips`. The registry port is unchanged.
+- The internal credentials (`gordon auth internal`) no longer work through the public domain.
+- The login challenge now points to `https://<your domain>/auth/token`.
 
 ## Config file and data directory resolution
 
 - Gordon no longer searches the current directory for `gordon.toml`. Pass `--config <path>` if your service relied on its working directory.
-- `server.data_dir` must be absolute or start with `~/`, which now expands to the home directory. Earlier versions created a directory literally named `~` in the working directory. If Gordon finds one at startup, it stops and prints its path: stop the old process, move the data to the expected directory, then start Gordon again.
+- `server.data_dir` must be absolute, `~`, or start with `~/`, which now expands to the home directory. Earlier versions created a directory literally named `~` in the working directory. If Gordon finds one at startup, it stops and prints its path: stop the old process, move the data to the expected directory, then start Gordon again.
+- Every path in `gordon.toml` that starts with `~/` now points to the home directory, including log and backup paths. Earlier versions wrote logs and backups under a directory literally named `~` in the working directory of the service. Before you start Gordon, move `./~/.gordon/backups` (or your configured path) from that working directory to the same path under the home directory. Gordon refuses to start while a literal backup directory is there. Old logs are not checked: move or delete them.
+- An error saying `./gordon.toml is not read` means that `/etc/gordon` and `~/.config/gordon` hold no config, but the current directory does. Pass `--config <path>`, or move the file to one of those directories.
 - `gordon auth token` commands apply the same `GORDON_*` variables and token secret source as the server. With the `unsafe` backend, `auth.token_secret` is a file name under `{data_dir}/secrets/`, never the secret itself.
 
 ## Entrypoints and connection limits
 
 - App, external, registry, admin, and CI hosts answer only on their own entrypoint: `edge`, or the only route-capable one. Set `http_routes = true` on another entrypoint that must serve them too, for example a plain HTTP entrypoint behind a CDN. ACME HTTP-01 and HTTPS redirects need no change.
+- With several `smart_tcp` or `tls_mux` entrypoints and none named `edge`, only those with `http_routes = true` serve hosts. If none opts in, startup and reload fail when `server.ci_domain` is set, or when authentication is enabled and `server.registry_domain` (or `server.gordon_domain`) is set. Name one entrypoint `edge` or set `http_routes = true`.
 - One source address can hold 256 TCP connections and 1024 UDP sessions per entrypoint. Private peers and the networks in `api.rate_limit.trusted_proxies` and `server.proxy_allowed_ips` are exempt. Add other proxies to `traffic.source_limit_exempt`. See [Limits per Source](./config/traffic.md#limits-per-source).
+- One client address can have 500 requests in progress on the public proxy (`429` above), and one host 8000 (`503` above). Raise `server.max_concurrent_requests_per_client` for large offices behind one address, and both limits for apps with many event streams or WebSockets. Behind a CDN, set `api.rate_limit.trusted_proxies`. See [Request Limits](./config/server.md#request-limits).
 - `server.proxy_allowed_ips` also restricts app and external-route hosts over HTTPS. If you set it, add the networks of clients that connect directly over HTTPS (for example `100.64.0.0/10`) before you upgrade, or those clients get `403 Forbidden`.
 - An app that uses a host or an entrypoint owned by the installation config is refused at apply and deploy. If it is already active, only that interface loses its route.
-- External routes reach public addresses only. See [Allowed Targets](./config/external-routes.md#allowed-targets).
+- External routes reach public addresses only. Carrier-grade NAT addresses (`100.64.0.0/10`, used by Tailscale) are refused too. See [Allowed Targets](./config/external-routes.md#allowed-targets).
+
+## Tokens
+
+- Gordon keeps one token per subject. A token that you replace now stops working within a few seconds. With the `pass` backend, the old one stayed valid until restart. Use a new subject per CI job.
+- Older versions could widen a scope: `repository:myapp:pull,push` also gave `push` on every repository (`repository:*:push`). Existing tokens keep that scope. Check with `gordon auth token list --json`, then revoke and generate again.
+- `gordon auth token generate` refuses unknown scopes, and a `*` after an admin scope.
+- `gordon auth token revoke <id>` fails if the store has no token with that ID.
+- `gordon auth token list` and `gordon auth token revoke --all` fail when a token cannot be read or revoked. Some tokens may still be valid.
+- `gordon auth token` commands now need `auth.secrets_backend` to be set, and use the same token secret as the server. See [Config file and data directory resolution](#config-file-and-data-directory-resolution).
+- CI OIDC: an issuer key that is older than one hour is checked with the issuer again before use. A withdrawn key is refused.
 
 ## Local-only registry credentials
 
 With `auth.enabled = false`, the registry requires the internal credentials of the instance, even from loopback. Before you push, run `gordon auth internal` and log in with `docker login localhost:5000`. The credentials change at each start.
+
+## CLI and CI jobs
+
+- A token from `GORDON_TOKEN` or `--token-file` is no longer sent to every saved remote. If several remotes are saved, none is active and Gordon has to guess the target, the command fails. Add `--remote <name>` or set `GORDON_REMOTE`.
+- The CLI and `gordon images push` no longer follow a redirect to another host, port or scheme. Only `http` to `https` on the same host is allowed. Set the remote to its final URL.
+- Changing the URL of a saved remote, or removing the remote, deletes its token from `pass`. Log in again with `gordon auth login --remote <name> --token-file <path>`.
+- `gordon apps logs` and `gordon daemon logs` remove terminal control sequences, including colors.
+- An error of a remote server is shown without terminal control characters.
+- `gordon ca export` refuses a remote response with anything beside the one certificate.
+- `gordon ca install` prints the certificate name, data directory and fingerprint on stderr.
+- `gordon daemon reload` names the changed settings that need a restart. The admin API returns them in `restart_required`. Reload no longer waits for open connections. See [Requires restart](./config/index.md#requires-restart).
+- Gordon keeps the last 200 finished operations of each app. An older request key starts a new operation. For late set-image retries, send `--expected-revision` (`expected_revision` in the API).
+- The PID file and the internal credentials are only in `$XDG_RUNTIME_DIR/gordon` or `~/.gordon/run`. There is no fallback to `/tmp` or `~/.gordon/gordon.pid`. Update scripts that read them.
+- If a `gordon.toml` in a search directory cannot be read, Gordon fails. It does not use the next one.
+
+## Registry limits
+
+- At most 100 unfinished uploads per repository and 1000 in total are kept. More uploads get `429` until one finishes, is canceled or is 24 hours old.
+- Finishing an upload that another request is still writing gets `409`.
+- Only these manifest types are accepted: Docker manifest v2 and manifest list v2, OCI image manifest and image index. Others get `400 MANIFEST_INVALID`. One manifest can refer to at most 10000 blobs and 10000 child manifests.
+- Some names are reserved: a repository path part `manifests` or `tags.json` after the first part (`400 NAME_INVALID`), and tags ending in `.contenttype`.
+
+## Backup errors
+
+A failed backup job now has a short, fixed `error`. The command output is in a new `diagnostics` field. The admin API returns it only to tokens with `admin:logs:read`. Add that scope if a job or a script needs the output.
+
+## Logs and smaller changes
+
+- The access log now records requests from localhost. `exclude_health_checks` skips only requests made on the host itself with a `Gordon-HealthCheck/` User-Agent, never a request that carries a forwarding header or comes from a trusted proxy.
+- A request that is aborted before any response is logged with status `499`.
+- Long values in logs are cut. An `X-Request-ID` longer than 128 characters, or with spaces or non-ASCII characters, is replaced.
+- Log reads return at most 10000 lines, 8 MiB in total and 64 KiB per line.
+- When an OpenTelemetry collector is slow, Gordon drops log records above a fixed memory limit.
+- A request refused by the per-IP rate limit no longer uses the global limit.
+- With DNS-01, a host whose zone cannot be read no longer blocks certificates for the other hosts.
+- At boot, Gordon routes a service only to a port that the container engine confirms.
+
+## Post-quantum internal CA
+
+New installations create an ML-DSA-65 internal CA. An existing ECDSA P-256 root keeps working after the upgrade and does not change by itself. To replace it, follow [`gordon ca rotate`](./cli/ca.md#gordon-ca-rotate): every device must then trust the new root and support ML-DSA over TLS 1.3. Public ACME and static certificates are not affected.
+
+Gordon v3.10.0 and earlier cannot read an ML-DSA CA. Follow [Downgrade Gordon](./cli/ca.md#downgrade-gordon) before going back to one of them.
 
 ## v3.0.0: Declarative Apps (breaking)
 
@@ -266,7 +383,7 @@ Gordon v2.30.0 removes password-based authentication entirely. Only token-based 
 - `auth.type = "password"` is no longer accepted
 - `auth.password` and `auth.password_hash` config fields are removed
 - The `gordon auth password hash` CLI command is removed
-- The `gordon auth login` command now requires `--token` (no more interactive password prompt)
+- The `gordon auth login` command has no interactive password prompt any more. Pass a token with `--token-file <path>`; without it, the command verifies the stored token
 - The `/auth/password` endpoint now returns `410 Gone`
 - Long-lived tokens are no longer accepted on admin/registry endpoints — they must be exchanged for ephemeral tokens via `/auth/token`
 
@@ -291,9 +408,9 @@ Gordon v2.30.0 removes password-based authentication entirely. Only token-based 
 2. **Update remotes** to use the generated token:
 
    ```bash
-   gordon auth login --token <token>
+   gordon auth login --token-file <path>
    # or
-   gordon remotes set-token prod <token>
+   gordon remotes set-token prod --token-file <path>
    ```
 
 3. **Update your config** to remove password fields:

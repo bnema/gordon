@@ -1,6 +1,7 @@
 package appmanifest_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -48,6 +49,21 @@ func TestParse_NoSecretsKeepsEmptyMap(t *testing.T) {
 	assert.NotNil(t, spec.Services[0].Secrets)
 	assert.Empty(t, spec.Services[0].Secrets)
 	assert.Nil(t, spec.Services[0].SecretFiles)
+}
+
+func TestParse_SecretErrorsBoundManifestKeys(t *testing.T) {
+	long := strings.Repeat("k", 100_000)
+	for name, doc := range map[string]string{
+		"secret key": "[services.web.secrets]\n" + long + " = 42\n",
+		"table key":  "[services.web.secrets]\nDB = { name = \"db\", " + long + " = 1 }\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := appmanifest.Parse([]byte(secretsHead+doc), "blog.toml")
+			require.ErrorIs(t, err, domain.ErrInvalidAppSpec)
+			assert.ErrorContains(t, err, "kkk...")
+			assert.Less(t, len(err.Error()), 600)
+		})
+	}
 }
 
 func TestParse_SecretFormsInvalid(t *testing.T) {

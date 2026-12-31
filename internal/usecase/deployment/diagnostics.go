@@ -3,9 +3,9 @@ package deployment
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/bnema/gordon/internal/domain"
 	"github.com/bnema/gordon/pkg/loglines"
@@ -13,7 +13,8 @@ import (
 
 // logTail returns the bounded recent log tail of the failing container.
 // The read is bounded by the caller's deadline and by an internal cap so
-// a slow or hung log stream cannot stall the operation.
+// a slow or hung log stream cannot stall the operation. An error the engine
+// reports in the stream is the last line of the tail.
 func (s *Service) logTail(ctx context.Context, containerID string) []loglines.Line {
 	if containerID == "" || ctx.Err() != nil {
 		return nil
@@ -30,7 +31,11 @@ func (s *Service) logTail(ctx context.Context, containerID string) []loglines.Li
 		tail.Add(line)
 		return true
 	}); err != nil {
-		return nil
+		var engineErr *loglines.EngineError
+		if !errors.As(err, &engineErr) {
+			return nil
+		}
+		tail.Add(loglines.Line{Text: engineErr.Error(), Truncated: engineErr.Truncated})
 	}
 	return tail.Lines()
 }
@@ -53,8 +58,9 @@ func (s *Service) redactDiagnostics(ctx context.Context, app string, p pinnedSer
 		if line.Truncated {
 			text = redactCutSecret(text, values)
 		}
-		// The raw text first: a secret may itself hold control characters.
-		redacted[i] = redactValues(printableLine(redactValues(text, values)), values)
+		// The raw text first: a secret may itself hold control characters. They
+		// are removed before redacting again, or they would hide a secret.
+		redacted[i] = redactValues(loglines.Printable(redactValues(text, values)), values)
 	}
 	return boundDiagnostics(redacted)
 }
@@ -126,7 +132,7 @@ func redactValues(line string, values []string) string {
 func boundDiagnostics(lines []string) []string {
 	total, first := 0, len(lines)
 	for i := len(lines) - 1; i >= 0; i-- {
-		line := printableLine(lines[i])
+		line := loglines.Printable(lines[i])
 		if len(line) > maxDiagnosticLineBytes {
 			line = strings.ToValidUTF8(line[:maxDiagnosticLineBytes], "") + "[truncated]"
 		}
@@ -136,17 +142,6 @@ func boundDiagnostics(lines []string) []string {
 		lines[i], first = line, i
 	}
 	return lines[first:]
-}
-
-// printableLine removes control characters other than tabs. It runs before
-// redaction too: control bytes inside a secret would otherwise hide it.
-func printableLine(line string) string {
-	return strings.Map(func(r rune) rune {
-		if r != '\t' && unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, strings.ToValidUTF8(line, "\uFFFD"))
 }
 
 // redactCutSecret hides the start of a secret left at the end of a line whose

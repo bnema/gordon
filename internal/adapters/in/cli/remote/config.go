@@ -338,7 +338,7 @@ func saveRemoteEntry(name string, entry RemoteEntry) error {
 	}
 	if previous, ok := config.Remotes[name]; !ok || previous.URL != entry.URL {
 		if err := passDeleteToken(name); err != nil {
-			return fmt.Errorf("remove the token stored for a previous remote %q: %w", name, err)
+			return fmt.Errorf("remote %q was not saved, because the token of a previous server could not be removed: %w", name, err)
 		}
 	}
 	config.Remotes[name] = entry
@@ -353,7 +353,7 @@ func RemoveRemote(name string) error {
 	}
 
 	if err := passDeleteToken(name); err != nil {
-		return fmt.Errorf("remove the stored token: %w", err)
+		return fmt.Errorf("remote %q was not removed, because its token could not be removed: %w", name, err)
 	}
 	delete(config.Remotes, name)
 
@@ -386,7 +386,7 @@ func SetActiveRemote(name string) error {
 // from the remotes TOML config, and deletes the pass store entry if present.
 func ClearRemoteToken(name string) error {
 	if err := passDeleteToken(name); err != nil {
-		return fmt.Errorf("remove the stored token: %w", err)
+		return fmt.Errorf("remote %q is unchanged, because its token could not be removed: %w", name, err)
 	}
 
 	// Clear TOML fields

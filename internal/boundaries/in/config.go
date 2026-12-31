@@ -41,4 +41,8 @@ type ConfigService interface {
 
 	// GetExternalRoutes returns all configured external routes.
 	GetExternalRoutes() map[string]string
+
+	// LookupExternalRoute returns the target of one external route, without
+	// copying the others.
+	LookupExternalRoute(host string) (string, bool)
 }
