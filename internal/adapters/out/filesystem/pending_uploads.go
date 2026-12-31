@@ -39,19 +39,25 @@ func (s *BlobStorage) admitUpload(name string) error {
 	if err != nil {
 		return fmt.Errorf("failed to read uploads directory: %w", err)
 	}
-	total, repository := 0, 0
+	var sidecars []string
 	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), uploadRepoSuffix) {
-			continue
+		if strings.HasSuffix(entry.Name(), uploadRepoSuffix) {
+			sidecars = append(sidecars, entry.Name())
 		}
-		total++
-		owner, err := os.ReadFile(filepath.Join(uploadsDir, entry.Name()))
+	}
+	// A full registry is refused without reading a single ownership file.
+	if len(sidecars) >= maxPendingUploads {
+		return fmt.Errorf("%w: %d in total", domain.ErrTooManyUploads, len(sidecars))
+	}
+	repository := 0
+	for _, sidecar := range sidecars {
+		owner, err := os.ReadFile(filepath.Join(uploadsDir, sidecar))
 		if err == nil && string(owner) == name {
 			repository++
 		}
 	}
-	if total >= maxPendingUploads || repository >= maxPendingUploadsPerRepository {
-		return fmt.Errorf("%w: %d in repository, %d in total", domain.ErrTooManyUploads, repository, total)
+	if repository >= maxPendingUploadsPerRepository {
+		return fmt.Errorf("%w: %d in repository", domain.ErrTooManyUploads, repository)
 	}
 	return nil
 }

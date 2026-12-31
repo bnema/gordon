@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -467,13 +469,20 @@ func (s *BlobStorage) FinishBlobUpload(name, uuid, digest string) error {
 	if err != nil {
 		return err
 	}
-	var finalized bool
+	var gone bool
 	defer func() {
 		mu.Unlock()
-		if finalized {
+		if gone {
 			s.cleanupUploadLock(uuid)
 		}
 	}()
+
+	// An upload file is never created again, so the lock of a missing one can go
+	// even while another request still has it.
+	if _, err := os.Stat(uploadPath); errors.Is(err, fs.ErrNotExist) {
+		gone = true
+		return fmt.Errorf("%w: %s", domain.ErrUploadNotFound, uuid)
+	}
 
 	blobPath, err := s.getBlobPath(digest)
 	if err != nil {
@@ -507,7 +516,7 @@ func (s *BlobStorage) FinishBlobUpload(name, uuid, digest string) error {
 		return fmt.Errorf("failed to move upload to blob location: %w", err)
 	}
 	syncDir(filepath.Dir(blobPath))
-	finalized = true
+	gone = true
 	_ = os.Remove(uploadRepoPath(uploadPath))
 
 	if err := s.recordBlobOwnership(name, digest); err != nil {
@@ -664,7 +673,9 @@ func (s *BlobStorage) removeStaleUpload(uploadsDir, name string, cutoff time.Tim
 
 	info, err := os.Stat(path)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if os.IsNotExist(err) {
+			s.cleanupUploadLock(name)
+		} else {
 			s.log.Warn().Err(err).Str("file", name).Msg("failed to stat stale upload")
 		}
 		return 0, false
