@@ -282,7 +282,18 @@ func (r *udpEntryPointRuntime) publishSession(session *udpSession, options domai
 	r.mu.Unlock()
 
 	go r.backendLoop(session)
+	r.drainIfStale(session)
 	return session, true
+}
+
+// drainIfStale covers a session whose dial was in flight during a reload: it
+// was not published yet when that reload looked for stale sessions. The graph is
+// stored before that look, which takes mu, so one of the two sees the session.
+func (r *udpEntryPointRuntime) drainIfStale(session *udpSession) {
+	if backend, ok := r.resolveUDPBackend(); ok && trafficBackendEqual(session.backendRef, backend) {
+		return
+	}
+	r.removeSessionsAfter([]*udpSession{session}, effectiveUDPOptions(snapshotUDPOptions(r.manager.snapshot.Load())).DrainTimeout)
 }
 
 func (r *udpEntryPointRuntime) refuseSource(source netip.Prefix, limit int) {
@@ -448,14 +459,27 @@ func (r *udpEntryPointRuntime) drainSessionsNotMatchingAfter(backend domain.Traf
 	r.drainSessionsMatchingAfter(func(session *udpSession) bool { return !trafficBackendEqual(session.backendRef, backend) }, drainTimeout)
 }
 
+// drainSessionsMatchingAfter closes, once drainTimeout has passed, the sessions
+// that match now. Later sessions and later graphs do not change that set.
 func (r *udpEntryPointRuntime) drainSessionsMatchingAfter(match func(*udpSession) bool, drainTimeout time.Duration) {
+	r.removeSessionsAfter(r.sessionsMatching(match), drainTimeout)
+}
+
+// removeSessionsAfter removes those of sessions that are still published once
+// drainTimeout has passed.
+func (r *udpEntryPointRuntime) removeSessionsAfter(sessions []*udpSession, drainTimeout time.Duration) {
+	if len(sessions) == 0 {
+		return
+	}
 	go func() {
 		if drainTimeout <= 0 {
 			drainTimeout = defaultUDPOptions().DrainTimeout
 		}
 		select {
 		case <-time.After(drainTimeout):
-			r.closeSessionsMatching(match)
+			for _, session := range sessions {
+				r.removeSession(session)
+			}
 		case <-r.ctx.Done():
 		}
 	}()
@@ -481,21 +505,21 @@ func (r *udpEntryPointRuntime) waitRuntime(ctx context.Context, drainTimeout tim
 }
 
 func (r *udpEntryPointRuntime) closeSessions() {
-	r.closeSessionsMatching(func(*udpSession) bool { return true })
+	for _, session := range r.sessionsMatching(func(*udpSession) bool { return true }) {
+		r.removeSession(session)
+	}
 }
 
-func (r *udpEntryPointRuntime) closeSessionsMatching(match func(*udpSession) bool) {
+func (r *udpEntryPointRuntime) sessionsMatching(match func(*udpSession) bool) []*udpSession {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	sessions := make([]*udpSession, 0, len(r.sessions))
 	for _, session := range r.sessions {
 		if match(session) {
 			sessions = append(sessions, session)
 		}
 	}
-	r.mu.Unlock()
-	for _, session := range sessions {
-		r.removeSession(session)
-	}
+	return sessions
 }
 
 func (r *udpEntryPointRuntime) matches(entryPoint domain.EntryPoint) bool {
