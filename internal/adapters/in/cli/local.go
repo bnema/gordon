@@ -58,7 +58,7 @@ func GetLocalServices(cliConfigPath string) (*LocalServices, error) {
 	// Read config file
 	if err := v.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
-			return nil, fmt.Errorf("failed to read config file: %w", err)
+			return nil, fmt.Errorf("failed to read config file: %w", app.RedactParseError(err, v.ConfigFileUsed()))
 		}
 		// Config file not found is OK for some operations
 	}

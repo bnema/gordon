@@ -46,7 +46,7 @@ func configFileReader(v *viper.Viper) configReader {
 	return func() (*viper.Viper, error) {
 		next := viper.New()
 		if err := loadConfig(next, path); err != nil {
-			return nil, redactParseError(err)
+			return nil, err
 		}
 		if next.ConfigFileUsed() == "" {
 			return nil, errors.New("no config file found")
@@ -54,21 +54,6 @@ func configFileReader(v *viper.Viper) configReader {
 		next.Set("server.data_dir", dataDir)
 		return next, nil
 	}
-}
-
-// redactParseError replaces a parse error, whose text quotes the file and so
-// possibly a secret, by the position of the fault.
-func redactParseError(err error) error {
-	var parse viper.ConfigParseError
-	if !errors.As(err, &parse) {
-		return err
-	}
-	var at interface{ Position() (int, int) }
-	if errors.As(err, &at) {
-		line, column := at.Position()
-		return fmt.Errorf("failed to read config file: syntax error at line %d, column %d", line, column)
-	}
-	return errors.New("failed to read config file: syntax error")
 }
 
 // reloadCandidate holds the values of a config being applied that the config
