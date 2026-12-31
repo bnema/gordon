@@ -19,7 +19,10 @@ Run these checks before you switch to the new version. Replace the paths with yo
   grep -nE 'cpus|path *=|aliases|network *=|entrypoint' *.toml
   ```
 - [ ] Look for [shared networks](#names-on-shared-networks) and for calls between apps that use a bare service name.
-- [ ] If you set `registry_allowed_ips`, [list the real client addresses](#registry-access-through-the-public-domain).
+- [ ] If you set `registry_allowed_ips`, [list the real client addresses](#registry-access-through-the-public-domain), also behind a local tunnel or proxy.
+- [ ] Behind a CDN or reverse proxy, set `api.rate_limit.trusted_proxies`, or all its users share one [request limit](#entrypoints-and-connection-limits).
+- [ ] With several `smart_tcp` or `tls_mux` entrypoints and none named `edge`, [choose which serve your hosts](#entrypoints-and-connection-limits).
+- [ ] If a path in `gordon.toml` starts with `~`, [move the data written under the literal directory](#config-file-and-data-directory-resolution).
 - [ ] Look for tokens with [wider scopes than intended](#tokens), and for CI jobs that share a token subject:
   ```bash
   gordon auth token list --json
@@ -52,7 +55,7 @@ On `[[network.shared]]` networks, services no longer answer to their bare servic
 ## Stricter app checks
 
 - A volume or bind path inside the container cannot contain `:`, `,` or control characters. This also applies to stored apps: the deploy is refused and the running container stays. Change the path in the manifest and apply again.
-- An app TCP interface needs an entrypoint with `protocol = "tcp"`. `smart_tcp` and `tls_mux` entrypoints are refused. An active app that uses one gets no route at all.
+- An app TCP interface needs an entrypoint with `protocol = "tcp"`. `smart_tcp` and `tls_mux` entrypoints are refused. An active app that uses one loses that interface's route.
 - A host or port that another app's running service still uses is refused, even if that app's newest manifest no longer declares it. Deploy that app first.
 - See also [CPU quotas](#container-security-profile-and-limits), [shared network names](#names-on-shared-networks) and [installation hosts and entrypoints](#entrypoints-and-connection-limits).
 
@@ -62,13 +65,14 @@ Gordon now serves the registry domain itself and sees the real client address. B
 
 - `server.registry_allowed_ips` now applies to clients of the public domain. It covers `/v2/` and `/auth/`, which `docker`, CI jobs and the CLI use. Add their addresses, or they get `403 Forbidden`. Behind a proxy or CDN, list the proxy in `api.rate_limit.trusted_proxies` so that Gordon sees the client.
 - Rate limits now count each client separately.
+- `server.registry_allowed_ips` also applies to loopback peers on the public HTTP and HTTPS entrypoints. If a local tunnel or proxy forwards registry traffic, list it in `api.rate_limit.trusted_proxies`, so that Gordon checks the forwarded client, or add its address to `server.registry_allowed_ips`. The registry port is unchanged.
 - The internal credentials (`gordon auth internal`) no longer work through the public domain.
 - The login challenge now points to `https://<your domain>/auth/token`.
 
 ## Config file and data directory resolution
 
 - Gordon no longer searches the current directory for `gordon.toml`. Pass `--config <path>` if your service relied on its working directory.
-- `server.data_dir` must be absolute or start with `~/`, which now expands to the home directory. Earlier versions created a directory literally named `~` in the working directory. If Gordon finds one at startup, it stops and prints its path: stop the old process, move the data to the expected directory, then start Gordon again.
+- `server.data_dir` must be absolute, `~`, or start with `~/`, which now expands to the home directory. Earlier versions created a directory literally named `~` in the working directory. If Gordon finds one at startup, it stops and prints its path: stop the old process, move the data to the expected directory, then start Gordon again.
 - Every path in `gordon.toml` that starts with `~/` now points to the home directory, including log and backup paths. Earlier versions wrote logs and backups under a directory literally named `~` in the working directory of the service. Before you start Gordon, move `./~/.gordon/backups` (or your configured path) from that working directory to the same path under the home directory. Gordon refuses to start while a literal backup directory is there. Old logs are not checked: move or delete them.
 - An error saying `./gordon.toml is not read` means that `/etc/gordon` and `~/.config/gordon` hold no config, but the current directory does. Pass `--config <path>`, or move the file to one of those directories.
 - `gordon auth token` commands apply the same `GORDON_*` variables and token secret source as the server. With the `unsafe` backend, `auth.token_secret` is a file name under `{data_dir}/secrets/`, never the secret itself.
@@ -76,6 +80,7 @@ Gordon now serves the registry domain itself and sees the real client address. B
 ## Entrypoints and connection limits
 
 - App, external, registry, admin, and CI hosts answer only on their own entrypoint: `edge`, or the only route-capable one. Set `http_routes = true` on another entrypoint that must serve them too, for example a plain HTTP entrypoint behind a CDN. ACME HTTP-01 and HTTPS redirects need no change.
+- With several `smart_tcp` or `tls_mux` entrypoints and none named `edge`, only those with `http_routes = true` serve hosts. If none opts in, startup and reload fail when `server.ci_domain` is set, or when authentication is enabled and `server.registry_domain` (or `server.gordon_domain`) is set. Name one entrypoint `edge` or set `http_routes = true`.
 - One source address can hold 256 TCP connections and 1024 UDP sessions per entrypoint. Private peers and the networks in `api.rate_limit.trusted_proxies` and `server.proxy_allowed_ips` are exempt. Add other proxies to `traffic.source_limit_exempt`. See [Limits per Source](./config/traffic.md#limits-per-source).
 - One client address can have 500 requests in progress on the public proxy (`429` above), and one host 8000 (`503` above). Raise `server.max_concurrent_requests_per_client` for large offices behind one address, and both limits for apps with many event streams or WebSockets. Behind a CDN, set `api.rate_limit.trusted_proxies`. See [Request Limits](./config/server.md#request-limits).
 - `server.proxy_allowed_ips` also restricts app and external-route hosts over HTTPS. If you set it, add the networks of clients that connect directly over HTTPS (for example `100.64.0.0/10`) before you upgrade, or those clients get `403 Forbidden`.
@@ -102,6 +107,7 @@ With `auth.enabled = false`, the registry requires the internal credentials of t
 - The CLI and `gordon images push` no longer follow a redirect to another host, port or scheme. Only `http` to `https` on the same host is allowed. Set the remote to its final URL.
 - Changing the URL of a saved remote, or removing the remote, deletes its token from `pass`. Log in again with `gordon auth login --remote <name> --token-file <path>`.
 - `gordon apps logs` and `gordon daemon logs` remove terminal control sequences, including colors.
+- An error of a remote server is shown without terminal control characters.
 - `gordon ca export` refuses a remote response with anything beside the one certificate.
 - `gordon ca install` prints the certificate name, data directory and fingerprint on stderr.
 - `gordon daemon reload` names the changed settings that need a restart. The admin API returns them in `restart_required`. Reload no longer waits for open connections. See [Requires restart](./config/index.md#requires-restart).
