@@ -59,7 +59,7 @@ gordon remotes add <name> <url> [options]
 
 | Option | Description |
 |--------|-------------|
-| `--token` | Store token directly in config |
+| `--token-file` | Read the token from a mode 0600 file and store it in `remotes.toml` |
 | `--token-env` | Store environment variable name (token resolved at runtime) |
 | `--insecure` | Skip TLS certificate verification for this remote |
 
@@ -69,8 +69,8 @@ gordon remotes add <name> <url> [options]
 # Basic (no token)
 gordon remotes add prod https://gordon.mydomain.com
 
-# With direct token
-gordon remotes add prod https://gordon.mydomain.com --token eyJ...
+# With a token from a mode 0600 file
+gordon remotes add prod https://gordon.mydomain.com --token-file ~/.config/gordon/token
 
 # With environment variable reference (recommended)
 gordon remotes add prod https://gordon.mydomain.com --token-env PROD_TOKEN
@@ -106,7 +106,7 @@ At runtime, Gordon reads `$PROD_TOKEN` from the environment.
 **Option 3: Direct Token Storage**
 
 ```bash
-gordon remotes add prod https://gordon.mydomain.com --token eyJ...
+gordon remotes add prod https://gordon.mydomain.com --token-file ~/.config/gordon/token
 ```
 
 The token is stored directly in `~/.config/gordon/remotes.toml`. Ensure restricted permissions:
@@ -162,7 +162,7 @@ gordon remotes use <name>
 
 ### Description
 
-When a remote is active, it's used automatically for most remote-capable commands without needing to specify `--remote` and `--token`.
+When a remote is active, it's used automatically for most remote-capable commands without needing to specify `--remote` and `--token-file`.
 
 If no remote is active and you do not pass `--remote`, Gordon can also auto-infer a saved remote for `gordon images push` and `gordon images tags <repository>`. It only auto-selects when exactly one saved remote matches. Ambiguous matches and probe failures require an explicit `--remote`.
 
@@ -187,7 +187,7 @@ gordon remotes use prod
 Set or update the authentication token for a saved remote.
 
 ```bash
-gordon remotes set-token <name> <token>
+gordon remotes set-token <name> --token-file <path>
 ```
 
 ### Arguments
@@ -195,7 +195,8 @@ gordon remotes set-token <name> <token>
 | Argument | Description |
 |----------|-------------|
 | `<name>` | Name of the remote |
-| `<token>` | The JWT token to set |
+| `--token-file` | **Required.** Read the token from a mode 0600 file |
+| `--json` | Output as JSON |
 
 ### Description
 
@@ -207,14 +208,14 @@ This command is useful when:
 ### Examples
 
 ```bash
-# Set token for prod remote
-gordon remotes set-token prod eyJhbGciOiJIUzI1NiIs...
+# Create a file only you can read, without the token in the shell history.
+# Paste the token, press Enter, then Ctrl-D
+mkdir -p ~/.config/gordon
+install -m 600 /dev/null ~/.config/gordon/token
+cat > ~/.config/gordon/token
 
-# Set token from file
-gordon remotes set-token staging $(cat token.txt)
-
-# Set token from environment variable
-gordon remotes set-token prod "$GORDON_TOKEN"
+gordon remotes set-token prod --token-file ~/.config/gordon/token
+rm ~/.config/gordon/token
 ```
 
 ### Output
@@ -246,9 +247,6 @@ token = "eyJ..."
 
 When multiple sources specify remote or token, the CLI uses this priority:
 
-For aggregate views, `--remote` and `GORDON_REMOTE` are the explicit single-target selectors. Without either one, those commands aggregate local + saved remotes even when an active remote exists.
-Auto-inference is not used for those aggregate views.
-
 **Remote target selection:**
 1. `--remote` flag
 2. `GORDON_REMOTE` environment variable
@@ -256,17 +254,18 @@ Auto-inference is not used for those aggregate views.
 4. Auto-inferred saved remote for supported target-based commands
 
 **Token:**
-1. `--token` flag
+1. `--token-file` flag
 2. `GORDON_TOKEN` environment variable
-3. Token from client config (`gordon.toml`)
-4. `pass` store (`gordon/remotes/<name>/token`)
-5. Token from active remote in `remotes.toml`
+3. `token` of the selected remote in `remotes.toml`
+4. Environment variable named by `token_env` of that remote
+5. `pass` store (`gordon/remotes/<name>/token`)
+
+A URL that is not a saved remote only uses 1 and 2.
 
 **Insecure TLS:**
 1. `--insecure` flag
 2. `GORDON_INSECURE` environment variable (`true`/`false`)
-3. `[client] insecure_tls` in `gordon.toml`
-4. `insecure_tls` from the selected remote in `remotes.toml`
+3. `insecure_tls` from the selected remote in `remotes.toml`
 
 This allows overriding specific values while keeping defaults:
 
@@ -315,7 +314,7 @@ steps:
 
 ```bash
 # Compare one target at a time
-gordon daemon status --remote https://gordon.example.com --token $PROD_TOKEN
+GORDON_TOKEN="$PROD_TOKEN" gordon daemon status --remote https://gordon.example.com
 GORDON_REMOTE=staging gordon daemon status
 
 # Or switch between active remotes for other commands

@@ -145,9 +145,16 @@ Save this token securely -- you will use it to authenticate with your Gordon ser
 On your local machine:
 
 ```bash
+# Save the token from step 7: paste it, press Enter, then Ctrl-D
+mkdir -p ~/.config/gordon
+install -m 600 /dev/null ~/.config/gordon/token
+cat > ~/.config/gordon/token
+
 # Save and select your Gordon remote (one-time)
-gordon remotes add prod https://gordon.mydomain.com --token <your-token>
+gordon remotes add prod https://gordon.mydomain.com
+gordon remotes set-token prod --token-file ~/.config/gordon/token
 gordon remotes use prod
+rm ~/.config/gordon/token
 
 # Build and push the image (OCI transfer only, never deploys)
 gordon images push myapp --build --remote prod

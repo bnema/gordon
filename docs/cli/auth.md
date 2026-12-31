@@ -24,20 +24,21 @@ Manage Gordon server authentication tokens.
 Store a pre-generated token for a remote Gordon server.
 
 ```bash
-gordon auth login --token <token> [options]
+gordon auth login [--token-file <path>] [options]
 ```
 
 ### Options
 
 | Option | Description |
 |--------|-------------|
-| `-t, --token` | **Required.** Authentication token to store |
+| `--token-file` | Read the token to store from a mode 0600 file |
+| `--json` | Output as JSON |
 
 Use the global `--remote, -r` flag to target a specific remote. See [CLI Overview](./index.md).
 
 ### Description
 
-Stores a token for use with a remote Gordon server. The `--token` flag is required — generate a token on the server with `gordon auth token generate`.
+With `--token-file`, stores a token for use with a remote Gordon server. Without it, verifies the stored token. Generate a token on the server with `gordon auth token generate`.
 
 When [pass](https://www.passwordstore.org/) is available, the token is stored encrypted at `gordon/remotes/<name>/token` and plaintext fields are cleared from `remotes.toml`. When `pass` is unavailable, the token is stored in plaintext with a warning.
 
@@ -45,9 +46,16 @@ The token is verified against `/admin/status` on a best-effort basis.
 
 ### Examples
 
+Put the token in a file that only you can read. This keeps it out of the shell history and the process list:
+
 ```bash
-gordon auth login --token <token>
-gordon auth login --remote prod --token <token>
+# Paste the token, press Enter, then Ctrl-D
+mkdir -p ~/.config/gordon
+install -m 600 /dev/null ~/.config/gordon/token
+cat > ~/.config/gordon/token
+
+gordon auth login --token-file ~/.config/gordon/token
+gordon auth login --remote prod --token-file ~/.config/gordon/token
 ```
 
 ### Output
@@ -55,7 +63,7 @@ gordon auth login --remote prod --token <token>
 When `pass` is available:
 
 ```text
-Token stored in pass for remote 'prod'
+Token stored for remote 'prod'
 ```
 
 When `pass` is not available:
