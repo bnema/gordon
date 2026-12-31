@@ -103,3 +103,20 @@ func CorruptRecordForTest(s *Store, app, record string) error {
 		return intents.Put([]byte("apply-broken"), []byte("{nope"))
 	})
 }
+
+// PutRawRecordForTest writes exact bytes under one key of an app's bucket, or
+// of one of its sub-buckets.
+func PutRawRecordForTest(s *Store, app, sub, key string, raw []byte) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		bucket, err := appBucket(tx, app, true)
+		if err != nil {
+			return err
+		}
+		if sub != "" {
+			if bucket, err = subBucket(bucket, []byte(sub), true); err != nil {
+				return err
+			}
+		}
+		return bucket.Put([]byte(key), raw)
+	})
+}

@@ -6,6 +6,7 @@
 package appstate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -228,8 +229,14 @@ func marshal(v any) ([]byte, error) {
 // checkpointRecord names the global checkpoint in corrupt-record errors.
 const checkpointRecord = "checkpoint"
 
-// unmarshal decodes JSON; broken payloads map to ErrAppStateCorrupt.
+// unmarshal decodes JSON; broken payloads map to ErrAppStateCorrupt. So does
+// null for a record that must be an object: it would decode into a zero value
+// that reads as real state. Only the list of recovery inhibitions may be null.
 func unmarshal(raw []byte, v any, what string) error {
+	_, list := v.(*[]domain.AppRecoveryInhibition)
+	if !list && string(bytes.TrimSpace(raw)) == "null" {
+		return &corruptRecord{record: what}
+	}
 	if err := json.Unmarshal(raw, v); err != nil {
 		return &corruptRecord{record: what}
 	}
