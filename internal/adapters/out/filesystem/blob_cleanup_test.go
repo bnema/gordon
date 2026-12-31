@@ -10,6 +10,8 @@ import (
 	"bnema.dev/zerowrap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/bnema/gordon/internal/domain"
 )
 
 func TestBlobStorage_CleanupStaleUploads_RemovesOldFiles(t *testing.T) {
@@ -124,4 +126,66 @@ func TestBlobStorage_CleanupStaleUploads_MixedAges(t *testing.T) {
 	assert.Equal(t, int64(2048), bytes)
 	assert.NoFileExists(t, stalePath)
 	assert.FileExists(t, recentPath)
+}
+
+// Finalizing runs under the registry lock prune waits for, so it must not
+// wait for another request that is still sending to the same upload.
+func TestBlobStorage_FinishBlobUpload_RefusesUploadInUse(t *testing.T) {
+	bs, err := NewBlobStorage(t.TempDir(), zerowrap.Default())
+	require.NoError(t, err)
+	id, err := bs.StartBlobUpload("team/a")
+	require.NoError(t, err)
+	body := &blockingBody{started: make(chan struct{}), release: make(chan struct{})}
+	appended := make(chan error, 1)
+	go func() {
+		_, err := bs.AppendBlobChunk("team/a", id, body, -1, 1<<20)
+		appended <- err
+	}()
+	<-body.started
+
+	finished := make(chan error, 1)
+	const empty = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	go func() { finished <- bs.FinishBlobUpload("team/a", id, empty) }()
+	select {
+	case err := <-finished:
+		require.ErrorIs(t, err, domain.ErrUploadInUse)
+	case <-time.After(5 * time.Second):
+		t.Error("finalizing waits for a client-paced upload")
+	}
+	close(body.release)
+	require.NoError(t, <-appended)
+	require.NoError(t, bs.FinishBlobUpload("team/a", id, empty))
+}
+
+func TestBlobStorage_StartBlobUpload_BoundsPendingUploads(t *testing.T) {
+	root := t.TempDir()
+	bs, err := NewBlobStorage(root, zerowrap.Default())
+	require.NoError(t, err)
+	var first string
+	for i := range maxPendingUploadsPerRepository {
+		id, err := bs.StartBlobUpload("team/a")
+		require.NoError(t, err)
+		if i == 0 {
+			first = id
+		}
+	}
+	_, err = bs.StartBlobUpload("team/a")
+	require.ErrorIs(t, err, domain.ErrTooManyUploads)
+	_, err = bs.StartBlobUpload("team/b")
+	require.NoError(t, err, "other repositories are not affected")
+
+	require.NoError(t, bs.CancelBlobUpload("team/a", first))
+	second, err := bs.StartBlobUpload("team/a")
+	require.NoError(t, err, "a finished or canceled upload frees its place")
+
+	// Abandoned uploads expire without a prune run, also after a restart.
+	uploadPath, err := bs.getUploadPath(second)
+	require.NoError(t, err)
+	stale := time.Now().Add(-48 * time.Hour)
+	require.NoError(t, os.Chtimes(uploadPath, stale, stale))
+	bs, err = NewBlobStorage(root, zerowrap.Default())
+	require.NoError(t, err)
+	_, err = bs.StartBlobUpload("team/a")
+	require.NoError(t, err)
+	assert.NoFileExists(t, uploadPath)
 }

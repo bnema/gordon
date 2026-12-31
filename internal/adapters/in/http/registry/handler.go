@@ -293,6 +293,14 @@ func (h *Handler) handlePutManifest(w http.ResponseWriter, r *http.Request) {
 			h.sendRegistryError(w, http.StatusBadRequest, "DIGEST_INVALID", "manifest digest does not match content")
 			return
 		}
+		if errors.Is(err, domain.ErrManifestUnsupported) {
+			h.sendRegistryError(w, http.StatusBadRequest, "MANIFEST_INVALID", "unsupported manifest type")
+			return
+		}
+		if errors.Is(err, domain.ErrManifestNameReserved) {
+			h.sendRegistryError(w, http.StatusBadRequest, "NAME_INVALID", "repository or tag name is reserved")
+			return
+		}
 		if errors.Is(err, domain.ErrManifestBlobUnknown) {
 			h.sendRegistryError(w, http.StatusBadRequest, "MANIFEST_BLOB_UNKNOWN", "manifest references unknown content")
 			return
@@ -333,6 +341,11 @@ func (h *Handler) handleStartBlobUpload(w http.ResponseWriter, r *http.Request) 
 	log.Debug().Str("name", name).Msg("starting blob upload")
 
 	uuid, err := h.registrySvc.StartUpload(ctx, name)
+	if errors.Is(err, domain.ErrTooManyUploads) {
+		log.Warn().Str("name", name).Msg("blob upload refused: too many unfinished uploads")
+		h.sendRegistryError(w, http.StatusTooManyRequests, "TOOMANYREQUESTS", "too many unfinished uploads")
+		return
+	}
 	if err != nil {
 		log.Error().Err(err).Msg("failed to start blob upload")
 		h.sendRegistryError(w, http.StatusInternalServerError, "BLOB_UPLOAD_UNKNOWN", "failed to start upload")
@@ -411,14 +424,7 @@ func (h *Handler) handleBlobUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "PUT" && digest != "" {
 		if err := h.registrySvc.FinishUpload(ctx, name, uuid, digest); err != nil {
 			log.Error().Err(err).Str("digest", digest).Msg("failed to finalize blob upload")
-			if errors.Is(err, domain.ErrUploadNotFound) {
-				h.sendRegistryError(w, http.StatusNotFound, "BLOB_UPLOAD_UNKNOWN", "blob upload unknown")
-				return
-			}
-			if !h.cancelUploadAfterError(w, ctx, name, uuid, "failed to cancel invalid blob upload") {
-				return
-			}
-			h.sendRegistryError(w, http.StatusBadRequest, "DIGEST_INVALID", "digest mismatch")
+			h.sendFinishUploadError(w, ctx, name, uuid, err)
 			return
 		}
 
@@ -435,6 +441,19 @@ func (h *Handler) handleBlobUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Docker-Upload-UUID", uuid)
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// sendFinishUploadError answers a failed finalization. The upload is canceled
+// only when its content is invalid, never when another request still writes it.
+func (h *Handler) sendFinishUploadError(w http.ResponseWriter, ctx context.Context, name, uuid string, err error) {
+	switch {
+	case errors.Is(err, domain.ErrUploadNotFound):
+		h.sendRegistryError(w, http.StatusNotFound, "BLOB_UPLOAD_UNKNOWN", "blob upload unknown")
+	case errors.Is(err, domain.ErrUploadInUse):
+		h.sendRegistryError(w, http.StatusConflict, "BLOB_UPLOAD_INVALID", "blob upload is in use")
+	case h.cancelUploadAfterError(w, ctx, name, uuid, "failed to cancel invalid blob upload"):
+		h.sendRegistryError(w, http.StatusBadRequest, "DIGEST_INVALID", "digest mismatch")
+	}
 }
 
 func (h *Handler) cancelUploadAfterError(w http.ResponseWriter, ctx context.Context, name, uuid, message string) bool {

@@ -26,6 +26,10 @@ type BlobStorage struct {
 	rootDir     string
 	log         zerowrap.Logger
 	uploadLocks sync.Map
+
+	// pendingMu makes counting unfinished uploads and adding one atomic.
+	pendingMu sync.Mutex
+	lastSweep time.Time
 }
 
 // NewBlobStorage creates a new filesystem blob storage instance.
@@ -243,6 +247,12 @@ func (s *BlobStorage) GetBlobModTime(digest string) (time.Time, error) {
 
 // StartBlobUpload starts a new blob upload and returns the upload UUID.
 func (s *BlobStorage) StartBlobUpload(name string) (string, error) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	if err := s.admitUpload(name); err != nil {
+		return "", err
+	}
+
 	uploadID := uuid.New().String()
 
 	uploadPath, err := s.getUploadPath(uploadID)
@@ -296,9 +306,11 @@ func (s *BlobStorage) verifyUploadRepository(uploadPath, name string) error {
 	return nil
 }
 
-// uploadRepoPath returns the sidecar recording an upload's repository.
+// uploadRepoSuffix names the sidecar recording an upload's repository.
+const uploadRepoSuffix = ".repo"
+
 func uploadRepoPath(uploadPath string) string {
-	return uploadPath + ".repo"
+	return uploadPath + uploadRepoSuffix
 }
 
 // AppendBlobChunk appends data to an in-progress upload.
@@ -425,8 +437,12 @@ func (s *BlobStorage) FinishBlobUpload(name, uuid, digest string) error {
 		return err
 	}
 
+	// The caller holds the registry lock prune waits for, and an append holds
+	// this one for as long as its client keeps sending: refuse, never wait.
 	mu := s.getUploadLock(uuid)
-	mu.Lock()
+	if !mu.TryLock() {
+		return fmt.Errorf("%w: %s", domain.ErrUploadInUse, uuid)
+	}
 	var finalized bool
 	defer func() {
 		mu.Unlock()
@@ -576,8 +592,8 @@ func (s *BlobStorage) CleanupStaleUploads(maxAge time.Duration) (int, int64, err
 		if entry.IsDir() {
 			continue
 		}
-		if strings.HasSuffix(entry.Name(), ".repo") {
-			uploadPath := filepath.Join(uploadsDir, strings.TrimSuffix(entry.Name(), ".repo"))
+		if strings.HasSuffix(entry.Name(), uploadRepoSuffix) {
+			uploadPath := filepath.Join(uploadsDir, strings.TrimSuffix(entry.Name(), uploadRepoSuffix))
 			if _, err := os.Stat(uploadPath); os.IsNotExist(err) {
 				if err := os.Remove(filepath.Join(uploadsDir, entry.Name())); err != nil && !os.IsNotExist(err) {
 					s.log.Warn().Err(err).Str("file", entry.Name()).Msg("failed to remove orphan upload sidecar")

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -18,15 +17,7 @@ import (
 	"github.com/bnema/gordon/internal/domain"
 	"github.com/bnema/gordon/internal/usecase/pruneguard"
 	"github.com/bnema/gordon/internal/usecase/registrystate"
-)
-
-// Supported OCI/Docker manifest media types. Anything else makes the
-// content behind it unknown rather than unreferenced.
-const (
-	mediaTypeDockerManifest     = "application/vnd.docker.distribution.manifest.v2+json"
-	mediaTypeDockerManifestList = "application/vnd.docker.distribution.manifest.list.v2+json"
-	mediaTypeOCIManifest        = "application/vnd.oci.image.manifest.v1+json"
-	mediaTypeOCIImageIndex      = "application/vnd.oci.image.index.v1+json"
+	"github.com/bnema/gordon/pkg/manifest"
 )
 
 // WithPrunePorts wires the prune ports: the coherent protection store,
@@ -216,19 +207,27 @@ func (s *Service) planRegistry(snapshot *domain.PruneProtectionSnapshot, keepLas
 
 	var tags []pruneguard.RegistryTagCandidate
 	var gaps []domain.InventoryGap
+	incomplete := make(map[string]struct{})
 	for _, repository := range repositories {
 		repositoryTags, repositoryGaps := s.inventoryRepository(repository)
+		if len(repositoryGaps) > 0 {
+			incomplete[repository] = struct{}{}
+		}
 		tags = append(tags, repositoryTags...)
 		gaps = append(gaps, repositoryGaps...)
 	}
 
-	complete := len(gaps) == 0
+	// Deleting a named tag removes only its own file, so a gap matters to the
+	// tags of its repository. Blobs are shared: any gap makes the whole
+	// closure incomplete.
 	verdicts := pruneguard.PlanRegistryTags(pruneguard.RegistryPlanInput{
-		Tags:     tags,
-		Snapshot: snapshot,
-		KeepLast: keepLast,
-		Complete: complete,
+		Tags:                   tags,
+		Snapshot:               snapshot,
+		KeepLast:               keepLast,
+		Complete:               true,
+		IncompleteRepositories: incomplete,
 	})
+	complete := len(gaps) == 0
 
 	closure := s.buildRetainedClosure(snapshot, verdicts, tags, complete, repositories)
 	s.protectClosureTags(verdicts, closure)
@@ -332,7 +331,7 @@ func (s *Service) inventoryRepository(repository string) ([]pruneguard.RegistryT
 			continue
 		}
 		digest := digestOfManifest(data)
-		_, mediaType, err := parseManifestDocument(data)
+		references, err := manifest.ParseReferences(data)
 		if err != nil {
 			gaps = append(gaps, domain.InventoryGap{
 				Source: domain.InventorySourceManifests,
@@ -342,7 +341,7 @@ func (s *Service) inventoryRepository(repository string) ([]pruneguard.RegistryT
 			candidates = append(candidates, candidate)
 			continue
 		}
-		if !supportedManifestMediaType(mediaType) {
+		if !references.Supported() {
 			gaps = append(gaps, domain.InventoryGap{
 				Source: domain.InventorySourceManifests,
 				Reason: domain.PruneReasonUnknownMediaType,
@@ -559,6 +558,9 @@ type indexEntry struct {
 type closure struct {
 	digests map[string]struct{}
 	visited map[string]struct{}
+	// read holds every manifest whose file was found, so one manifest is
+	// read once however many indexes list it.
+	read map[string]struct{}
 	// manifests holds every manifest read successfully, keyed by
 	// repository and lowercased reference or digest. An absent index
 	// child is never a member.
@@ -572,6 +574,7 @@ func newClosure() *closure {
 	return &closure{
 		digests:   make(map[string]struct{}),
 		visited:   make(map[string]struct{}),
+		read:      make(map[string]struct{}),
 		manifests: make(map[string]struct{}),
 		complete:  true,
 	}
@@ -613,14 +616,21 @@ func (s *Service) traverseClosure(root retainedRoot, c *closure) {
 	}
 	c.visited[visitKey] = struct{}{}
 
+	readKey := root.Repository + "\x00" + root.Reference
+	if _, done := c.read[readKey]; done {
+		return
+	}
 	data, _, err := s.manifestStorage.GetManifest(root.Repository, root.Reference)
+	if !errors.Is(err, domain.ErrManifestNotFound) {
+		c.read[readKey] = struct{}{}
+	}
 	if err != nil && root.Parent != nil && errors.Is(err, domain.ErrManifestNotFound) {
 		// A child listed by a readable index is known absent: it
 		// contributes no references.
 		c.warnings = append(c.warnings, absentIndexChildWarning(root))
 		return
 	}
-	references, mediaType, gap := readRetainedManifest(root, data, err)
+	references, gap := readRetainedManifest(root, data, err)
 	if gap != nil {
 		c.complete = false
 		c.gaps = append(c.gaps, *gap)
@@ -634,15 +644,15 @@ func (s *Service) traverseClosure(root retainedRoot, c *closure) {
 	c.manifests[closureKey(root.Repository, root.Reference)] = struct{}{}
 	c.manifests[closureKey(root.Repository, manifestDigest)] = struct{}{}
 
-	for _, digest := range references.blobs {
+	for _, digest := range references.Blobs {
 		c.digests[digest] = struct{}{}
 	}
-	isIndex := mediaType == mediaTypeOCIImageIndex || mediaType == mediaTypeDockerManifestList
-	for _, child := range references.childManifests {
-		c.digests[child.digest] = struct{}{}
-		next := retainedRoot{Repository: root.Repository, Reference: child.digest}
-		if isIndex && child.indexEntry {
-			next.Parent = &indexEntry{IndexRef: root.Reference, IndexDigest: manifestDigest, Platform: child.platform}
+	isIndex := references.IsIndex()
+	for _, child := range references.Children {
+		c.digests[child.Digest] = struct{}{}
+		next := retainedRoot{Repository: root.Repository, Reference: child.Digest}
+		if isIndex && child.IndexEntry {
+			next.Parent = &indexEntry{IndexRef: root.Reference, IndexDigest: manifestDigest, Platform: child.Platform}
 		}
 		s.traverseClosure(next, c)
 	}
@@ -650,31 +660,31 @@ func (s *Service) traverseClosure(root retainedRoot, c *closure) {
 
 // readRetainedManifest parses one retained manifest read. It returns a
 // gap when the read failed or the document cannot be trusted.
-func readRetainedManifest(root retainedRoot, data []byte, readErr error) (manifestReferences, string, *domain.InventoryGap) {
+func readRetainedManifest(root retainedRoot, data []byte, readErr error) (manifest.References, *domain.InventoryGap) {
 	ref := root.Repository + "@" + root.Reference
 	if readErr != nil {
-		return manifestReferences{}, "", &domain.InventoryGap{
+		return manifest.References{}, &domain.InventoryGap{
 			Source: domain.InventorySourceManifests,
 			Reason: domain.PruneReasonUnknownManifest,
 			Detail: manifestReadFailureDetail("retained manifest", ref, readErr),
 		}
 	}
-	references, mediaType, err := parseManifestDocument(data)
+	references, err := manifest.ParseReferences(data)
 	if err != nil {
-		return manifestReferences{}, "", &domain.InventoryGap{
+		return manifest.References{}, &domain.InventoryGap{
 			Source: domain.InventorySourceManifests,
 			Reason: domain.PruneReasonUnknownManifest,
 			Detail: "retained manifest parse failed for " + ref + ": " + gapErrorText(err),
 		}
 	}
-	if !supportedManifestMediaType(mediaType) {
-		return manifestReferences{}, "", &domain.InventoryGap{
+	if !references.Supported() {
+		return manifest.References{}, &domain.InventoryGap{
 			Source: domain.InventorySourceManifests,
 			Reason: domain.PruneReasonUnknownMediaType,
 			Detail: "retained manifest media type unsupported for " + ref,
 		}
 	}
-	return references, mediaType, nil
+	return references, nil
 }
 
 // absentIndexChildWarning names the repository, the index, and the
@@ -756,119 +766,6 @@ func (s *Service) executeRegistry(ctx context.Context, plan *domain.PrunePlan, r
 	report.Registry.UploadsRemoved = uploadsRemoved
 	report.Registry.UploadSpaceReclaimed = uploadBytes
 	return nil
-}
-
-// manifestReferences is the parsed reference set of one manifest.
-type manifestReferences struct {
-	blobs          []string
-	childManifests []childManifest
-}
-
-// childManifest is one manifest referenced by another manifest.
-type childManifest struct {
-	digest string
-	// indexEntry is true for a manifests[] entry, false for a subject.
-	indexEntry bool
-	// platform describes the entry, e.g. linux/amd64 or attestation.
-	platform string
-}
-
-// manifestDescriptor is one manifests[] entry of an index.
-type manifestDescriptor struct {
-	Digest   string `json:"digest"`
-	Platform *struct {
-		OS           string `json:"os"`
-		Architecture string `json:"architecture"`
-		Variant      string `json:"variant"`
-	} `json:"platform"`
-	Annotations map[string]string `json:"annotations"`
-}
-
-// describe renders the platform of an index entry for operator output.
-func (d manifestDescriptor) describe() string {
-	if kind := d.Annotations["vnd.docker.reference.type"]; kind != "" {
-		return kind
-	}
-	if d.Platform == nil || d.Platform.OS == "" {
-		return ""
-	}
-	platform := d.Platform.OS + "/" + d.Platform.Architecture
-	if d.Platform.Variant != "" {
-		platform += "/" + d.Platform.Variant
-	}
-	return platform
-}
-
-// parseManifestDocument parses one manifest and reports its media type.
-func parseManifestDocument(data []byte) (manifestReferences, string, error) {
-	var document struct {
-		MediaType     string `json:"mediaType"`
-		SchemaVersion int    `json:"schemaVersion"`
-		Config        struct {
-			Digest string `json:"digest"`
-		} `json:"config"`
-		Layers []struct {
-			Digest string `json:"digest"`
-		} `json:"layers"`
-		Manifests []manifestDescriptor `json:"manifests"`
-		Subject   *struct {
-			Digest string `json:"digest"`
-		} `json:"subject"`
-	}
-	if err := json.Unmarshal(data, &document); err != nil {
-		return manifestReferences{}, "", err
-	}
-
-	refs := manifestReferences{
-		blobs:          make([]string, 0, len(document.Layers)+1),
-		childManifests: make([]childManifest, 0, len(document.Manifests)+1),
-	}
-	if document.Config.Digest != "" {
-		refs.blobs = append(refs.blobs, document.Config.Digest)
-	}
-	for _, layer := range document.Layers {
-		if layer.Digest != "" {
-			refs.blobs = append(refs.blobs, layer.Digest)
-		}
-	}
-	for _, child := range document.Manifests {
-		if child.Digest != "" {
-			refs.childManifests = append(refs.childManifests, childManifest{
-				digest: child.Digest, indexEntry: true, platform: child.describe(),
-			})
-		}
-	}
-	if document.Subject != nil && document.Subject.Digest != "" {
-		refs.childManifests = append(refs.childManifests, childManifest{digest: document.Subject.Digest})
-	}
-
-	mediaType := document.MediaType
-	if mediaType == "" {
-		// Older clients omit mediaType. Infer from the shape: a
-		// document with manifests is an index, one with layers and a
-		// config is a manifest. Anything else is unsupported.
-		switch {
-		case len(document.Manifests) > 0:
-			mediaType = mediaTypeOCIImageIndex
-		case document.Config.Digest != "" || len(document.Layers) > 0:
-			mediaType = mediaTypeOCIManifest
-		}
-	}
-	return refs, mediaType, nil
-}
-
-// supportedManifestMediaType reports whether the closure walker can
-// trust the reference set of a manifest with this media type.
-func supportedManifestMediaType(mediaType string) bool {
-	switch mediaType {
-	case mediaTypeDockerManifest, mediaTypeDockerManifestList, mediaTypeOCIManifest, mediaTypeOCIImageIndex:
-		return true
-	default:
-		// digest-addressed content often carries a content type that
-		// does not name a media type; treat it as supported only when
-		// it is one of the known values above.
-		return false
-	}
 }
 
 // digestOfManifest returns the sha256 digest of a stored manifest body.

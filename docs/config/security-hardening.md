@@ -15,6 +15,8 @@ max_blob_size = "1GB"
 - `max_blob_chunk_size` limits a single upload chunk.
 - `max_blob_size` limits the cumulative blob/layer upload size.
 - Exceeding either limit returns an OCI-compatible size error and the failed upload is cleaned up.
+- At most 100 unfinished uploads per repository and 1000 in total are kept. Further uploads get `429` until one finishes, is canceled, or is 24 hours old.
+- Only Docker and OCI image manifests and indexes are accepted. Repository path components `manifests` and `tags.json` (after the first component) and tags ending in `.contenttype` are reserved.
 
 ## Admin logs permission
 

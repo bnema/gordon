@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"bnema.dev/zerowrap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -599,4 +601,32 @@ func TestManifestStorage_RemoveFromTagsList_CleansLegacyDigestEntries(t *testing
 	assert.NotContains(t, tagsAfter, "v2.0")
 	assert.NotContains(t, tagsAfter, "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
 	assert.NotContains(t, tagsAfter, "sha256:a6b1c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+}
+
+// A lost tag entry would later look unreferenced to prune.
+func TestManifestStorage_ConcurrentTagPushesKeepEveryTag(t *testing.T) {
+	storage, err := NewManifestStorage(t.TempDir(), zerowrap.Default())
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Go(func() {
+			assert.NoError(t, storage.PutManifest("app", fmt.Sprintf("v%d", i), "application/json", []byte("{}")))
+		})
+	}
+	wg.Wait()
+	tags, err := storage.ListTags("app")
+	require.NoError(t, err)
+	assert.Len(t, tags, 50)
+}
+
+func TestManifestStorage_ManifestExists(t *testing.T) {
+	storage, err := NewManifestStorage(t.TempDir(), zerowrap.Default())
+	require.NoError(t, err)
+	require.NoError(t, storage.PutManifest("app", "v1", "application/json", []byte("{}")))
+	exists, err := storage.ManifestExists("app", "v1")
+	require.NoError(t, err)
+	assert.True(t, exists)
+	exists, err = storage.ManifestExists("app", "v2")
+	require.NoError(t, err)
+	assert.False(t, exists)
 }

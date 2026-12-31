@@ -250,7 +250,7 @@ Gordon prunes by ownership, not by name or age. Each candidate gets one verdict:
 | `protected` | A durable fact claims it: a desired or active app service (including stopped apps), a recovery inhibition, a staged or committed apply intent, an unfinished operation journal entry, container use, a pending upload, an ownership record, or the OCI closure of any of those. It survives. |
 | `unknown` | A fact needed to prove it safe was missing, unreadable, or unsupported. It survives. |
 
-Runtime images used by any container, running or stopped, always survive. Registry blobs reachable from a retained or protected manifest survive, including blobs shared with another tag. When a retained manifest cannot be read, the blobs whose safety depended on it become `unknown` rather than eligible.
+Runtime images used by any container, running or stopped, always survive. Registry blobs reachable from a retained or protected manifest survive, including blobs shared with another tag. When a retained manifest cannot be read, the blobs whose safety depended on it, and tags of the same repository outside the window, become `unknown` rather than eligible.
 
 A tag whose name is a manifest read in a retained closure of the same repository (for example a legacy `tags.json` entry such as `sha256:...`) is `protected`, together with its own content, so retention never removes a manifest that a retained index or digest pin needs. While any retained manifest is unreadable, digest-named tags outside the window stay `unknown`.
 

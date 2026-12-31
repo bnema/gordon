@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/sha512"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +20,7 @@ import (
 	"github.com/bnema/gordon/internal/boundaries/out"
 	"github.com/bnema/gordon/internal/domain"
 	"github.com/bnema/gordon/internal/usecase/registrystate"
+	"github.com/bnema/gordon/pkg/manifest"
 	"github.com/bnema/gordon/pkg/validation"
 )
 
@@ -86,6 +86,10 @@ func (s *Service) GetManifest(ctx context.Context, name, reference string) (*dom
 
 // PutManifest stores a manifest and returns the calculated digest.
 func (s *Service) PutManifest(ctx context.Context, manifest *domain.Manifest) (string, error) {
+	if err := validateStorageNames(manifest.Name, manifest.Reference); err != nil {
+		return "", err
+	}
+
 	s.mutationMu.RLock()
 	defer s.mutationMu.RUnlock()
 
@@ -120,14 +124,15 @@ func (s *Service) PutManifest(ctx context.Context, manifest *domain.Manifest) (s
 		digest = manifest.Reference
 	}
 
-	if err := s.validateManifestBlobs(manifest.Name, manifest.Data); err != nil {
-		return "", log.WrapErr(err, "manifest references unowned content")
+	referenced, err := s.validateManifest(ctx, manifest.Name, manifest.Data)
+	if err != nil {
+		return "", log.WrapErr(err, "manifest refused")
 	}
 
 	if err := s.manifestStorage.PutManifest(manifest.Name, manifest.Reference, manifest.ContentType, manifest.Data); err != nil {
 		return "", log.WrapErr(err, "failed to store manifest")
 	}
-	s.registryState.MarkPublished(manifestReferencedDigests(manifest.Data))
+	s.registryState.MarkPublished(referenced)
 
 	// Record push metrics
 	if s.metrics != nil {
@@ -219,62 +224,83 @@ func (s *Service) GetBlobPath(ctx context.Context, name, digest string) (string,
 	return path, nil
 }
 
-type manifestDescriptor struct {
-	Digest string `json:"digest"`
+const maxManifestReferences = 10000
+
+// validateManifest requires a document prune can interpret, every config and
+// layer blob it references to be owned by the repository and still stored, and
+// every child manifest to already exist in it. A manifest can therefore never
+// manufacture access to content the repository did not receive through an
+// authenticated push. It runs under the registry lock: each distinct digest is
+// looked up once, and a canceled request stops the loop.
+func (s *Service) validateManifest(ctx context.Context, name string, data []byte) ([]string, error) {
+	refs, err := manifest.ParseReferences(data)
+	if err != nil {
+		return nil, fmt.Errorf("%w: not a manifest document", domain.ErrManifestUnsupported)
+	}
+	if !refs.Supported() {
+		return nil, fmt.Errorf("%w: media type %q", domain.ErrManifestUnsupported, refs.MediaType)
+	}
+
+	children := make([]string, 0, len(refs.Children))
+	for _, child := range refs.Children {
+		children = append(children, child.Digest)
+	}
+	blobs, children := distinct(refs.Blobs), distinct(children)
+	if len(blobs) > maxManifestReferences || len(children) > maxManifestReferences {
+		return nil, fmt.Errorf("%w: manifest references too much content", domain.ErrManifestBlobUnknown)
+	}
+	for _, digest := range blobs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := s.validateStoredBlob(name, digest); err != nil {
+			return nil, err
+		}
+	}
+	for _, digest := range children {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := validation.ValidateDigest(digest); err != nil {
+			return nil, fmt.Errorf("%w: %s", domain.ErrManifestBlobUnknown, err)
+		}
+		exists, err := s.manifestStorage.ManifestExists(name, digest)
+		if err != nil {
+			return nil, fmt.Errorf("look up child manifest: %w", err)
+		}
+		if !exists {
+			return nil, fmt.Errorf("%w: %s", domain.ErrManifestBlobUnknown, digest)
+		}
+	}
+	return append(blobs, children...), nil
 }
 
-type manifestReferences struct {
-	Config    manifestDescriptor   `json:"config"`
-	Layers    []manifestDescriptor `json:"layers"`
-	Manifests []manifestDescriptor `json:"manifests"`
-	Blobs     []manifestDescriptor `json:"blobs"`
-	Subject   *manifestDescriptor  `json:"subject"`
+// distinct returns the first occurrence of every value, in order.
+func distinct(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if _, ok := seen[value]; !ok {
+			seen[value] = struct{}{}
+			out = append(out, value)
+		}
+	}
+	return out
 }
 
-const maxManifestTraversal = 10000
-
-// validateManifestBlobs requires every config/layer blob a manifest
-// references to be owned by the repository and still stored, and every child manifest to
-// already exist in it. A manifest can therefore never manufacture access to
-// content the repository did not receive through an authenticated push.
-func (s *Service) validateManifestBlobs(name string, data []byte) error {
-	var refs manifestReferences
-	if err := json.Unmarshal(data, &refs); err != nil {
-		return fmt.Errorf("%w: manifest is not a JSON descriptor document", domain.ErrManifestBlobUnknown)
-	}
-
-	blobs := make([]manifestDescriptor, 0, 1+len(refs.Layers)+len(refs.Blobs))
-	if refs.Config.Digest != "" {
-		blobs = append(blobs, refs.Config)
-	}
-	blobs = append(blobs, refs.Layers...)
-	blobs = append(blobs, refs.Blobs...)
-	for _, descriptor := range blobs {
-		if descriptor.Digest == "" {
-			continue
-		}
-		if err := s.validateStoredBlob(name, descriptor.Digest); err != nil {
-			return err
+// validateStorageNames refuses names that storage uses for its own metadata.
+// Tags live in <repository>/manifests and <repository>/tags.json, so a nested
+// repository with such a component would occupy paths of its parent, which the
+// caller may have no access to. A ".contenttype" tag is the sidecar of another.
+func validateStorageNames(repository, reference string) error {
+	components := strings.Split(repository, "/")
+	for _, component := range components[1:] {
+		if component == "manifests" || component == "tags.json" {
+			return fmt.Errorf("%w: repository component %q", domain.ErrManifestNameReserved, component)
 		}
 	}
-
-	children := refs.Manifests
-	if refs.Subject != nil && refs.Subject.Digest != "" {
-		children = append(append([]manifestDescriptor(nil), children...), *refs.Subject)
-	}
-	if len(children) > maxManifestTraversal {
-		return fmt.Errorf("%w: manifest references too many children", domain.ErrManifestBlobUnknown)
-	}
-	for _, descriptor := range children {
-		if descriptor.Digest == "" {
-			continue
-		}
-		if err := validation.ValidateDigest(descriptor.Digest); err != nil {
-			return fmt.Errorf("%w: %s", domain.ErrManifestBlobUnknown, err)
-		}
-		if _, _, err := s.manifestStorage.GetManifest(name, descriptor.Digest); err != nil {
-			return fmt.Errorf("%w: %s", domain.ErrManifestBlobUnknown, descriptor.Digest)
-		}
+	if strings.HasSuffix(reference, ".contenttype") {
+		return fmt.Errorf("%w: tag suffix .contenttype", domain.ErrManifestNameReserved)
 	}
 	return nil
 }
@@ -296,28 +322,6 @@ func (s *Service) validateStoredBlob(name, digest string) error {
 		return fmt.Errorf("verify blob storage: %w", err)
 	}
 	return nil
-}
-
-func manifestReferencedDigests(data []byte) []string {
-	var refs manifestReferences
-	if json.Unmarshal(data, &refs) != nil {
-		return nil
-	}
-	digests := make([]string, 0, 1+len(refs.Layers)+len(refs.Manifests)+len(refs.Blobs))
-	if refs.Config.Digest != "" {
-		digests = append(digests, refs.Config.Digest)
-	}
-	for _, descriptors := range [][]manifestDescriptor{refs.Layers, refs.Manifests, refs.Blobs} {
-		for _, descriptor := range descriptors {
-			if descriptor.Digest != "" {
-				digests = append(digests, descriptor.Digest)
-			}
-		}
-	}
-	if refs.Subject != nil && refs.Subject.Digest != "" {
-		digests = append(digests, refs.Subject.Digest)
-	}
-	return digests
 }
 
 func manifestDigestMatches(reference string, data []byte) (bool, error) {

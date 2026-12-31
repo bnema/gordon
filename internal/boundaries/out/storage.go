@@ -30,6 +30,7 @@ type BlobStorage interface {
 	GetBlobModTime(digest string) (time.Time, error)
 
 	// StartBlobUpload starts a new blob upload and returns the upload UUID.
+	// It reports ErrTooManyUploads when too many uploads are unfinished.
 	StartBlobUpload(name string) (string, error)
 
 	// AppendBlobChunk appends data to an in-progress upload.
@@ -41,6 +42,7 @@ type BlobStorage interface {
 	// FinishBlobUpload completes an upload for the named repository and
 	// records the repository/blob association. The upload must belong to
 	// that repository; a mismatched repository reports ErrUploadNotFound.
+	// It never waits for another request: a busy upload reports ErrUploadInUse.
 	FinishBlobUpload(name, uuid, digest string) error
 
 	// CancelBlobUpload cancels an in-progress upload owned by the named
@@ -62,6 +64,9 @@ type ManifestStorage interface {
 	// GetManifest retrieves a manifest by name and reference.
 	// Returns the manifest data and content type.
 	GetManifest(name, reference string) ([]byte, string, error)
+
+	// ManifestExists reports whether a manifest is stored, without reading it.
+	ManifestExists(name, reference string) (bool, error)
 
 	// PutManifest stores a manifest.
 	PutManifest(name, reference, contentType string, data []byte) error

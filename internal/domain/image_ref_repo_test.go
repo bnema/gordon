@@ -28,6 +28,21 @@ func TestImageRefRepository(t *testing.T) {
 	}
 }
 
+// Registry tags are inventoried without a host, so a host-qualified image must
+// protect its registry tag too.
+func TestImageRefRoots_ProtectsRegistryTagOfHostQualifiedImage(t *testing.T) {
+	registryTag := domain.RegistryTagRef{Repository: "blog/web", Tag: "1.4.2"}.Key()
+	qualified := domain.RegistryTagRef{Repository: "registry.example.com/blog/web", Tag: "1.4.2"}.Key()
+	refs := func(image string) (out []string) {
+		for _, root := range domain.ImageRefRoots(domain.ProtectionDesiredRevision, image, "blog.web") {
+			out = append(out, root.Ref)
+		}
+		return out
+	}
+	assert.ElementsMatch(t, []string{registryTag, qualified}, refs("registry.example.com/blog/web:1.4.2"))
+	assert.Equal(t, []string{registryTag}, refs("blog/web:1.4.2"))
+}
+
 // TestImageRefRoots_QualifiesDigestWithRepository proves a digest root keeps
 // the repository so prune can traverse the manifest's full closure.
 func TestImageRefRoots_QualifiesDigestWithRepository(t *testing.T) {
