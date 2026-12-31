@@ -109,10 +109,11 @@ func (s *Service) Load(ctx context.Context) error {
 		state.ObtainCursor = 0
 	}
 
-	appHosts, external := s.currentRoutes()
-
+	// Routes are read under mu, so hosts set later by a reload are never
+	// overwritten with older ones.
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	appHosts, external := s.currentRoutes()
 	required := canonicalHostSet(routeHosts(appHosts, external, s.additionalHosts))
 
 	s.certs = make(map[string]*out.StoredCertificate, len(stored))
@@ -220,13 +221,11 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		effective = resolved
 	}
 
-	// Get route hosts early to build required hosts set before target derivation.
-	// This ensures GetCertificate returns ErrTLSRouteNotCovered even if
-	// DeriveCertificateTargets fails (e.g. broken DNS-01 zone resolver).
-	// Set requiredHosts before DeriveCertificateTargets so GetCertificate
-	// returns ErrTLSRouteNotCovered if target derivation/issuer fails. The
-	// routes and additional hosts are read in the same critical section, so
-	// hosts set later by a reload are never overwritten with older ones.
+	// Set requiredHosts before DeriveCertificateTargets, so GetCertificate
+	// returns ErrTLSRouteNotCovered even if target derivation (e.g. a broken
+	// DNS-01 zone resolver) or issuance fails. The routes and additional hosts
+	// are read in the same critical section, so hosts set later by a reload are
+	// never overwritten with older ones.
 	s.mu.Lock()
 	appHosts, external := s.currentRoutes()
 	additionalHosts := s.additionalHosts

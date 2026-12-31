@@ -2,6 +2,7 @@ package remote
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/bnema/gordon/internal/adapters/dto"
 )
 
 // useFakePass replaces pass with a file-backed script, so tests never reach
@@ -157,7 +160,11 @@ func TestRemoteTokenThatCannotBeDeleted(t *testing.T) {
 
 func TestSaveRemotesTightensExistingFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "remotes.toml")
-	require.NoError(t, os.WriteFile(path, nil, 0o644)) //nolint:gosec // the loose mode is the point of the test
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.Chmod(path, 0o644)) //nolint:gosec // the loose mode is the point of the test
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o644), before.Mode().Perm())
 	require.NoError(t, SaveRemotes(path, &ClientConfig{Remotes: map[string]RemoteEntry{"p": {Token: "x"}}}))
 	info, err := os.Stat(path)
 	require.NoError(t, err)
@@ -174,15 +181,86 @@ func TestStoredTokenRequestsStayOnTheirOrigin(t *testing.T) {
 		_, _ = w.Write([]byte(`{"token":"x"}`))
 	}))
 	defer other.Close()
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	redirect := func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, other.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
-	}))
-	defer origin.Close()
+	}
 
-	client := NewClient(origin.URL, WithToken(testStoredJWT(t)))
-	_, err := client.ExchangeRegistryToken(context.Background(), "ci-bot")
-	require.ErrorIs(t, err, ErrCrossOriginRedirect)
-	_, err = client.GetStatus(context.Background())
+	t.Run("token exchange", func(t *testing.T) {
+		origin := httptest.NewServer(http.HandlerFunc(redirect))
+		defer origin.Close()
+
+		client := NewClient(origin.URL, WithToken(testStoredJWT(t)))
+		_, err := client.ExchangeRegistryToken(context.Background(), "ci-bot")
+		require.ErrorIs(t, err, ErrCrossOriginRedirect)
+		_, err = client.GetStatus(context.Background())
+		require.ErrorIs(t, err, ErrCrossOriginRedirect)
+		assert.Zero(t, leaked.Load())
+	})
+	t.Run("authenticated request with a body", func(t *testing.T) {
+		var redirected atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/auth/token" {
+				_, _ = w.Write([]byte(`{"token":"short","expires_in":300}`))
+				return
+			}
+			assert.Equal(t, "Bearer short", r.Header.Get("Authorization"))
+			redirected.Add(1)
+			redirect(w, r)
+		}))
+		defer origin.Close()
+
+		client := NewClient(origin.URL, WithToken(testStoredJWT(t)))
+		_, _, err := client.SetImageApp(context.Background(), "web", dto.AppSetImageRequest{Service: "web"})
+		require.ErrorIs(t, err, ErrCrossOriginRedirect)
+		assert.Equal(t, int32(1), redirected.Load())
+		assert.Zero(t, leaked.Load())
+	})
+}
+
+// An upgrade to HTTPS on the same host keeps the credentials and the body.
+func TestStoredTokenRequestsFollowUpgradeToHTTPS(t *testing.T) {
+	var served atomic.Int32
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/token" {
+			_, _ = w.Write([]byte(`{"token":"short","expires_in":300}`))
+			return
+		}
+		served.Add(1)
+		assert.Equal(t, "Bearer short", r.Header.Get("Authorization"))
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.Contains(t, string(body), `"service":"web"`)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer secure.Close()
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, secure.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+	}))
+	defer plain.Close()
+
+	client := NewClient(plain.URL, WithHTTPClient(secure.Client()), WithToken(testStoredJWT(t)))
+	_, _, err := client.SetImageApp(context.Background(), "web", dto.AppSetImageRequest{Service: "web"})
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), served.Load())
+}
+
+func TestStoredTokenRequestsRefuseDowngradeToHTTP(t *testing.T) {
+	var leaked atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		leaked.Add(1)
+	}))
+	defer plain.Close()
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/token" {
+			_, _ = w.Write([]byte(`{"token":"short","expires_in":300}`))
+			return
+		}
+		http.Redirect(w, r, plain.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+	}))
+	defer secure.Close()
+
+	client := NewClient(secure.URL, WithHTTPClient(secure.Client()), WithToken(testStoredJWT(t)))
+	_, _, err := client.SetImageApp(context.Background(), "web", dto.AppSetImageRequest{Service: "web"})
 	require.ErrorIs(t, err, ErrCrossOriginRedirect)
 	assert.Zero(t, leaked.Load())
 }

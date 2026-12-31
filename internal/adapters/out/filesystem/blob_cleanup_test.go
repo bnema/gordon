@@ -1,9 +1,11 @@
 package filesystem
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,40 +43,70 @@ func (b *blockingBody) Read([]byte) (int, error) {
 	return 0, io.EOF
 }
 
-// Cleanup runs while prune holds the process-wide GC locks. An upload whose
-// client is still sending must be skipped, never waited for.
-func TestBlobStorage_CleanupStaleUploads_SkipsUploadInUse(t *testing.T) {
+// blockedUpload is an upload held open by a client that has not sent anything.
+type blockedUpload struct {
+	bs       *BlobStorage
+	id       string
+	appended chan error
+	// release lets the client finish. It is safe to call more than once.
+	release func()
+	// workers holds every goroutine that the test cleanup joins.
+	workers sync.WaitGroup
+}
+
+// newBlockedUpload returns once the append is reading the request body. The
+// cleanup releases the upload and joins the workers, also when the test fails.
+func newBlockedUpload(t *testing.T) *blockedUpload {
+	t.Helper()
 	bs, err := NewBlobStorage(t.TempDir(), zerowrap.Default())
 	require.NoError(t, err)
 	id, err := bs.StartBlobUpload("team/a")
 	require.NoError(t, err)
-	uploadPath, err := bs.getUploadPath(id)
+	body := &blockingBody{started: make(chan struct{}), release: make(chan struct{})}
+	u := &blockedUpload{
+		bs: bs, id: id,
+		appended: make(chan error, 1),
+		release:  sync.OnceFunc(func() { close(body.release) }),
+	}
+	t.Cleanup(func() {
+		u.release()
+		u.workers.Wait()
+	})
+	u.workers.Go(func() {
+		_, err := bs.AppendBlobChunk("team/a", id, body, -1, 1<<20)
+		u.appended <- err
+	})
+	select {
+	case <-body.started:
+	case err := <-u.appended:
+		t.Fatalf("append ended before reading the body: %v", err)
+	}
+	return u
+}
+
+// Cleanup runs while prune holds the process-wide GC locks. An upload whose
+// client is still sending must be skipped, never waited for.
+func TestBlobStorage_CleanupStaleUploads_SkipsUploadInUse(t *testing.T) {
+	u := newBlockedUpload(t)
+	uploadPath, err := u.bs.getUploadPath(u.id)
 	require.NoError(t, err)
 	stale := time.Now().Add(-48 * time.Hour)
 	require.NoError(t, os.Chtimes(uploadPath, stale, stale))
 
-	body := &blockingBody{started: make(chan struct{}), release: make(chan struct{})}
-	appended := make(chan error, 1)
-	go func() {
-		_, err := bs.AppendBlobChunk("team/a", id, body, -1, 1<<20)
-		appended <- err
-	}()
-	<-body.started
-
 	cleaned := make(chan int, 1)
-	go func() {
-		removed, _, err := bs.CleanupStaleUploads(24 * time.Hour)
+	u.workers.Go(func() {
+		removed, _, err := u.bs.CleanupStaleUploads(24 * time.Hour)
 		assert.NoError(t, err)
 		cleaned <- removed
-	}()
+	})
 	select {
 	case removed := <-cleaned:
 		assert.Zero(t, removed)
 	case <-time.After(5 * time.Second):
-		t.Error("cleanup waits for a client-paced upload")
+		t.Fatal("cleanup waits for a client-paced upload")
 	}
-	close(body.release)
-	require.NoError(t, <-appended)
+	u.release()
+	require.NoError(t, <-u.appended)
 	assert.FileExists(t, uploadPath)
 }
 
@@ -131,30 +163,20 @@ func TestBlobStorage_CleanupStaleUploads_MixedAges(t *testing.T) {
 // Finalizing runs under the registry lock prune waits for, so it must not
 // wait for another request that is still sending to the same upload.
 func TestBlobStorage_FinishBlobUpload_RefusesUploadInUse(t *testing.T) {
-	bs, err := NewBlobStorage(t.TempDir(), zerowrap.Default())
-	require.NoError(t, err)
-	id, err := bs.StartBlobUpload("team/a")
-	require.NoError(t, err)
-	body := &blockingBody{started: make(chan struct{}), release: make(chan struct{})}
-	appended := make(chan error, 1)
-	go func() {
-		_, err := bs.AppendBlobChunk("team/a", id, body, -1, 1<<20)
-		appended <- err
-	}()
-	<-body.started
+	u := newBlockedUpload(t)
 
 	finished := make(chan error, 1)
 	const empty = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-	go func() { finished <- bs.FinishBlobUpload("team/a", id, empty) }()
+	u.workers.Go(func() { finished <- u.bs.FinishBlobUpload("team/a", u.id, empty) })
 	select {
 	case err := <-finished:
 		require.ErrorIs(t, err, domain.ErrUploadInUse)
 	case <-time.After(5 * time.Second):
-		t.Error("finalizing waits for a client-paced upload")
+		t.Fatal("finalizing waits for a client-paced upload")
 	}
-	close(body.release)
-	require.NoError(t, <-appended)
-	require.NoError(t, bs.FinishBlobUpload("team/a", id, empty))
+	u.release()
+	require.NoError(t, <-u.appended)
+	require.NoError(t, u.bs.FinishBlobUpload("team/a", u.id, empty))
 }
 
 func TestBlobStorage_StartBlobUpload_BoundsPendingUploads(t *testing.T) {
@@ -188,4 +210,21 @@ func TestBlobStorage_StartBlobUpload_BoundsPendingUploads(t *testing.T) {
 	_, err = bs.StartBlobUpload("team/a")
 	require.NoError(t, err)
 	assert.NoFileExists(t, uploadPath)
+}
+
+func TestBlobStorage_StartBlobUpload_BoundsPendingUploadsAcrossRepositories(t *testing.T) {
+	bs, err := NewBlobStorage(t.TempDir(), zerowrap.Default())
+	require.NoError(t, err)
+	var last, lastRepository string
+	for i := range maxPendingUploads {
+		lastRepository = fmt.Sprintf("team/%d", i/maxPendingUploadsPerRepository)
+		last, err = bs.StartBlobUpload(lastRepository)
+		require.NoError(t, err)
+	}
+	_, err = bs.StartBlobUpload("team/new")
+	require.ErrorIs(t, err, domain.ErrTooManyUploads)
+
+	require.NoError(t, bs.CancelBlobUpload(lastRepository, last))
+	_, err = bs.StartBlobUpload("team/new")
+	require.NoError(t, err, "a removed upload returns capacity")
 }

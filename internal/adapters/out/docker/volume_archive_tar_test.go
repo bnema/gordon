@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/stretchr/testify/assert"
@@ -67,26 +68,33 @@ func TestStreamVolumeArchiveLogs_BoundsStderr(t *testing.T) {
 		code int64
 	}{{"success", 0}, {"failure", 1}} {
 		t.Run(tt.name, func(t *testing.T) {
-			var logs bytes.Buffer
-			for range 1000 {
-				logs.Write(stdcopyFrame(2, line))
-			}
-			logs.Write(stdcopyFrame(1, "archive"))
-			status := make(chan container.WaitResponse, 1)
-			status <- container.WaitResponse{StatusCode: tt.code}
-			pr, pw := io.Pipe()
-			go streamVolumeArchiveLogs(io.NopCloser(&logs), pw, status, nil, func() error { return nil }, zerowrap.Default())
-			data, err := io.ReadAll(pr)
-			assert.Equal(t, "archive", string(data))
-			if tt.code == 0 {
-				require.NoError(t, err)
-				return
-			}
-			// Truncated diagnostics can hide a real error, so they are never
-			// accepted as "only vanished files".
-			require.Contains(t, domain.CommandOutput(err), "output truncated")
-			assert.NotContains(t, err.Error(), "aaaa")
-			assert.Less(t, len(domain.CommandOutput(err)), maxVolumeArchiveStderr)
+			synctest.Test(t, func(t *testing.T) {
+				var logs bytes.Buffer
+				for range 1000 {
+					logs.Write(stdcopyFrame(2, line))
+				}
+				logs.Write(stdcopyFrame(1, "archive"))
+				status := make(chan container.WaitResponse, 1)
+				status <- container.WaitResponse{StatusCode: tt.code}
+				pr, pw := io.Pipe()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					streamVolumeArchiveLogs(io.NopCloser(&logs), pw, status, nil, func() error { return nil }, zerowrap.Default())
+				}()
+				data, err := io.ReadAll(pr)
+				<-done
+				assert.Equal(t, "archive", string(data))
+				if tt.code == 0 {
+					require.NoError(t, err)
+					return
+				}
+				// Truncated diagnostics can hide a real error, so they are never
+				// accepted as "only vanished files".
+				require.Contains(t, domain.CommandOutput(err), "output truncated")
+				assert.NotContains(t, err.Error(), "aaaa")
+				assert.Less(t, len(domain.CommandOutput(err)), maxVolumeArchiveStderr)
+			})
 		})
 	}
 }

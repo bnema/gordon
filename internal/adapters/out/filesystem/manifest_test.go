@@ -608,15 +608,20 @@ func TestManifestStorage_ConcurrentTagPushesKeepEveryTag(t *testing.T) {
 	storage, err := NewManifestStorage(t.TempDir(), zerowrap.Default())
 	require.NoError(t, err)
 	var wg sync.WaitGroup
-	for i := range 50 {
+	start := make(chan struct{})
+	want := make([]string, 50)
+	for i := range want {
+		want[i] = fmt.Sprintf("v%d", i)
 		wg.Go(func() {
-			assert.NoError(t, storage.PutManifest("app", fmt.Sprintf("v%d", i), "application/json", []byte("{}")))
+			<-start
+			assert.NoError(t, storage.PutManifest("app", want[i], "application/json", []byte("{}")))
 		})
 	}
+	close(start)
 	wg.Wait()
 	tags, err := storage.ListTags("app")
 	require.NoError(t, err)
-	assert.Len(t, tags, 50)
+	assert.ElementsMatch(t, want, tags)
 }
 
 func TestManifestStorage_ManifestExists(t *testing.T) {

@@ -9,7 +9,6 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
-	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -57,19 +56,32 @@ func TestRootCommandSanitizesRemoteErrors(t *testing.T) {
 	assert.Equal(t, hostileText, httpErr.Body, "decisions keep the original value")
 }
 
-func TestSanitizedDeployFailure(t *testing.T) {
-	root := &cobra.Command{Use: "gordon", SilenceUsage: true}
-	root.AddCommand(&cobra.Command{Use: "deploy", RunE: func(*cobra.Command, []string) error {
-		return formatDeployFailure(&remote.HTTPError{Body: "sum\x1b[31mmary", Cause: "ca\ruse", Hint: "hi\u202ent", Structured: true})
-	}})
-	sanitizeCommandErrors(root)
-	var stderr bytes.Buffer
-	root.SetErr(&stderr)
-	root.SetArgs([]string{"deploy"})
-	require.Error(t, root.Execute())
+func TestRootCommandSanitizesStructuredRemoteErrors(t *testing.T) {
+	isolateRemoteEnv(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/admin/apps/web/deploy", r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"error": hostileText, "cause": "ca\ruse", "hint": "hi\u202ent", "logs": []string{"\x1b[31mlog"},
+		}))
+	}))
+	defer server.Close()
 
-	assert.Contains(t, stderr.String(), "summary\nCause: cause\nHint: hint\n")
+	var stderr bytes.Buffer
+	root := NewRootCmd()
+	root.SetOut(&bytes.Buffer{})
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"apps", "deploy", "web", "--remote", server.URL})
+	err := root.Execute()
+
+	require.Error(t, err)
+	assert.Contains(t, stderr.String(), cleanText)
 	assert.NotContains(t, stderr.String(), "\x1b")
+	assert.NotContains(t, stderr.String(), "\r")
+	assert.NotContains(t, stderr.String(), "\u202e")
+	var httpErr *remote.HTTPError
+	require.ErrorAs(t, err, &httpErr)
+	assert.True(t, httpErr.Structured)
 }
 
 func TestStyledVerificationWarningKeepsItsStyle(t *testing.T) {
