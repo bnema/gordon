@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	// CacheTTL is how long fetched keys are used before a background refresh.
+	// CacheTTL is how long fetched keys are used before a refresh is required.
 	CacheTTL = time.Hour
 	// RefreshInterval bounds key fetches per issuer after the first success,
 	// including TTL expiry, unknown kids and retries after failure. Before the
@@ -26,7 +26,13 @@ const (
 	// StaleLimit is how long keys stay usable while refreshes keep failing.
 	StaleLimit = 24 * time.Hour
 	// refreshTimeout bounds one discovery + JWKS fetch (two adapter requests).
-	refreshTimeout = 20 * time.Second
+	// It stays below the wait allowed by the token endpoint, so a request that
+	// waits for a hung fetch can still fall back to stale keys.
+	refreshTimeout = 15 * time.Second
+	// maxWaiters caps, per issuer, the requests waiting for a key fetch.
+	// Requests with an unverified signature and requests signed by a cached
+	// key are counted separately, so forged tokens cannot exclude valid ones.
+	maxWaiters = 32
 )
 
 var allowedAlgs = []string{"RS256", "ES256"}
@@ -41,6 +47,8 @@ type issuerState struct {
 	attempted  time.Time     // start of the last fetch, successful or not
 	refreshing chan struct{} // non-nil while a fetch runs; closed when it ends
 	retryDelay time.Duration // initial failures only; capped at RefreshInterval
+	unverified int           // waiters whose signature no cached key verified
+	verified   int           // waiters signed by a key of the expired cache
 }
 
 // Service implements in.WorkloadIdentityService. Each issuer has its own key
@@ -119,7 +127,25 @@ func (s *Service) Verify(ctx context.Context, raw string) (domain.WorkloadPrinci
 	if state == nil {
 		return domain.WorkloadPrincipal{}, domain.ErrInvalidToken
 	}
-	key, err := s.key(ctx, state, token)
+	state.mu.Lock()
+	key, wait, err := s.lookupLocked(state, token, true)
+	state.mu.Unlock()
+	if err != nil {
+		return domain.WorkloadPrincipal{}, err
+	}
+	if key != nil {
+		// Checked before any wait: a forged token never waits as verified.
+		principal, err := s.verifySigned(raw, state.policy, key)
+		if err != nil || wait == nil {
+			return principal, err
+		}
+	}
+	if err := s.wait(ctx, state, wait, key != nil); err != nil {
+		return domain.WorkloadPrincipal{}, err
+	}
+	state.mu.Lock()
+	key, _, err = s.lookupLocked(state, token, false)
+	state.mu.Unlock()
 	if err != nil {
 		return domain.WorkloadPrincipal{}, err
 	}
@@ -140,28 +166,26 @@ func (s *Service) verifySigned(raw string, p domain.TrustedIssuer, key any) (dom
 	return domain.WorkloadPrincipal{Issuer: p.Issuer, Subject: claims.Subject}, nil
 }
 
-// key returns the verification key for token. It waits for an in-flight fetch
-// only when the cache cannot answer (no usable keys, or an unknown kid); ctx
-// bounds that wait, never the fetch itself.
-func (s *Service) key(ctx context.Context, state *issuerState, token *jwt.Token) (any, error) {
-	state.mu.Lock()
-	key, wait, err := s.lookupLocked(state, token, true)
-	state.mu.Unlock()
-	if wait == nil {
-		return key, err
-	}
-	if err := s.wait(ctx, wait); err != nil {
-		return nil, err
-	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	key, _, err = s.lookupLocked(state, token, false)
-	return key, err
-}
-
 // wait blocks until the in-flight fetch ends, the caller gives up or the
-// service shuts down.
-func (s *Service) wait(ctx context.Context, done <-chan struct{}) error {
+// service shuts down. It refuses at once when the issuer already has
+// maxWaiters requests of the same kind waiting. The fetch never runs on ctx.
+func (s *Service) wait(ctx context.Context, state *issuerState, done <-chan struct{}, verified bool) error {
+	waiters := &state.unverified
+	if verified {
+		waiters = &state.verified
+	}
+	state.mu.Lock()
+	if *waiters >= maxWaiters {
+		state.mu.Unlock()
+		return fmt.Errorf("%w: too many requests waiting for issuer keys", domain.ErrIdentityProviderUnavailable)
+	}
+	*waiters++
+	state.mu.Unlock()
+	defer func() {
+		state.mu.Lock()
+		*waiters--
+		state.mu.Unlock()
+	}()
 	select {
 	case <-done:
 	case <-ctx.Done():
@@ -175,8 +199,11 @@ func (s *Service) wait(ctx context.Context, done <-chan struct{}) error {
 }
 
 // lookupLocked answers from the cache. With mayRefresh it starts a fetch when
-// the cache is older than CacheTTL (served meanwhile) or the kid is unknown,
-// and returns a channel to wait on when only that fetch can answer.
+// the cache is older than CacheTTL or the kid is unknown, and returns a channel
+// to wait on before looking up again. A key returned with a channel comes from
+// an expired cache: the issuer may have withdrawn it, so it is only trusted
+// when that fetch fails. Without a channel, an expired cache answers because
+// the last fetch failed less than RefreshInterval ago.
 func (s *Service) lookupLocked(state *issuerState, token *jwt.Token, mayRefresh bool) (any, <-chan struct{}, error) {
 	var inflight chan struct{}
 	if mayRefresh {
@@ -190,6 +217,9 @@ func (s *Service) lookupLocked(state *issuerState, token *jwt.Token, mayRefresh 
 	}
 	key, known := selectKey(state.keys, token)
 	if key != nil {
+		if inflight != nil && s.now().Sub(state.fetched) >= CacheTTL {
+			return key, inflight, nil
+		}
 		return key, nil, nil
 	}
 	if !known && mayRefresh {

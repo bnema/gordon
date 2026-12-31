@@ -55,30 +55,97 @@ func TestRefreshIgnoresCallerContext(t *testing.T) {
 	})
 }
 
-// WA-2: a cached key answers while a refresh is blocked on the network.
+// WA-2: a fresh cached key answers while a refresh is blocked on the network,
+// even when forged tokens hold every waiter slot of the issuer.
 func TestKnownKidServedDuringBlockedRefresh(t *testing.T) {
 	rsaKey, _ := generateKeys(t)
 	synctest.Test(t, func(t *testing.T) {
 		s, p := newBubbleFixture(t, keySet(t, rsaJWK(rsaKey, "k1")))
 		gate := make(chan struct{})
-		defer close(gate)
 		p.setGate(gate)
-		time.Sleep(CacheTTL) // the next Verify starts a background refresh that blocks
+		time.Sleep(RefreshInterval)
 
-		// Waiting on the gated fetch would only end at refreshTimeout.
-		start := time.Now()
-		_, err := s.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, rsaKey, baseClaims(time.Now()), "k1"))
-		require.NoError(t, err)
-		require.Zero(t, time.Since(start), "Verify of a cached kid waited for the network")
+		forged := sign(t, jwt.SigningMethodRS256, rsaKey, baseClaims(time.Now()), "forged")
+		errs := make(chan error, maxWaiters)
+		for range maxWaiters {
+			go func() {
+				_, err := s.Verify(t.Context(), forged)
+				errs <- err
+			}()
+		}
 		synctest.Wait()
-		require.Equal(t, 2, p.fetchCount(), "the TTL refresh is in flight")
+		require.Empty(t, errs, "every slot is held")
 
-		// A second known-kid request during the same blocked fetch also returns.
+		start := time.Now()
+		_, err := s.Verify(t.Context(), forged)
+		require.ErrorIs(t, err, domain.ErrIdentityProviderUnavailable, "a waiter beyond the cap is refused at once")
 		_, err = s.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, rsaKey, baseClaims(time.Now()), "k1"))
 		require.NoError(t, err)
-		require.Zero(t, time.Since(start))
+		require.Zero(t, time.Since(start), "Verify of a cached kid waited for the network")
 		require.Equal(t, 2, p.fetchCount())
+
+		close(gate)
+		for range maxWaiters {
+			require.ErrorIs(t, <-errs, domain.ErrInvalidToken)
+		}
 	})
+}
+
+// A key from an expired cache waits for the refresh: a withdrawn key is
+// refused, while forged waiters cannot exclude a token signed by a cached key.
+func TestExpiredCacheWaitsForRefresh(t *testing.T) {
+	oldKey, _ := generateKeys(t)
+	otherKey := mustRSA(t)
+	for _, tc := range []struct {
+		name      string
+		withdrawn bool
+		fetchErr  error
+	}{
+		{name: "key still published"},
+		{name: "key withdrawn", withdrawn: true},
+		{name: "refresh fails", fetchErr: errors.New("issuer offline")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, p := newBubbleFixture(t, keySet(t, rsaJWK(oldKey, "old")))
+				gate := make(chan struct{})
+				p.setGate(gate)
+				next := rsaJWK(oldKey, "old")
+				if tc.withdrawn {
+					next = rsaJWK(otherKey, "new")
+				}
+				p.set(keySet(t, next), tc.fetchErr)
+				time.Sleep(CacheTTL)
+
+				for range maxWaiters {
+					go func() {
+						_, _ = s.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, otherKey, baseClaims(time.Now()), "forged"))
+					}()
+				}
+				synctest.Wait()
+
+				// A forged signature under a cached kid is refused without waiting.
+				_, err := s.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, otherKey, baseClaims(time.Now()), "old"))
+				require.ErrorIs(t, err, domain.ErrInvalidToken)
+
+				result := make(chan error, 1)
+				go func() {
+					_, err := s.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, oldKey, baseClaims(time.Now()), "old"))
+					result <- err
+				}()
+				synctest.Wait()
+				require.Empty(t, result, "an expired key must not answer before the refresh ends")
+
+				close(gate)
+				if tc.withdrawn {
+					require.ErrorIs(t, <-result, domain.ErrInvalidToken)
+				} else {
+					require.NoError(t, <-result)
+				}
+				require.Equal(t, 2, p.fetchCount())
+			})
+		})
+	}
 }
 
 // WA-2: a request waiting for a fetch gives up when its own context ends.

@@ -387,7 +387,7 @@ func TestCacheTTLRefresh(t *testing.T) {
 	require.NoError(t, verify())
 	require.Equal(t, 1, p.fetchCount())
 	clk.advance(time.Second)
-	require.NoError(t, verify(), "expired TTL is served from cache while refreshing")
+	require.NoError(t, verify(), "a key that is still published survives the refresh")
 	waitIdle(s, testIssuer)
 	require.Equal(t, 2, p.fetchCount())
 }

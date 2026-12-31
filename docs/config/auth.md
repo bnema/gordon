@@ -201,7 +201,8 @@ on connection. Enable private network access only for a provider you control.
 
 Tokens must use RS256 or ES256 and contain `sub`, `iat`, and `exp`;
 `nbf`, when present, is checked. A `kid` is required with multiple keys.
-Keys are cached for 1 hour. Before an issuer's first successful fetch, failed
+Keys are cached for 1 hour; after that, the next request waits for a refresh
+before Gordon trusts them again. Before an issuer's first successful fetch, failed
 attempts back off for 2 seconds, doubling up to 60 seconds; requests trigger
 retries and concurrent requests share one fetch. A changed issuer policy resets
 this state on reload. After success, at most one fetch per issuer per minute

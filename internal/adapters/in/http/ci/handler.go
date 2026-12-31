@@ -30,8 +30,6 @@ const (
 	// maxVerifyWait bounds how long one token request may wait for the
 	// identity provider (a JWKS refresh), below the request deadline.
 	maxVerifyWait = 20 * time.Second
-	// defaultMaxTokenWaiters caps concurrent token requests in Verify.
-	defaultMaxTokenWaiters = 32
 	// maxCIAccessTTL mirrors the ci-access lifetime cap of the auth service.
 	maxCIAccessTTL = time.Hour
 
@@ -59,27 +57,19 @@ type Deps struct {
 	RateLimit func(http.Handler) http.Handler
 	// TokenRateLimit wraps the token endpoint. Nil disables it.
 	TokenRateLimit func(http.Handler) http.Handler
-	// MaxTokenWaiters caps concurrent token requests waiting on the
-	// identity provider. Zero uses the default.
-	MaxTokenWaiters int
-	Log             zerowrap.Logger
+	Log            zerowrap.Logger
 }
 
 // Handler is the CI host router.
 type Handler struct {
-	deps    Deps
-	waiters chan struct{}
-	token   http.Handler
-	chain   http.Handler
+	deps  Deps
+	token http.Handler
+	chain http.Handler
 }
 
 // NewHandler builds the CI router with its full middleware chain.
 func NewHandler(deps Deps) *Handler {
-	waiters := deps.MaxTokenWaiters
-	if waiters <= 0 {
-		waiters = defaultMaxTokenWaiters
-	}
-	h := &Handler{deps: deps, waiters: make(chan struct{}, waiters)}
+	h := &Handler{deps: deps}
 	h.token = http.HandlerFunc(h.handleToken)
 	if deps.TokenRateLimit != nil {
 		h.token = deps.TokenRateLimit(h.token)

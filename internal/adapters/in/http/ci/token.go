@@ -52,15 +52,9 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 	h.issue(w, r, principal, scopes)
 }
 
-// verify runs workload identity verification under a waiter slot and a
-// bounded deadline, so requests stuck behind a JWKS refresh cannot pile up.
+// verify runs workload identity verification under a bounded deadline. The
+// identity service caps how many requests wait for issuer keys.
 func (h *Handler) verify(ctx context.Context, jwt string) (domain.WorkloadPrincipal, error) {
-	select {
-	case h.waiters <- struct{}{}:
-		defer func() { <-h.waiters }()
-	default:
-		return domain.WorkloadPrincipal{}, errors.Join(domain.ErrIdentityProviderUnavailable, errors.New("too many pending identity verifications"))
-	}
 	ctx, cancel := context.WithTimeout(ctx, maxVerifyWait)
 	defer cancel()
 	return h.deps.Identity.Verify(ctx, jwt)
