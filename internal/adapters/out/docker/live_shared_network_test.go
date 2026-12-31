@@ -13,6 +13,10 @@ import (
 	"github.com/bnema/gordon/internal/domain"
 )
 
+// liveHelperSleep outlives the 5 minute context of liveRuntime, so a helper
+// never exits under a poll. The test cleanup removes it.
+const liveHelperSleep = "600"
+
 // TestLiveRuntime_SharedMembershipAndDetachment proves cross-app traffic is
 // possible only for services explicitly enrolled in the same shared
 // network, and that unrelated services stay detached.
@@ -42,14 +46,14 @@ func TestLiveRuntime_SharedMembershipAndDetachment(t *testing.T) {
 	// Enrolled on the shared network from another app network.
 	enrolled := liveCreate(t, runtime, ctx, &domain.ContainerConfig{
 		Image: liveImage, Name: liveName("live-shared-enrolled"), NetworkMode: netB,
-		Entrypoint: []string{"sleep", "180"}, AutoRemove: false,
+		Entrypoint: []string{"sleep", liveHelperSleep}, AutoRemove: false,
 	})
 	require.NoError(t, runtime.ConnectContainerToNetwork(ctx, enrolled.ID, sharedName, nil))
 
 	// An unrelated service on the same app network but NOT enrolled.
 	outsider := liveCreate(t, runtime, ctx, &domain.ContainerConfig{
 		Image: liveImage, Name: liveName("live-shared-outsider"), NetworkMode: netB,
-		Entrypoint: []string{"sleep", "180"}, AutoRemove: false,
+		Entrypoint: []string{"sleep", liveHelperSleep}, AutoRemove: false,
 	})
 
 	probe := []string{"sh", "-c", "nc -z -w 3 " + listenerName + " 9100"}
@@ -78,7 +82,7 @@ func TestLiveRuntime_SharedNetworkNames(t *testing.T) {
 		created := liveCreate(t, runtime, ctx, &domain.ContainerConfig{
 			Image: liveImage, Name: liveName("live-names-" + hostname), NetworkMode: private,
 			Hostname: hostname, Aliases: []string{service},
-			Entrypoint: []string{"sleep", "180"}, AutoRemove: false,
+			Entrypoint: []string{"sleep", liveHelperSleep}, AutoRemove: false,
 		})
 		require.NoError(t, runtime.ConnectContainerToNetwork(ctx, created.ID, shared, names))
 		return created
@@ -101,12 +105,14 @@ func TestLiveRuntime_SharedNetworkNames(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, want, got, msg)
 	}
-	for _, name := range []string{"blog--db", "blog-primary", "shop--db", "shop-primary"} {
-		require.Eventually(t, func() bool {
+	// One deadline covers the convergence of every name.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		for _, name := range []string{"blog--db", "blog-primary", "shop--db", "shop-primary"} {
 			ok, err := lookup(outsideApp, name)
-			return err == nil && ok
-		}, 60*time.Second, 2*time.Second, name)
-	}
+			assert.NoError(c, err, name)
+			assert.True(c, ok, name)
+		}
+	}, 60*time.Second, 2*time.Second)
 	requireLookup(outsideApp, "db", false, "the bare name must not be published on the shared network")
 	requireLookup(blogWeb, "db", true, "the bare name resolves inside the app")
 
