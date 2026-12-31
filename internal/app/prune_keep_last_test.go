@@ -24,7 +24,7 @@ func TestNegativeKeepLastIsRefusedAtStartupAndReload(t *testing.T) {
 	v, _, err := initConfig(path)
 	require.NoError(t, err)
 	applied := 0
-	c := newReloadCoordinator(configFileReader(v), configusecase.NewService(v, nil), &proxyRecorder{}, nil, nil, nil,
+	c := newReloadCoordinator(configFileReader(v), configusecase.NewService(v, nil), &proxyRecorder{}, nil, nil,
 		func(context.Context, Config) error { applied++; return nil }, zerowrap.Default())
 	t.Cleanup(c.Stop)
 

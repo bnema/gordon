@@ -71,7 +71,7 @@ func newHeldTestCoordinator(t *testing.T, applies *int) *reloadCoordinator {
 		*applies++
 		return nil
 	}
-	c := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, nil, apply, zerowrap.Default())
+	c := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, apply, zerowrap.Default())
 	t.Cleanup(c.Stop)
 	return c
 }

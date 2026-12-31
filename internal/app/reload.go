@@ -13,7 +13,6 @@ import (
 	"bnema.dev/zerowrap"
 	"github.com/spf13/viper"
 
-	"github.com/bnema/gordon/internal/boundaries/out"
 	"github.com/bnema/gordon/internal/domain"
 	configusecase "github.com/bnema/gordon/internal/usecase/config"
 	"github.com/bnema/gordon/internal/usecase/container"
@@ -81,6 +80,7 @@ func (cfg Config) publishCandidate() {
 
 type proxyConfigUpdater interface {
 	UpdateConfig(config proxy.Config)
+	RefreshTargets(ctx context.Context) error
 }
 
 type reloadTrigger interface {
@@ -129,7 +129,6 @@ type reloadCoordinator struct {
 	registryLimits interface {
 		UpdateBlobLimits(maxBlobChunkSize, maxBlobSize int64)
 	}
-	eventBus  out.EventPublisher
 	publicTLS publicTLSReconciler
 	// handover holds the startup-only handover limits. Reloads re-unmarshal
 	// config without them, so every reloaded config inherits these values.
@@ -172,7 +171,7 @@ func (c *reloadCoordinator) reportRestartRequired(cfg Config) {
 
 func newReloadCoordinator(read configReader, configSvc configPublisher, proxySvc proxyConfigUpdater, registryLimits interface {
 	UpdateBlobLimits(maxBlobChunkSize, maxBlobSize int64)
-}, eventBus out.EventPublisher, publicTLS publicTLSReconciler, applyRuntime func(context.Context, Config) error, log zerowrap.Logger) *reloadCoordinator {
+}, publicTLS publicTLSReconciler, applyRuntime func(context.Context, Config) error, log zerowrap.Logger) *reloadCoordinator {
 	return &reloadCoordinator{
 		debounce:       500 * time.Millisecond,
 		configSvc:      configSvc,
@@ -180,7 +179,6 @@ func newReloadCoordinator(read configReader, configSvc configPublisher, proxySvc
 		proxySvc:       proxySvc,
 		applyRuntime:   applyRuntime,
 		registryLimits: registryLimits,
-		eventBus:       eventBus,
 		publicTLS:      publicTLS,
 		log:            log,
 	}
@@ -450,7 +448,12 @@ func (c *reloadCoordinator) acceptConfig(ctx context.Context, v *viper.Viper) (C
 	}
 	reloadCfg.candidate = &reloadCandidate{
 		externalRoutes: values.ExternalRoutes,
-		publish:        func() { c.configSvc.Publish(values) },
+		publish: func() {
+			c.configSvc.Publish(values)
+			// After the routes changed, so that no request caches an old
+			// target again. It cannot fail.
+			_ = c.proxySvc.RefreshTargets(ctx)
+		},
 	}
 	c.checkReloadedHandover(reloadCfg)
 	reloadCfg.Handover = c.handover
@@ -496,30 +499,13 @@ func (c *reloadCoordinator) applyConfig(ctx context.Context, v *viper.Viper, now
 		c.registryLimits.UpdateBlobLimits(reloadedProxy.maxBlobChunkSize, reloadedProxy.maxBlobSize)
 	}
 
-	// The event clears the proxy's external route cache, so it must not wait
-	// for certificate work. Removed hosts already lost their certificate
-	// authorization when the runtime config was applied.
-	publishErr := c.publishConfigReload()
-	// Certificates are reconciled even if event delivery failed.
+	// Removed hosts already lost their certificate authorization when the
+	// runtime config was applied.
 	c.requestReconcile(ctx)
-	if publishErr != nil {
-		return publishErr
-	}
 
 	c.lastRun = now
 
 	c.log.Debug().Msg("config hot reload complete")
-	return nil
-}
-
-func (c *reloadCoordinator) publishConfigReload() error {
-	if c.eventBus == nil {
-		return nil
-	}
-	if err := c.eventBus.Publish(domain.EventConfigReload, nil); err != nil {
-		c.log.Error().Err(err).Msg("failed to publish config reload event")
-		return fmt.Errorf("failed to publish config reload event: %w", err)
-	}
 	return nil
 }
 

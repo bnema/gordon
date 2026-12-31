@@ -50,7 +50,7 @@ func newFileReload(t *testing.T, apply func(*configusecase.Service) func(context
 	if apply != nil {
 		runtime = apply(f.configSvc)
 	}
-	f.coordinator = newReloadCoordinator(configFileReader(v), f.configSvc, f.proxy, nil, nil, nil, runtime, zerowrap.Default())
+	f.coordinator = newReloadCoordinator(configFileReader(v), f.configSvc, f.proxy, nil, nil, runtime, zerowrap.Default())
 	f.coordinator.debounce = 0
 	t.Cleanup(f.coordinator.Stop)
 	return f

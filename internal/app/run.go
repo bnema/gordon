@@ -97,13 +97,8 @@ func Run(ctx context.Context, configPath string) error {
 	// it, and on startup failures too.
 	defer joinReloadCoordinator(svc.reloadCoordinator, 10*time.Second, log)
 
-	// Register event handlers
-	cleanupHandlers, err := registerEventHandlers(ctx, svc)
-	if err != nil {
-		return err
-	}
-	// cleanupHandlers is passed into runServers so it can stop debounce
-	// timers before graceful shutdown, preventing deploys during drain.
+	// Stops reloads before the graceful shutdown, so none runs during the drain.
+	cleanupHandlers := svc.reloadCoordinator.Stop
 
 	// Signals are handled from here on: the boot preparation can take as long
 	// as its engine inventory. The services above keep the unsignaled context,
