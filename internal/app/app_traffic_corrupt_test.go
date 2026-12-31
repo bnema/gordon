@@ -229,3 +229,85 @@ func TestReconcile_KeepsAppWithUnreadableRecordOnline(t *testing.T) {
 		}
 	}
 }
+
+// A record that becomes unreadable while the daemon runs stops the monitor
+// before it can withdraw anything: the pass itself must republish, once.
+func TestReconcileRunning_UnroutesAppWhoseStateBecameUnreadable(t *testing.T) {
+	for name, tc := range map[string]struct {
+		intentErr, activeErr error
+		unrouted             bool
+	}{
+		"unreadable active":      {activeErr: domain.ErrAppStateCorrupt, unrouted: true},
+		"unreadable stop intent": {intentErr: domain.ErrAppStateCorrupt, unrouted: true},
+		"active read failure":    {activeErr: domain.ErrAppStateIO},
+		"intent read failure":    {intentErr: domain.ErrAppStateIO},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			broken := false
+			fail := func(app string, err error) error {
+				if broken && app == "blog" {
+					return err
+				}
+				return nil
+			}
+			healthy := domain.AppActive{App: "shop", Services: map[string]domain.AppEffectiveService{
+				"web": {Container: "c-2", BackendBinds: map[int]int{8080: healthyPort}, Spec: domain.AppService{
+					Name: "web", HTTP: []domain.AppHTTPInterface{{Host: "shop.example.com", Port: 8080}},
+				}},
+			}}
+			published := outmocks.NewMockAppState(t)
+			published.EXPECT().ListApps(mock.Anything).Return([]string{"blog", "shop"}, nil)
+			published.EXPECT().LoadIntent(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, app string) (domain.AppStopIntent, error) {
+				return domain.AppStopIntent{}, fail(app, tc.intentErr)
+			})
+			published.EXPECT().LoadActive(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, app string) (domain.AppActive, bool, error) {
+				if app == "shop" {
+					return healthy, true, nil
+				}
+				return servedActive("c-1", oldPort), true, fail(app, tc.activeErr)
+			})
+			svc, index := newPublisherServices(published)
+			publisher := newReadyTrafficPublisher(svc, edgeConfig())
+			applies, applyErr := 0, error(nil)
+			publisher.applyGraph = func(context.Context, Config, appHostRoutes) error {
+				applies++
+				return applyErr
+			}
+			require.NoError(t, publisher.RebuildTraffic(ctx))
+			require.Equal(t, oldPort, resolvedPort(index))
+			broken, applies = true, 0
+
+			// The monitor only looks at the broken app.
+			monitored := outmocks.NewMockAppState(t)
+			monitored.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil)
+			monitored.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{}, tc.intentErr)
+			if tc.intentErr == nil {
+				monitored.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{}, false, tc.activeErr)
+			}
+			deploy := deployment.NewService(deployment.Deps{State: monitored, Traffic: publisher}, zerowrap.Default())
+			want := tc.intentErr
+			if want == nil {
+				want = tc.activeErr
+			}
+
+			applyErr = assert.AnError
+			err := deploy.ReconcileRunning(ctx)
+			require.ErrorIs(t, err, want)
+			if !tc.unrouted {
+				assert.Zero(t, applies)
+				assert.Equal(t, oldPort, resolvedPort(index))
+				return
+			}
+			assert.ErrorIs(t, err, assert.AnError, "the failed rebuild is reported")
+
+			applyErr = nil
+			require.ErrorIs(t, deploy.ReconcileRunning(ctx), want)
+			require.ErrorIs(t, deploy.ReconcileRunning(ctx), want)
+			assert.Equal(t, 2, applies, "a failed rebuild is retried, a successful one is not repeated")
+			assert.Zero(t, resolvedPort(index))
+			_, _, ok := index.LookupRoute("shop.example.com")
+			assert.True(t, ok)
+		})
+	}
+}

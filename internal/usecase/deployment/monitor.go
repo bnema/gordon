@@ -411,12 +411,13 @@ func (s *Service) reconcileAppRunning(ctx context.Context, app string) error {
 	})
 	intent, err := s.deps.State.LoadIntent(ctx, app)
 	if err != nil {
-		return fmt.Errorf("deployment: reconcile %q: load intent: %w", app, err)
+		return s.unrouteUnreadable(ctx, app, fmt.Errorf("deployment: reconcile %q: load intent: %w", app, err))
 	}
 	active, ok, err := s.deps.State.LoadActive(ctx, app)
 	if err != nil {
-		return fmt.Errorf("deployment: reconcile %q: load active: %w", app, err)
+		return s.unrouteUnreadable(ctx, app, fmt.Errorf("deployment: reconcile %q: load active: %w", app, err))
 	}
+	s.unreadable.Delete(app)
 	if !ok || len(active.Services) == 0 {
 		s.pruneRecoveryHistory(app, active)
 		return nil
@@ -461,6 +462,26 @@ func (s *Service) reconcileAppRunning(ctx context.Context, app string) error {
 	failures = append(failures, s.retirePendingContainers(ctx, app, intent.Stopped, active, pending, verified)...)
 	s.pruneRecoveryHistory(app, active)
 	return errors.Join(failures...)
+}
+
+// unrouteUnreadable republishes traffic when the state the pass needs cannot be
+// decoded: the projection leaves such an app out, so its recorded ports stop
+// being served. A successful publication is not repeated while the record stays
+// unreadable. loadErr is always returned.
+func (s *Service) unrouteUnreadable(ctx context.Context, app string, loadErr error) error {
+	if !errors.Is(loadErr, domain.ErrAppStateCorrupt) || s.deps.Traffic == nil {
+		return loadErr
+	}
+	if _, done := s.unreadable.Load(app); done {
+		return loadErr
+	}
+	publishCtx, cancel := context.WithTimeout(ctx, reconcileServiceDeadline)
+	defer cancel()
+	if err := s.deps.Traffic.RebuildTraffic(publishCtx); err != nil {
+		return errors.Join(loadErr, fmt.Errorf("deployment: rebuild traffic for %q: %w", app, err))
+	}
+	s.unreadable.Store(app, struct{}{})
+	return loadErr
 }
 
 // splitRecoveryInhibitions separates the generations recovery must never
