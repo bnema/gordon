@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -824,6 +825,32 @@ func TestHandler_BackupRun(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &job))
 	assert.Equal(t, "failed", job.Status)
 	assert.Equal(t, "boom", job.Error)
+}
+
+func TestHandler_BackupDiagnosticsRequireLogsRead(t *testing.T) {
+	const output = "workload output"
+	backupSvc := inmocks.NewMockBackupService(t)
+	backupSvc.EXPECT().BackupRun(mock.Anything, "b1").
+		Return(domain.BackupJob{ID: "b1", App: "shop", Status: domain.BackupStatusFailed, Error: "boom", Diagnostics: output}, nil)
+	backupSvc.EXPECT().Status(mock.Anything).
+		Return([]domain.BackupJob{{ID: "b1", App: "shop", Error: "boom", Diagnostics: output}}, nil)
+	volumeSvc := inmocks.NewMockVolumeBackupService(t)
+	volumeSvc.EXPECT().VolumeBackupRun(mock.Anything, "v1").
+		Return(domain.VolumeBackupJob{ID: "v1", App: "shop", Status: domain.BackupStatusFailed, Error: "boom", Diagnostics: output}, nil)
+	handler := newTestHandler(t, func(d *HandlerDeps) {
+		d.BackupSvc, d.VolumeBackupSvc = backupSvc, volumeSvc
+	})
+	for _, path := range []string{"/admin/backups/shop/runs/b1", "/admin/backups/volumes/shop/runs/v1", "/admin/backups/status"} {
+		for _, scopes := range [][]string{{"admin:status:read"}, {"admin:status:read", "admin:logs:read"}} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req = req.WithContext(ctxWithScopes(scopes...))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, path)
+			assert.Contains(t, rec.Body.String(), "boom", path)
+			assert.Equal(t, len(scopes) == 2, strings.Contains(rec.Body.String(), output), path)
+		}
+	}
 }
 
 func TestHandler_BackupsRunApp_ChunkedBodyIsDecoded(t *testing.T) {

@@ -15,6 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"bnema.dev/zerowrap"
+
+	"github.com/bnema/gordon/internal/domain"
 )
 
 func TestClassifyVanishedTarFailure(t *testing.T) {
@@ -82,8 +84,9 @@ func TestStreamVolumeArchiveLogs_BoundsStderr(t *testing.T) {
 			}
 			// Truncated diagnostics can hide a real error, so they are never
 			// accepted as "only vanished files".
-			require.ErrorContains(t, err, "output truncated")
-			assert.Less(t, len(err.Error()), maxVolumeArchiveStderr+1024)
+			require.Contains(t, domain.CommandOutput(err), "output truncated")
+			assert.NotContains(t, err.Error(), "aaaa")
+			assert.Less(t, len(domain.CommandOutput(err)), maxVolumeArchiveStderr)
 		})
 	}
 }
@@ -127,7 +130,8 @@ func TestCloseVolumeArchivePipe(t *testing.T) {
 			case tt.wantErr != nil:
 				require.ErrorIs(t, err, tt.wantErr)
 			case tt.errSubstr != "":
-				require.ErrorContains(t, err, tt.errSubstr)
+				require.ErrorContains(t, err, "exited with code")
+				require.Contains(t, err.Error()+"\n"+domain.CommandOutput(err), tt.errSubstr)
 			default:
 				require.NoError(t, err, "reader must see clean EOF")
 			}

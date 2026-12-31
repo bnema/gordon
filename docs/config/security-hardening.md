@@ -27,7 +27,7 @@ gordon auth token generate --subject ops --scopes "admin:logs:read" --expiry 30d
 ```
 
 - `/admin/logs`, app failure diagnostics, and deploy failure logs require `admin:logs:read`.
-- `admin:status:read` does not grant log access.
+- `admin:status:read` does not grant log access. A failed backup shows it a stable error; the output of the backup command is a separate, redacted `diagnostics` field that also requires `admin:logs:read`.
 - Operation errors returned to `admin:apps:read` callers are stable and log-free. Application diagnostics are a separate field, redacted of the affected service's resolved secret values before storage, and returned only to callers holding `admin:logs:read`. If a declared secret cannot be resolved for redaction, Gordon drops the diagnostics instead of storing unredacted output. Mutation responses never include application output.
 - Process and container log sources remain operator-owned data. Gordon redacts common credential patterns when serving logs through its API, but this is defense in depth rather than proof that arbitrary application output is secret-free. Restrict filesystem, journal, runtime, backup, and `admin:logs:read` access accordingly.
 

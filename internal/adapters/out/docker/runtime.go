@@ -1886,7 +1886,7 @@ func closeVolumeArchivePipe(pw *io.PipeWriter, copyErr, waitErr error, statusCod
 			_ = pw.Close()
 			return
 		}
-		_ = pw.CloseWithError(fmt.Errorf("volume archive helper exited with code %d: %s", statusCode, strings.TrimSpace(stderr)))
+		_ = pw.CloseWithError(domain.NewCommandOutputError(fmt.Sprintf("volume archive helper exited with code %d", statusCode), []byte(stderr)))
 	default:
 		_ = pw.Close()
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -398,8 +399,14 @@ func (s *VolumeService) archiveVolume(ctx context.Context, target domain.VolumeB
 	defer archive.Stream.Close()
 
 	counter := &byteCounter{}
-	artifactRef, err := s.storage.StoreVolumeArchive(exportCtx, job, io.TeeReader(archive.Stream, counter))
+	source := &errorRecorder{r: archive.Stream}
+	artifactRef, err := s.storage.StoreVolumeArchive(exportCtx, job, io.TeeReader(source, counter))
 	if err != nil {
+		// The archive helper reports its failure through the stream, and a
+		// storage client may not keep that error in its own.
+		if readErr := source.error(); readErr != nil && !errors.Is(err, readErr) {
+			err = fmt.Errorf("%w: export volume archive: %w", err, readErr)
+		}
 		log.Error().Err(err).Msg("volume archive upload failed")
 		return s.failJob(ctx, job, err)
 	}
@@ -413,6 +420,32 @@ func (s *VolumeService) archiveVolume(ctx context.Context, target domain.VolumeB
 		Dur("duration", job.CompletedAt.Sub(job.StartedAt)).
 		Msg("volume backup completed")
 	return job
+}
+
+// errorRecorder keeps the first read error other than io.EOF. A storage client
+// may read from its own goroutine.
+type errorRecorder struct {
+	r   io.Reader
+	mu  sync.Mutex
+	err error
+}
+
+func (e *errorRecorder) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		e.mu.Lock()
+		if e.err == nil {
+			e.err = err
+		}
+		e.mu.Unlock()
+	}
+	return n, err
+}
+
+func (e *errorRecorder) error() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.err
 }
 
 // newVolumeBackupJobID returns a short random job ID. Storage keys already
@@ -448,8 +481,9 @@ func (s *VolumeService) failJob(ctx context.Context, job domain.VolumeBackupJob,
 	job.Status = domain.BackupStatusFailed
 	job.CompletedAt = time.Now().UTC()
 	job.Error = err.Error()
+	job.Diagnostics = domain.CommandOutput(err)
 	log := zerowrap.FromCtx(ctx)
-	log.Error().Err(err).Msg("volume backup failed")
+	log.Error().Err(err).Str("output", job.Diagnostics).Msg("volume backup failed")
 	return job
 }
 
