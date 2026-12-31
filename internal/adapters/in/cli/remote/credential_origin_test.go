@@ -16,23 +16,26 @@ import (
 )
 
 // useFakePass replaces pass with a file-backed script, so tests never reach
-// the developer's password store, and isolates the remotes file.
+// the developer's password store, and isolates the remotes file. It returns the
+// password store. Files named FAIL and FAIL_LS there make rm and ls fail.
 func useFakePass(t *testing.T) string {
 	t.Helper()
 	binDir, dataDir := t.TempDir(), t.TempDir()
 	script := `#!/bin/bash
 DATA="` + dataDir + `"
+export PATH=/usr/bin:/bin
 cmd="$1"; shift
 case "$cmd" in
-ls) exit 0 ;;
-show) f="$DATA/$(echo "$1" | tr '/' '_')"; [ -f "$f" ] || { echo "Error: $1 is not in the password store." >&2; exit 1; }; cat "$f" ;;
-insert) cat > "$DATA/$(echo "$3" | tr '/' '_')" ;;
+ls) [ ! -e "$DATA/FAIL_LS" ] ;;
+show) f="$DATA/$1.gpg"; [ -f "$f" ] || { echo "Error: $1 is not in the password store." >&2; exit 1; }; cat "$f" ;;
+insert) mkdir -p "$(dirname "$DATA/$3")"; cat > "$DATA/$3.gpg" ;;
 rm) [ -e "$DATA/FAIL" ] && { echo "gpg failure" >&2; exit 2; }
-  f="$DATA/$(echo "$2" | tr '/' '_')"; [ -f "$f" ] || { echo "Error: $2 is not in the password store." >&2; exit 1; }; rm "$f" ;;
+  f="$DATA/$2.gpg"; [ -f "$f" ] || { echo "Error: $2 is not in the password store." >&2; exit 1; }; rm "$f" ;;
 esac
 `
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "pass"), []byte(script), 0o755)) //nolint:gosec // test script must be executable
 	t.Setenv("PATH", binDir+":/usr/bin")
+	t.Setenv("PASSWORD_STORE_DIR", dataDir)
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	passAvailableOnce, passAvailableResult = sync.Once{}, false
@@ -90,6 +93,65 @@ func TestRemoteTokenDoesNotSurviveRemoveOrURLChange(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dataDir, "FAIL"), nil, 0o600))
 		require.Error(t, RemoveRemote("prod"))
 		require.Error(t, ClearRemoteToken("prod"))
+	})
+}
+
+// Without a working pass, an entry left in the store must block everything that
+// would later send it to another server.
+func TestRemoteTokenThatCannotBeDeleted(t *testing.T) {
+	broken := map[string]func(t *testing.T, store string){
+		"pass missing from PATH": func(t *testing.T, _ string) {
+			t.Setenv("PATH", t.TempDir())
+			passAvailableOnce = sync.Once{}
+		},
+		"pass failing": func(t *testing.T, store string) {
+			for _, name := range []string{"FAIL", "FAIL_LS"} {
+				require.NoError(t, os.WriteFile(filepath.Join(store, name), nil, 0o600))
+			}
+			passAvailableOnce = sync.Once{}
+		},
+	}
+	for name, breakPass := range broken {
+		t.Run(name, func(t *testing.T) {
+			store := useFakePass(t)
+			require.NoError(t, AddRemote("prod", "https://one.example", "", false))
+			require.NoError(t, UpdateRemoteToken("prod", "token-one"))
+			require.NoError(t, AddRemote("empty", "https://one.example", "", false))
+			breakPass(t, store)
+
+			err := AddRemote("prod", "https://two.example", "", false)
+			require.ErrorContains(t, err, "was not saved")
+			require.ErrorContains(t, err, "pass rm gordon/remotes/prod/token")
+			require.ErrorContains(t, RemoveRemote("prod"), "was not removed")
+			require.ErrorContains(t, ClearRemoteToken("prod"), "is unchanged")
+			remotes, _, err := ListRemotes()
+			require.NoError(t, err)
+			assert.Equal(t, "https://one.example", remotes["prod"].URL)
+			assert.FileExists(t, filepath.Join(store, "gordon", "remotes", "prod", "token.gpg"))
+
+			// No entry file: nothing is stored.
+			require.NoError(t, AddRemote("empty", "https://two.example", "", false))
+			require.NoError(t, RemoveRemote("empty"))
+		})
+	}
+	t.Run("only pass ls fails", func(t *testing.T) {
+		store := useFakePass(t)
+		require.NoError(t, AddRemote("prod", "https://one.example", "", false))
+		require.NoError(t, UpdateRemoteToken("prod", "token-one"))
+		require.NoError(t, os.WriteFile(filepath.Join(store, "FAIL_LS"), nil, 0o600))
+		passAvailableOnce = sync.Once{}
+
+		require.NoError(t, AddRemote("prod", "https://two.example", "", false))
+		assert.NoFileExists(t, filepath.Join(store, "gordon", "remotes", "prod", "token.gpg"))
+	})
+	t.Run("no password store", func(t *testing.T) {
+		useFakePass(t)
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("PASSWORD_STORE_DIR", "")
+		require.NoError(t, AddRemote("prod", "https://one.example", "", false))
+		require.NoError(t, AddRemote("prod", "https://two.example", "", false))
+		require.NoError(t, ClearRemoteToken("prod"))
+		require.NoError(t, RemoveRemote("prod"))
 	})
 }
 

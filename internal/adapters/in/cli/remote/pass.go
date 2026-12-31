@@ -2,9 +2,11 @@ package remote
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -95,23 +97,44 @@ func passWriteToken(name, token string) error {
 	return nil
 }
 
+// passEntryFile returns the file pass stores the token of a remote in.
+func passEntryFile(name string) (string, error) {
+	dir := os.Getenv("PASSWORD_STORE_DIR")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("locate the password store: %w", err)
+		}
+		dir = filepath.Join(home, ".password-store")
+	}
+	return filepath.Join(dir, passTokenPath(name)+".gpg"), nil
+}
+
 // passDeleteToken removes the stored token of a remote. A missing entry is
-// not an error.
+// not an error. When pass fails or is not on PATH, the entry file tells whether
+// a token is left: it could otherwise reach the next server saved under name.
+// pass is tried even if passAvailable is false, which one failure decides.
 func passDeleteToken(name string) error {
-	if validateRemoteName(name) != nil || !passAvailable() {
+	if validateRemoteName(name) != nil {
 		return nil // such a token can never have been stored
 	}
 
 	cmd := exec.Command("pass", "rm", "-f", passTokenPath(name)) //nolint:gosec // pass binary name is constant; remote names are validated
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if strings.Contains(stderr.String(), "is not in the password store") {
-			return nil
-		}
-		return fmt.Errorf("pass rm failed: %w: %s", err, stderr.String())
+	err := cmd.Run()
+	if err == nil || strings.Contains(stderr.String(), "is not in the password store") {
+		return nil
 	}
-	return nil
+	file, fileErr := passEntryFile(name)
+	if fileErr != nil {
+		return errors.Join(fmt.Errorf("pass rm failed: %w: %s", err, stderr.String()), fileErr)
+	}
+	if _, statErr := os.Lstat(file); errors.Is(statErr, os.ErrNotExist) {
+		return nil
+	}
+	return fmt.Errorf("the token is still stored in the pass entry %s (%s): delete it with `pass rm %s` where pass works, then retry: pass rm failed: %w: %s",
+		passTokenPath(name), file, passTokenPath(name), err, strings.TrimSpace(stderr.String()))
 }
 
 func warnPassUnavailable() {
