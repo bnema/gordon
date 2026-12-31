@@ -121,7 +121,7 @@ With `auth.enabled = false`, the registry requires the internal credentials of t
 - At most 100 unfinished uploads per repository and 1000 in total are kept. More uploads get `429` until one finishes or is canceled. An unfinished upload becomes eligible for cleanup after 24 hours without activity. Capacity returns once cleanup removes it.
 - Writing to, or finishing, an upload that another request is still writing gets `409`.
 - Only these manifest types are accepted: Docker manifest v2 and manifest list v2, OCI image manifest and image index. Others get `400 MANIFEST_INVALID`. One manifest can refer to at most 10000 blobs and 10000 child manifests.
-- A manifest push whose `Content-Type` differs from the `mediaType` in the document gets `400 MANIFEST_INVALID`.
+- A manifest push whose `Content-Type` differs from the `mediaType` in the document gets `400 MANIFEST_INVALID`. Without a `mediaType`, a document with `manifests` needs an index type, and other documents need an image manifest type.
 - Some names are reserved: a repository path part `manifests` or `tags.json` after the first part (`400 NAME_INVALID`), and tags ending in `.contenttype`.
 - A repository with an unreadable inventory does not stop the cleanup of tags in other repositories.
 - An image index child that does not exist is treated as absent. Run `gordon images prune --dry-run` before the first prune after the upgrade.
