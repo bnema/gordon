@@ -38,7 +38,7 @@ keep_last = 3
 | `images.prune.schedule` | string | `"daily"` | Schedule preset: `hourly`, `daily`, `weekly`, `monthly` |
 | `images.prune.keep_last` | int | `3` | Number of newest non-`latest` tags kept per repository during registry cleanup (`latest` is always kept when present) |
 
-`images.allowed_registries`, `images.require_digest`, and `server.ci_domain` (accepted as an installation registry host in image references) take effect on config reload.
+`images.allowed_registries`, `images.require_digest`, and `server.ci_domain` (accepted as an installation registry host in image references) take effect on config reload. `images.prune.keep_last` applies at the next scheduled prune after a reload. `images.prune.enabled` and `images.prune.schedule` need a restart.
 
 The policy validates registry names and strict SHA-256 digest syntax at manifest apply, digest resolution, deployment preflight, and immediately before each pull. It rejects malformed, userinfo-bearing, and ambiguous authorities. External app images currently require digest-pinned references, independently of `require_digest`; external tag resolution is not available. External pulls are anonymous, so adding a host to `allowed_registries` does not enable authenticated private-registry access. This hostname allowlist does **not** prove that DNS resolves to a public address and does not constrain runtime egress; enforce destination-level restrictions in the host firewall or runtime network policy.
 
@@ -48,7 +48,7 @@ The policy validates registry names and strict SHA-256 digest syntax at manifest
 - `keep_last` applies per repository and counts non-`latest` tags.
 - `keep_last` sets a minimum retained set, not a maximum: a tag named by durable app state, or referenced by the OCI closure of a protected manifest, survives beyond the window.
 - `keep_last = 0` skips registry tag/blob cleanup entirely (runtime dangling prune still runs).
-- Negative `keep_last` values are invalid.
+- Negative `keep_last` values are invalid. Gordon refuses them at startup and reload.
 
 ## Prune Safety
 

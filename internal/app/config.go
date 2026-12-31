@@ -259,6 +259,9 @@ func initConfig(configPath string) (*viper.Viper, Config, error) {
 	if err := validateHTTPTimeouts(cfg); err != nil {
 		return nil, Config{}, err
 	}
+	if err := validateImagePrune(cfg); err != nil {
+		return nil, Config{}, err
+	}
 	handover, err := parseHandoverConfig(cfg)
 	if err != nil {
 		return nil, Config{}, err
@@ -557,6 +560,14 @@ func loadConfig(v *viper.Viper, configPath string) error {
 
 	_, err := ApplyDataDir(v)
 	return err
+}
+
+// validateImagePrune rejects a negative retention, at startup and reload.
+func validateImagePrune(cfg Config) error {
+	if cfg.Images.Prune.KeepLast < 0 {
+		return fmt.Errorf("invalid images.prune.keep_last: must not be negative")
+	}
+	return nil
 }
 
 // validateHTTPTimeouts rejects malformed, zero, or negative HTTP timeouts at

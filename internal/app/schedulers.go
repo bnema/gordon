@@ -171,14 +171,6 @@ func startImagePruneScheduler(ctx context.Context, cfg Config, svc *services, lo
 		domain.CronSchedule{Preset: preset},
 		func(jobCtx context.Context) error {
 			keepLast := keepLastGetter()
-			if keepLast < 0 {
-				log.Warn().
-					Int("configured_keep_last", keepLast).
-					Int("fallback_keep_last", domain.DefaultImagePruneKeepLast).
-					Msg("invalid images.prune.keep_last; using default")
-				keepLast = domain.DefaultImagePruneKeepLast
-			}
-
 			report, err := svc.imageSvc.Prune(jobCtx, domain.ImagePruneOptions{
 				KeepLast:      keepLast,
 				PruneDangling: true,

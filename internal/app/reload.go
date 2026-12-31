@@ -666,6 +666,9 @@ func (c *reloadCoordinator) loadedConfig(v *viper.Viper) (Config, error) {
 	if err := validateHTTPTimeouts(reloadCfg); err != nil {
 		return Config{}, err
 	}
+	if err := validateImagePrune(reloadCfg); err != nil {
+		return Config{}, err
+	}
 	if err := validateEntrypointMigration(v, reloadCfg); err != nil {
 		return Config{}, err
 	}
