@@ -120,6 +120,9 @@ Commands are organized by where they run:
 	rootCmd.SetHelpCommandGroupID(groupClient)
 	rootCmd.SetCompletionCommandGroupID(groupClient)
 
+	// Last, so that every command above is covered.
+	sanitizeCommandErrors(rootCmd)
+
 	return rootCmd
 }
 

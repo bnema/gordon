@@ -280,7 +280,7 @@ func runAuthLoginWithToken(ctx context.Context, token string, out io.Writer, jso
 	verified := true
 	if _, err := client.GetStatus(verifyCtx); err != nil {
 		if !jsonOut {
-			_ = cliWriteLine(out, styles.RenderWarning(fmt.Sprintf("Token verification failed: %v", err)))
+			_ = cliWriteLine(out, styles.RenderWarning("Token verification failed: "+sanitizeErrorText(err.Error())))
 		}
 		verified = false
 	}
@@ -321,7 +321,7 @@ func runAuthLoginVerify(ctx context.Context, out io.Writer, jsonOut bool) error 
 	defer cancel()
 
 	if _, err := client.GetStatus(verifyCtx); err != nil {
-		_ = cliWriteLine(out, styles.RenderWarning(fmt.Sprintf("Token verification failed for '%s': %v", resolved.DisplayName(), err)))
+		_ = cliWriteLine(out, styles.RenderWarning(fmt.Sprintf("Token verification failed for '%s': %s", resolved.DisplayName(), sanitizeErrorText(err.Error()))))
 		return fmt.Errorf("authentication failed")
 	}
 
@@ -735,7 +735,7 @@ func handleAuthVerifyError(err error, remoteName, url string) error {
 		fmt.Println(styles.Theme.Bold.Render("Remote:  " + url))
 		fmt.Println()
 		fmt.Println(styles.Theme.Error.Render(styles.IconError + " Connection Failed"))
-		fmt.Printf("Error:  %s\n\n", err.Error())
+		fmt.Printf("Error:  %s\n\n", sanitizeErrorText(err.Error()))
 		fmt.Println(styles.Theme.Muted.Render("Check that Gordon server is running and accessible."))
 		return nil
 	}
