@@ -631,11 +631,11 @@ func TestUDPRemovedRouterDrainsThenClosesSessions(t *testing.T) {
 		}
 	}
 	require.NoError(t, manager.Apply(context.Background(), &empty))
-	require.Eventually(t, func() bool {
-		runtime.mu.Lock()
-		defer runtime.mu.Unlock()
-		return len(runtime.sessions) == 0
-	}, time.Second, 5*time.Millisecond)
+	// Every session loop removes its session before it leaves runWG.
+	runtime.runWG.Wait()
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	require.Empty(t, runtime.sessions)
 }
 
 func TestUDPShutdownClosesSocket(t *testing.T) {
