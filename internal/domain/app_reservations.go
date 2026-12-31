@@ -63,6 +63,12 @@ func ReservationsFor(spec AppSpec) []AppListenerReservation {
 			})
 		}
 	}
+	sortReservations(reservations)
+	return reservations
+}
+
+// sortReservations puts claims in a deterministic order.
+func sortReservations(reservations []AppListenerReservation) {
 	sort.Slice(reservations, func(i, j int) bool {
 		if reservations[i].Proto != reservations[j].Proto {
 			return reservations[i].Proto < reservations[j].Proto
@@ -78,7 +84,6 @@ func ReservationsFor(spec AppSpec) []AppListenerReservation {
 		}
 		return reservations[i].Service < reservations[j].Service
 	})
-	return reservations
 }
 
 // nameReservations claims the names published on each joined network, and the
@@ -86,12 +91,7 @@ func ReservationsFor(spec AppSpec) []AppListenerReservation {
 func nameReservations(spec AppSpec) []AppListenerReservation {
 	var reservations []AppListenerReservation
 	claim := func(proto, network, name, service string) {
-		reservations = append(reservations, AppListenerReservation{
-			Proto:   proto,
-			Host:    network + "/" + name,
-			Service: service,
-			App:     spec.Name,
-		})
+		reservations = append(reservations, nameReservation(proto, spec.Name, network, name, service))
 	}
 	for _, membership := range spec.Networks {
 		for _, service := range membership.Services {
@@ -116,6 +116,35 @@ func ActiveReservations(active AppActive) []AppListenerReservation {
 		spec.Services = append(spec.Services, service)
 	}
 	return ReservationsFor(spec)
+}
+
+// RunningNameReservations returns the shared-network name claims of one
+// running service according to the revision that created its container. ACTIVE
+// records shared networks only once the whole app converged, so a partly
+// deployed app publishes names that ActiveReservations does not see.
+func RunningNameReservations(active AppActive, service string, revision AppSpec) []AppListenerReservation {
+	services := map[string]struct{}{}
+	for name := range active.Services {
+		services[name] = struct{}{}
+	}
+	for _, svc := range revision.Services {
+		services[svc.Name] = struct{}{}
+	}
+	var reservations []AppListenerReservation
+	for _, membership := range AppServiceSharedNetworks(revision, service) {
+		for _, name := range SharedNetworkNames(active.App, service, membership) {
+			reservations = append(reservations, nameReservation(reservationProtoDNS, active.App, membership.Network, name, service))
+		}
+		for name := range services {
+			reservations = append(reservations, nameReservation(reservationProtoDNSPrivate, active.App, membership.Network, name, name))
+		}
+	}
+	sortReservations(reservations)
+	return reservations
+}
+
+func nameReservation(proto, app, network, name, service string) AppListenerReservation {
+	return AppListenerReservation{Proto: proto, Host: network + "/" + name, Service: service, App: app}
 }
 
 // reservationIP maps an empty publish host to the wildcard entry.

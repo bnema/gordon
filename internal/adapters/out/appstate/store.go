@@ -933,9 +933,34 @@ func publicReservationsLocked(bucket *bolt.Bucket, app string) ([]domain.AppList
 		desired.Spec.Name = app
 		claims = domain.ReservationsFor(desired.Spec)
 	}
-	for _, claim := range domain.ActiveReservations(active) {
+	running, err := runningNameClaimsLocked(bucket, active)
+	if err != nil {
+		return nil, err
+	}
+	for _, claim := range append(domain.ActiveReservations(active), running...) {
 		if !slices.Contains(claims, claim) {
 			claims = append(claims, claim)
+		}
+	}
+	return claims, nil
+}
+
+// runningNameClaimsLocked derives the name claims of each active service from
+// its effective revision. A revision that is not stored any more adds none.
+func runningNameClaimsLocked(bucket *bolt.Bucket, active domain.AppActive) ([]domain.AppListenerReservation, error) {
+	revisions, err := subBucket(bucket, subRevisions, false)
+	if err != nil || revisions == nil {
+		return nil, err
+	}
+	var claims []domain.AppListenerReservation
+	for _, service := range slices.Sorted(maps.Keys(active.Services)) {
+		var rev domain.AppDesiredRevision
+		found, err := getRecord(revisions, []byte(active.Services[service].EffectiveRevision), &rev, "revision")
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			claims = append(claims, domain.RunningNameReservations(active, service, rev.Spec)...)
 		}
 	}
 	return claims, nil

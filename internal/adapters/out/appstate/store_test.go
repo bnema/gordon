@@ -780,3 +780,63 @@ func TestStore_ReplaceBackendBindsAddsMissingNameClaims(t *testing.T) {
 	require.NoError(t, store.ReplaceBackendBinds(ctx, nil))
 	require.ElementsMatch(t, []string{"dns backend/blog--web", "dns-private backend/web"}, nameClaims(t, store))
 }
+
+// nameIntent builds a revision of blog, joining backend with web and db when
+// joined is set.
+func nameIntent(rev, supersedes string, joined bool) domain.AppApplyIntent {
+	intent := testIntentAfter("blog", rev, supersedes)
+	intent.Spec.Services = append(intent.Spec.Services, domain.AppService{Name: "db"})
+	if joined {
+		intent.Spec.Networks = []domain.AppSharedNetwork{{Network: "backend", Services: []string{"web", "db"}}}
+	}
+	return intent
+}
+
+func webActive(webRevision string) domain.AppActive {
+	return domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
+		"web": {Container: "c-web", EffectiveRevision: webRevision},
+		"db":  {Container: "c-db", EffectiveRevision: "rev-0"},
+	}}
+}
+
+// ACTIVE records shared networks only once the whole app converged. A service
+// that already runs on a new network must keep its names meanwhile.
+func TestStore_NameClaimsOfPartlyDeployedApp(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	require.NoError(t, store.AcceptApply(ctx, nameIntent("rev-0", "", false)))
+	require.NoError(t, store.AcceptApply(ctx, nameIntent("rev-1", "rev-0", true)))
+	// web deployed, db failed: no converged networks.
+	require.NoError(t, store.SaveActive(ctx, webActive("rev-1")))
+	require.NoError(t, store.AcceptApply(ctx, nameIntent("rev-2", "rev-1", false)))
+
+	require.ElementsMatch(t, []string{
+		"dns backend/blog--web", "dns-private backend/web", "dns-private backend/db",
+	}, nameClaims(t, store))
+	checkpoint, err := store.LoadCheckpoint(ctx)
+	require.NoError(t, err)
+	other := domain.AppSpec{
+		Name:     "shop",
+		Services: []domain.AppService{{Name: "api"}},
+		Networks: []domain.AppSharedNetwork{{Network: "backend", Services: []string{"api"}, Aliases: []string{"web"}}},
+	}
+	require.ErrorIs(t,
+		domain.CheckReservations(checkpoint.Reservations, domain.ReservationsFor(other), "shop"),
+		domain.ErrAppReservationConflict)
+
+	require.NoError(t, store.SaveActive(ctx, webActive("rev-2")))
+	require.Empty(t, nameClaims(t, store))
+}
+
+func TestStore_NameClaimsWithMissingEffectiveRevision(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	active := webActive("rev-gone")
+	active.Networks = []domain.AppSharedNetwork{{Network: "backend", Services: []string{"web"}}}
+
+	require.NoError(t, store.SaveActive(ctx, active))
+
+	require.ElementsMatch(t, []string{
+		"dns backend/blog--web", "dns-private backend/web", "dns-private backend/db",
+	}, nameClaims(t, store))
+}
