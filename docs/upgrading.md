@@ -10,7 +10,7 @@ Run these checks before you switch to the new version. Replace the paths with yo
 
 - [ ] Look for settings that behave differently now:
   ```bash
-  grep -nE 'security_profile|cpu_limit|internal|registry_allowed_ips|proxy_allowed_ips|data_dir|token_secret|secrets_backend' ~/.config/gordon/gordon.toml
+  grep -nE 'security_profile|cpu_limit|internal|registry_allowed_ips|proxy_allowed_ips|data_dir|token_secret|secrets_backend|keep_last' ~/.config/gordon/gordon.toml
   ```
 - [ ] If `security_profile = "strict"` is already set, set it to `"compat"` until you have [tested your apps](#container-security-profile-and-limits).
 - [ ] If `network_isolation.internal = true`, check each [existing network](#internal-networks).
@@ -144,6 +144,8 @@ A backup job whose command fails has a short, fixed `error`, and the command out
 - A request refused by the per-IP rate limit no longer uses the global limit.
 - With DNS-01, a host whose zone cannot be read no longer blocks certificates for the other hosts.
 - After a restart, Gordon routes an app only once it has checked the app's current container ports; see [Startup Recovery](./cli/serve.md#startup-recovery).
+- A negative `images.prune.keep_last` stops Gordon at startup, even when scheduled pruning is disabled. A reload refuses it too.
+- A new `images.prune.keep_last` value applies at the next scheduled prune after a reload. It does not need a restart.
 
 ## Post-quantum internal CA
 
