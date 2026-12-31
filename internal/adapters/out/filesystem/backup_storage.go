@@ -81,15 +81,16 @@ func (s *BackupStorage) Store(_ context.Context, app, service, database string, 
 		return "", fmt.Errorf("failed to write backup data: %w", err)
 	}
 
-	if err := f.Close(); err != nil {
+	if err := syncAndClose(f); err != nil {
 		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("failed to close temp backup file: %w", err)
+		return "", fmt.Errorf("failed to sync temp backup file: %w", err)
 	}
 
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return "", fmt.Errorf("failed to finalize backup file: %w", err)
 	}
+	syncDir(backupDir)
 
 	return finalPath, nil
 }

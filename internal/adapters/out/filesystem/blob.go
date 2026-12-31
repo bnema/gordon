@@ -104,9 +104,10 @@ func (s *BlobStorage) PutBlob(digest string, data io.Reader, size int64) error {
 		return fmt.Errorf("failed to create blob directory: %w", err)
 	}
 
-	// Create temporary file first
-	tmpPath := blobPath + ".tmp"
-	file, err := os.Create(tmpPath)
+	// Create temporary file first. The name is unique: two writers of one
+	// digest sharing a file could publish it while one still writes to it.
+	tmpPath := blobPath + "." + uuid.NewString() + ".tmp"
+	file, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666) //nolint:gosec // same mode as os.Create, umask applies
 	if err != nil {
 		return fmt.Errorf("failed to create temporary blob file: %w", err)
 	}
@@ -125,11 +126,17 @@ func (s *BlobStorage) PutBlob(digest string, data io.Reader, size int64) error {
 		return fmt.Errorf("blob size mismatch: expected %d, got %d", size, written)
 	}
 
+	if err := syncAndClose(file); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to sync blob data: %w", err)
+	}
+
 	// Move to final location
 	if err := os.Rename(tmpPath, blobPath); err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("failed to move blob to final location: %w", err)
 	}
+	syncDir(filepath.Dir(blobPath))
 
 	s.log.Info().
 		Str(zerowrap.FieldLayer, "adapter").
@@ -477,10 +484,16 @@ func (s *BlobStorage) FinishBlobUpload(name, uuid, digest string) error {
 		return fmt.Errorf("failed to mark blob as finalized: %w", err)
 	}
 
+	// Appends do not sync: flush the whole upload once, before publishing it.
+	if err := syncFile(uploadPath); err != nil {
+		return fmt.Errorf("failed to sync blob data: %w", err)
+	}
+
 	// Move upload file to blob location.
 	if err := os.Rename(uploadPath, blobPath); err != nil {
 		return fmt.Errorf("failed to move upload to blob location: %w", err)
 	}
+	syncDir(filepath.Dir(blobPath))
 	finalized = true
 	_ = os.Remove(uploadRepoPath(uploadPath))
 

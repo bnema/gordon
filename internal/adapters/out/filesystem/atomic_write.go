@@ -16,10 +16,7 @@ func writeFileAtomic(path string, data []byte) error {
 		return err
 	}
 	_, err = tmp.Write(data)
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if err = errors.Join(err, tmp.Close()); err == nil {
+	if err = errors.Join(err, syncAndClose(tmp)); err == nil {
 		err = os.Rename(tmp.Name(), path)
 	}
 	if err != nil {
@@ -28,6 +25,21 @@ func writeFileAtomic(path string, data []byte) error {
 	}
 	syncDir(filepath.Dir(path))
 	return nil
+}
+
+// syncAndClose flushes a file to disk and closes it. Content must not be
+// published under its final name when this fails.
+func syncAndClose(f *os.File) error {
+	return errors.Join(f.Sync(), f.Close())
+}
+
+// syncFile flushes a file written by earlier, closed handles.
+func syncFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	return syncAndClose(f)
 }
 
 // syncDir makes a rename in dir durable where the filesystem allows it. A
