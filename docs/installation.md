@@ -202,12 +202,12 @@ sudo ufw enable
 
 ## Configuration
 
-Gordon creates a default configuration on first run:
+Gordon does not create a config file. Copy the example and edit it. This command replaces an existing file:
 
 ```bash
-# Run once to generate config, then stop
-gordon serve
-# Press Ctrl+C
+mkdir -p ~/.config/gordon
+curl -fsSL --output ~/.config/gordon/gordon.toml \
+  https://raw.githubusercontent.com/bnema/gordon/main/gordon.toml.example
 
 # Edit configuration
 nano ~/.config/gordon/gordon.toml

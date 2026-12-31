@@ -51,7 +51,9 @@ func GetLocalServices(cliConfigPath string) (*LocalServices, error) {
 	v.SetDefault("server.data_dir", app.DefaultDataDir())
 
 	// Configure viper with config file paths
-	app.ConfigureViper(v, cliConfigPath)
+	if err := app.ConfigureViper(v, cliConfigPath); err != nil {
+		return nil, err
+	}
 
 	// Read config file
 	if err := v.ReadInConfig(); err != nil {

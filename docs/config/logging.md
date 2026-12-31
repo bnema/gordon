@@ -43,6 +43,8 @@ syslog_identifier = "gordon-access"
 | `file.max_backups` | int | `3` | Number of old files to keep |
 | `file.max_age` | int | `28` | Days to keep old files |
 
+`file.path` and `access_log.file_path` accept `~` and `~/...` for the home directory of the account that runs Gordon.
+
 The Admin API and `gordon daemon logs` read from the process log file. Keep `logging.file.enabled` set to `true` if you need process log streaming.
 
 ### Workload Logs

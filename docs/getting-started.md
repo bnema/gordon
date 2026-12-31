@@ -19,13 +19,15 @@ This script automatically detects your OS and architecture, downloads the approp
 
 ## 2. Initialize Configuration
 
+Gordon does not create a config file. Copy the example. This command replaces an existing file:
+
 ```bash
-# First run creates the default config
-gordon serve
-# Press Ctrl+C to stop
+mkdir -p ~/.config/gordon
+curl -fsSL --output ~/.config/gordon/gordon.toml \
+  https://raw.githubusercontent.com/bnema/gordon/main/gordon.toml.example
 ```
 
-Config is created at `~/.config/gordon/gordon.toml`.
+The next steps edit `~/.config/gordon/gordon.toml`.
 
 ## 3. Set Up Authentication
 
@@ -143,9 +145,16 @@ Save this token securely -- you will use it to authenticate with your Gordon ser
 On your local machine:
 
 ```bash
+# Save the token from step 7: paste it, press Enter, then Ctrl-D
+mkdir -p ~/.config/gordon
+install -m 600 /dev/null ~/.config/gordon/token
+cat > ~/.config/gordon/token
+
 # Save and select your Gordon remote (one-time)
-gordon remotes add prod https://gordon.mydomain.com --token <your-token>
+gordon remotes add prod https://gordon.mydomain.com
+gordon remotes set-token prod --token-file ~/.config/gordon/token
 gordon remotes use prod
+rm ~/.config/gordon/token
 
 # Build and push the image (OCI transfer only, never deploys)
 gordon images push myapp --build --remote prod

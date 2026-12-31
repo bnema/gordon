@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -80,6 +81,71 @@ func TestDecodeContainerErrors(t *testing.T) {
 	require.Error(t, DecodeContainer(bytes.NewReader(append(frame(1, "a\n"), "garbage!"...)), ignore))
 	boom := errors.New("boom")
 	require.ErrorIs(t, DecodeContainer(io.MultiReader(bytes.NewReader(frame(1, "a\n")), iotest.ErrReader(boom)), ignore), boom)
+}
+
+func TestDecodeContainerEngineError(t *testing.T) {
+	cut := func(b []byte, n int) []byte { return b[:frameHeaderBytes+n] }
+	tests := []struct {
+		name    string
+		stream  [][]byte
+		lines   []Line
+		message string
+	}{
+		{name: "first frame", stream: [][]byte{frame(3, "driver failed\n")}, message: "driver failed"},
+		{
+			name:    "after unfinished lines",
+			stream:  [][]byte{frame(1, "one\n"), frame(1, "out"), frame(2, "err"), frame(3, "driver failed"), frame(1, "ignored\n")},
+			lines:   []Line{{Text: "one"}, {Text: "out"}, {Text: "err"}},
+			message: "driver failed",
+		},
+		{name: "cut", stream: [][]byte{frame(1, "one\n"), cut(frame(3, "driver failed"), 6)}, lines: []Line{{Text: "one"}}, message: "driver"},
+		{name: "control characters", stream: [][]byte{frame(3, "a\x1b[2J\r\nb\x00\tc\n")}, message: "a[2J b\tc"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var lines []Line
+			err := DecodeContainer(iotest.OneByteReader(bytes.NewReader(bytes.Join(tt.stream, nil))), func(line Line) bool {
+				lines = append(lines, line)
+				return true
+			})
+			var engineErr *EngineError
+			require.ErrorAs(t, err, &engineErr)
+			require.Equal(t, EngineError{Message: tt.message}, *engineErr)
+			require.ErrorContains(t, err, tt.message)
+			require.Equal(t, tt.lines, lines)
+		})
+	}
+}
+
+// repeated yields one byte forever without allocating.
+type repeated byte
+
+func (r repeated) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = byte(r)
+	}
+	return len(p), nil
+}
+
+func TestDecodeContainerBoundsEngineError(t *testing.T) {
+	const size = 256 << 20
+	header := frame(3, "")
+	binary.BigEndian.PutUint32(header[4:], size)
+	stream := io.MultiReader(bytes.NewReader(header), io.LimitReader(repeated('e'), size))
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := DecodeContainer(stream, func(Line) bool { return true })
+	runtime.ReadMemStats(&after)
+
+	var engineErr *EngineError
+	require.ErrorAs(t, err, &engineErr)
+	require.Len(t, engineErr.Message, MaxLineBytes)
+	require.True(t, engineErr.Truncated)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(4<<20))
+	rest, err := io.Copy(io.Discard, stream)
+	require.NoError(t, err)
+	require.Zero(t, rest, "the whole frame is consumed")
 }
 
 // A frame header may announce up to 4 GiB; memory follows the line limit only.

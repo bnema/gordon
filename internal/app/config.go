@@ -238,9 +238,12 @@ func initConfig(configPath string) (*viper.Viper, Config, error) {
 		return nil, Config{}, fmt.Errorf("failed to load config: %w", err)
 	}
 
+	if err := checkUnexpandedBackupDirs(v); err != nil {
+		return nil, Config{}, err
+	}
 	var cfg Config
-	if err := v.Unmarshal(&cfg); err != nil {
-		return nil, Config{}, fmt.Errorf("failed to unmarshal config: %w", err)
+	if err := decodeConfig(v, &cfg); err != nil {
+		return nil, Config{}, err
 	}
 	if err := validateEntrypointMigration(v, cfg); err != nil {
 		return nil, Config{}, err
@@ -270,6 +273,16 @@ func initConfig(configPath string) (*viper.Viper, Config, error) {
 		return nil, Config{}, err
 	}
 	return v, cfg, nil
+}
+
+// decodeConfig decodes v into cfg as consumers must see it. Startup and reload
+// use it, so that both compare and apply the same values. The paths are not
+// overridden in v, which would hide later edits of the file.
+func decodeConfig(v *viper.Viper, cfg *Config) error {
+	if err := v.Unmarshal(cfg); err != nil {
+		return fmt.Errorf("failed to unmarshal config: %w", err)
+	}
+	return expandConfigPaths(cfg)
 }
 
 // retiredAppConfigKeys are pre-v3 application keys removed with the
@@ -365,10 +378,12 @@ func resolveRuntimeConfig(value string) string {
 		return "/var/run/docker.sock"
 	}
 	// Explicit socket path — strip URI scheme if present.
-	if socketPath, ok := strings.CutPrefix(value, "unix://"); ok {
-		return socketPath
+	socketPath := strings.TrimPrefix(value, "unix://")
+	expanded, err := expandHome("server.runtime", socketPath)
+	if err != nil {
+		return socketPath // Connecting to it fails and names the path.
 	}
-	return value
+	return expanded
 }
 
 func resolveDataDir(dataDir string) string {
@@ -502,7 +517,9 @@ func loadConfig(v *viper.Viper, configPath string) error {
 	v.SetDefault("traffic.udp.max_sessions_per_source", 0)
 	v.SetDefault("traffic.source_limit_exempt", []string{})
 
-	ConfigureViper(v, configPath)
+	if err := ConfigureViper(v, configPath); err != nil {
+		return err
+	}
 
 	if err := v.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
@@ -512,12 +529,8 @@ func loadConfig(v *viper.Viper, configPath string) error {
 
 	EnableEnvOverrides(v)
 
-	configured := v.GetString("server.data_dir")
-	dataDir, err := ApplyDataDir(v)
-	if err != nil {
-		return err
-	}
-	return checkUnexpandedDataDir(configured, dataDir)
+	_, err := ApplyDataDir(v)
+	return err
 }
 
 // validateHTTPTimeouts rejects malformed, zero, or negative HTTP timeouts at

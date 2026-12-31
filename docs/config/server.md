@@ -250,7 +250,17 @@ The `data_dir` setting controls where Gordon stores data:
 data_dir = "~/.gordon"  # Default for user installations
 ```
 
-The value must be an absolute path or start with `~/`, which is the home directory of the account that runs the command. Gordon refuses any other relative path.
+The value must be `~`, start with `~/`, or be an absolute path. Gordon refuses any other relative path.
+
+Gordon refuses to start if `data_dir` starts with `~` and the current directory holds that path literally, for example `./~/.gordon`. Move the data to the home directory, or set the absolute path of the literal directory.
+
+### Paths
+
+Every filesystem path in `gordon.toml` accepts `~` and `~/...`, which is the home directory of the account that runs Gordon. Other relative paths are resolved against the current directory, except `data_dir`, which refuses them.
+
+### Config File Lookup
+
+Without `--config`, Gordon reads the first `gordon.toml` found in `/etc/gordon` and `~/.config/gordon`. It never reads the current directory. If neither location holds a config file and `./gordon.toml` exists, Gordon stops with an error. Pass `--config` to use that file.
 
 ### Directory Structure
 

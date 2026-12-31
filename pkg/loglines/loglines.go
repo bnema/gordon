@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // MaxLineBytes bounds one line; the rest of a longer line is discarded.
@@ -24,6 +25,28 @@ type Line struct {
 type partial struct {
 	buf       []byte
 	truncated bool
+}
+
+// EngineError is an error of the container engine or its log driver, which the
+// engine reports inside the log stream.
+type EngineError struct {
+	// Message is printable and at most MaxLineBytes of the engine's input.
+	Message string
+	// Truncated reports that the end of the message was discarded.
+	Truncated bool
+}
+
+func (e *EngineError) Error() string { return "container engine log error: " + e.Message }
+
+// Printable returns line as valid UTF-8 without control characters other than
+// tabs, so that it can be logged or stored.
+func Printable(line string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(line, "\uFFFD"))
 }
 
 func (p *partial) add(chunk []byte) {
@@ -101,13 +124,19 @@ func ReadAll(r io.Reader, emit func(Line) bool) error {
 	}
 }
 
-const frameHeaderBytes = 8
+const (
+	frameHeaderBytes = 8
+	// engineErrorStream is the frame type of an engine error, after stdin,
+	// stdout and stderr.
+	engineErrorStream = 3
+)
 
 // DecodeContainer calls emit for each non-empty line of a container log
 // stream, until the stream ends or emit returns false. It removes the 8-byte
 // frame headers container engines add (stream type, three zero bytes, size)
 // and joins a long line the engine stored as several timestamped frames.
-// A stream without frames is read as plain lines.
+// A stream without frames is read as plain lines. An engine error frame ends
+// the stream with an *EngineError, after the lines read before it were emitted.
 func DecodeContainer(r io.Reader, emit func(Line) bool) error {
 	br := bufio.NewReader(r)
 	header, err := br.Peek(frameHeaderBytes)
@@ -118,7 +147,12 @@ func DecodeContainer(r io.Reader, emit func(Line) bool) error {
 		return ReadAll(br, func(line Line) bool { return line.Text == "" || emit(line) })
 	}
 
-	var pending [3]partial // indexed by stream type
+	return decodeFrames(br, emit)
+}
+
+// decodeFrames is DecodeContainer for a framed stream.
+func decodeFrames(br *bufio.Reader, emit func(Line) bool) error {
+	var pending [engineErrorStream]partial // indexed by stream type
 	flush := func() bool {
 		for i := range pending {
 			if !pending[i].empty() && !emit(pending[i].take()) {
@@ -137,6 +171,13 @@ func DecodeContainer(r io.Reader, emit func(Line) bool) error {
 			return errors.New("malformed container log frame")
 		}
 		frame := io.LimitReader(br, int64(binary.BigEndian.Uint32(header[4:])))
+		if header[0] == engineErrorStream {
+			engineErr := readEngineError(frame)
+			if !flush() {
+				return nil
+			}
+			return engineErr
+		}
 		more, err := readFrame(frame, &pending[header[0]], emit)
 		if err != nil {
 			return endOfFrames(err, flush)
@@ -148,7 +189,7 @@ func DecodeContainer(r io.Reader, emit func(Line) bool) error {
 }
 
 func isFrameHeader(h []byte) bool {
-	return h[0] <= 2 && h[1] == 0 && h[2] == 0 && h[3] == 0
+	return h[0] <= engineErrorStream && h[1] == 0 && h[2] == 0 && h[3] == 0
 }
 
 // endOfFrames emits what is left. A stream cut in the middle of a frame is a
@@ -159,6 +200,16 @@ func endOfFrames(err error, flush func() bool) error {
 		return nil
 	}
 	return err
+}
+
+// readEngineError reads the message of an engine error frame and skips what
+// exceeds the line limit. A cut or failing stream keeps the part that was read:
+// the engine error says more than the read error.
+func readEngineError(frame io.Reader) *EngineError {
+	message, _ := io.ReadAll(io.LimitReader(frame, MaxLineBytes))
+	skipped, _ := io.Copy(io.Discard, frame)
+	text := strings.ReplaceAll(strings.TrimRight(string(message), "\r\n"), "\n", " ")
+	return &EngineError{Message: Printable(text), Truncated: skipped > 0}
 }
 
 // readFrame adds one frame to the pending line of its stream.

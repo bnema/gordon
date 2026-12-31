@@ -109,13 +109,6 @@ No restart needed — Podman reads this on each pull/push.
    insecure_tls = true
    ```
 
-4. Global default in `~/.config/gordon/gordon.toml`:
-
-   ```toml
-   [client]
-   insecure_tls = true
-   ```
-
 ### "unknown: image not found"
 
 **Cause:** The app manifest references an image that is unavailable to the runtime.
@@ -329,7 +322,14 @@ rm ~/.config/gordon/targets.toml
 If you had remotes configured in `targets.toml`, recreate them:
 
 ```bash
-gordon remotes add my-server https://gordon.mydomain.com --token YOUR_TOKEN
+# Paste the token, press Enter, then Ctrl-D
+mkdir -p ~/.config/gordon
+install -m 600 /dev/null ~/.config/gordon/token
+cat > ~/.config/gordon/token
+
+gordon remotes add my-server https://gordon.mydomain.com
+gordon remotes set-token my-server --token-file ~/.config/gordon/token
+rm ~/.config/gordon/token
 ```
 
 ### "failed to read config file"

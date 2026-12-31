@@ -12,6 +12,8 @@ Gordon v3.10.0 and earlier cannot read an ML-DSA CA. Follow [Downgrade Gordon](.
 
 - Gordon no longer searches the current directory for `gordon.toml`. Pass `--config <path>` if your service relied on its working directory.
 - `server.data_dir` must be absolute or start with `~/`, which now expands to the home directory. Earlier versions created a directory literally named `~` in the working directory. If Gordon finds one at startup, it stops and prints its path: stop the old process, move the data to the expected directory, then start Gordon again.
+- Every path in `gordon.toml` that starts with `~/` now points to the home directory, including log and backup paths. Earlier versions wrote logs and backups under a directory literally named `~` in the working directory of the service. Before you start Gordon, move `./~/.gordon/backups` (or your configured path) from that working directory to the same path under the home directory. Gordon refuses to start while a literal backup directory is there. Old logs are not checked: move or delete them.
+- An error saying `./gordon.toml is not read` means that `/etc/gordon` and `~/.config/gordon` hold no config, but the current directory does. Pass `--config <path>`, or move the file to one of those directories.
 - `gordon auth token` commands apply the same `GORDON_*` variables and token secret source as the server. With the `unsafe` backend, `auth.token_secret` is a file name under `{data_dir}/secrets/`, never the secret itself.
 
 ## Entrypoints and connection limits

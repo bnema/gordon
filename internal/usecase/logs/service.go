@@ -457,7 +457,12 @@ func (s *Service) GetContainerLogs(ctx context.Context, domain string, lines int
 		tail.Add(line)
 		return true
 	}); err != nil {
-		return nil, log.WrapErr(err, "failed to parse container logs")
+		var engineErr *loglines.EngineError
+		if !errors.As(err, &engineErr) || len(tail.Lines()) == 0 {
+			return nil, log.WrapErr(err, "failed to parse container logs")
+		}
+		// The response has no field for it, so the lines are returned alone.
+		log.Warn().Err(err).Msg("container logs are incomplete")
 	}
 	return tail.Strings(), nil
 }
