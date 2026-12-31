@@ -97,7 +97,11 @@ func createHTTPHandlers(svc *services, cfg Config, log zerowrap.Logger, accessWr
 	// as the registry listener, so its address and rate limits see the real
 	// client. With auth disabled the registry stays local-only and public
 	// ingress can never reach it through this proxy.
-	proxyHandler := proxyadapter.NewHandler(svc.proxySvc, trustedNets, log)
+	// proxy_allowed_ips is enforced on app traffic inside the proxy handler,
+	// so HTTPS is covered; the cleartext chain below also applies it to every
+	// host.
+	proxyAllowedNets, proxyCIDRMiddleware := buildProxyCIDRAllowlistMiddleware(cfg, trustedNets, log)
+	proxyHandler := proxyadapter.NewHandler(svc.proxySvc, trustedNets, log).WithAppAccess(proxyCIDRMiddleware)
 	if cfg.Auth.Enabled {
 		proxyHandler.WithRegistryHandler(registryMux)
 	}
@@ -108,8 +112,6 @@ func createHTTPHandlers(svc *services, cfg Config, log zerowrap.Logger, accessWr
 	}
 
 	// HTTP proxy handler chain: HTTPS redirect for non-proxy clients, then CIDR allowlist
-	proxyAllowedNets, proxyCIDRMiddleware := buildProxyCIDRAllowlistMiddleware(cfg, trustedNets, log)
-
 	httpProxyMiddlewares := []func(http.Handler) http.Handler{
 		middleware.RedactSpanQuery,
 		middleware.PanicRecovery(log),

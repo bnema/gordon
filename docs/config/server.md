@@ -39,7 +39,7 @@ protocol = "smart_tcp"
 | `max_blob_chunk_size` | string | `"95MB"` | Maximum request body size for a single registry blob upload chunk |
 | `max_blob_size` | string | `"1GB"` | Maximum cumulative size for one registry blob/layer upload |
 | `registry_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to access the registry (empty = allow all) |
-| `proxy_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to reach apps over cleartext HTTP (empty = allow all). Does not cover HTTPS |
+| `proxy_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to reach apps over HTTP and HTTPS (empty = allow all) |
 | `registry_listen_address` | string | `""` | Bind address for registry (empty = all interfaces) |
 
 Public application traffic is configured under `[entrypoints]`. The standard edge listener is a `smart_tcp` socket:
@@ -176,7 +176,7 @@ When clients connect directly (no Cloudflare or reverse proxy in front), enable 
 force_https_redirect = true
 ```
 
-When `proxy_allowed_ips` is configured, non-proxy clients are redirected automatically even without this flag — trusted proxy IPs pass through to serve Cloudflare-proxied traffic.
+When `proxy_allowed_ips` is configured, listed proxies pass through over cleartext HTTP to serve Cloudflare-proxied traffic. Other clients are redirected to HTTPS or see only the CA onboarding pages, even without this flag. HTTPS then accepts only listed peers and localhost for app hosts. See [Proxy Origin IP Allowlist](#proxy-origin-ip-allowlist).
 
 #### Firewall and Container Port Mapping
 
@@ -379,9 +379,11 @@ GORDON_SERVER_REGISTRY_ALLOWED_IPS=100.64.0.0/10
 
 ## Proxy Origin IP Allowlist
 
-The `proxy_allowed_ips` setting lists the reverse proxies whose cleartext HTTP requests reach your apps. Other clients are redirected to HTTPS or see only the CA onboarding pages. Localhost is always allowed.
+The `proxy_allowed_ips` setting lists the peers whose requests reach your apps, typically your reverse proxies. It applies to app and external-route hosts over HTTP and HTTPS. Over HTTPS, other clients get `403 Forbidden`, also for unknown hosts. Over cleartext HTTP, they are redirected to HTTPS or see only the CA onboarding pages. Localhost is always allowed.
 
-> **This setting does not cover HTTPS.** A client outside the list still reaches your apps over HTTPS on the same entrypoint, without passing through your CDN. To accept only CDN traffic, restrict the port in your firewall, or set `trusted_cidrs` on the entrypoint. `trusted_cidrs` covers every protocol, including direct registry, admin, and CI access.
+Also list every client that reaches apps directly, for example devices over Tailscale (`100.64.0.0/10`) or containers that call a public app URL through the host.
+
+> **Over HTTPS, this setting does not cover the Gordon domain, the CI host, or the CA onboarding pages on the Gordon domain.** Use `registry_allowed_ips` to restrict the registry. To restrict everything, set `trusted_cidrs` on the entrypoint: it covers every protocol, including direct registry, admin, and CI access.
 
 ```toml
 [server]

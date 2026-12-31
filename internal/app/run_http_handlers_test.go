@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	adminhttp "github.com/bnema/gordon/internal/adapters/in/http/admin"
+	proxyadapter "github.com/bnema/gordon/internal/adapters/in/http/proxy"
 	pkiadapter "github.com/bnema/gordon/internal/adapters/out/pki"
 	inmocks "github.com/bnema/gordon/internal/boundaries/in/mocks"
 	out "github.com/bnema/gordon/internal/boundaries/out"
@@ -282,6 +285,114 @@ func (s stubAppTargets) LookupRoute(host string) (domain.AppBackend, time.Time, 
 
 func (s stubAppTargets) Changed() <-chan struct{} { return nil }
 
+// countingAppTargets records every app host lookup.
+type countingAppTargets struct {
+	stubAppTargets
+	lookups *atomic.Int32
+}
+
+func (c countingAppTargets) LookupRoute(host string) (domain.AppBackend, time.Time, bool) {
+	c.lookups.Add(1)
+	return c.stubAppTargets.LookupRoute(host)
+}
+
+func TestCreateHTTPHandlers_HTTPSProxyAllowlist(t *testing.T) {
+	t.Parallel()
+
+	listed := []string{"173.245.48.0/20"}
+	invalid := []string{"not-a-cidr"}
+	tests := []struct {
+		name       string
+		allowed    []string
+		peer       string
+		host       string
+		noRoutes   bool
+		wantCode   int
+		wantLookup bool
+	}{
+		{name: "unlisted peer, app host", allowed: listed, peer: directAddr, host: "app.example.com", wantCode: http.StatusForbidden},
+		{name: "unlisted peer, external route", allowed: listed, peer: directAddr, host: "external.example.com", wantCode: http.StatusForbidden},
+		{name: "unlisted peer, unknown host", allowed: listed, peer: directAddr, host: "unknown.example.com", wantCode: http.StatusForbidden},
+		{name: "listed peer", allowed: listed, peer: trustedProxyAddr, host: "app.example.com", wantCode: http.StatusTeapot, wantLookup: true},
+		{name: "IPv4 localhost", allowed: listed, peer: "127.0.0.1:12345", host: "app.example.com", wantCode: http.StatusTeapot, wantLookup: true},
+		{name: "IPv6 localhost", allowed: listed, peer: "[::1]:12345", host: "app.example.com", wantCode: http.StatusTeapot, wantLookup: true},
+		{name: "all entries invalid", allowed: invalid, peer: directAddr, host: "app.example.com", wantCode: http.StatusForbidden},
+		{name: "all entries invalid, localhost", allowed: invalid, peer: "127.0.0.1:12345", host: "app.example.com", wantCode: http.StatusForbidden},
+		{name: "empty list", peer: directAddr, host: "app.example.com", wantCode: http.StatusTeapot, wantLookup: true},
+		{name: "entrypoint without routes", allowed: listed, peer: directAddr, host: "app.example.com", noRoutes: true, wantCode: http.StatusNotFound},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var reached, lookups atomic.Int32
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				reached.Add(1)
+				w.WriteHeader(http.StatusTeapot)
+			}))
+			t.Cleanup(backend.Close)
+			backendAddr, ok := backend.Listener.Addr().(*net.TCPAddr)
+			require.True(t, ok)
+
+			configSvc := inmocks.NewMockConfigService(t)
+			configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{"external.example.com": "192.0.2.1:80"}).Maybe()
+			proxySvc := proxyusecase.NewService(configSvc, proxyusecase.Config{})
+			proxySvc.WithAppTargets(countingAppTargets{
+				stubAppTargets: stubAppTargets{"app.example.com": {Host: "127.0.0.1", Port: backendAddr.Port, ContainerPort: 8080, ContainerID: "c-app"}},
+				lookups:        &lookups,
+			})
+			cfg := newOnboardingConfig()
+			cfg.Server.ProxyAllowedIPs = tc.allowed
+
+			_, _, handler := createHTTPHandlers(&services{proxySvc: proxySvc}, cfg, zerowrap.Default(), nil)
+			if tc.noRoutes {
+				handler = proxyadapter.WithoutRoutes(handler)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "https://"+tc.host+"/", nil)
+			req.RemoteAddr = tc.peer
+			// A forwarded address never satisfies the allowlist.
+			req.Header.Set("X-Forwarded-For", "173.245.48.5")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			assert.Equal(t, tc.wantLookup, lookups.Load() > 0, "target lookup")
+			assert.Equal(t, tc.wantLookup, reached.Load() > 0, "backend reached")
+		})
+	}
+}
+
+func TestCreateHTTPHandlers_HTTPSProxyAllowlist_ExemptsManagementHosts(t *testing.T) {
+	t.Parallel()
+
+	for name, allowed := range map[string][]string{"listed": {"173.245.48.0/20"}, "all invalid": {"not-a-cidr"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, cfg := readSetImageConfig(t, setImageTOML)
+			cfg.Server.ProxyAllowedIPs = allowed
+			cfg.EntryPoints = newOnboardingConfig().EntryPoints
+			svc := ciEdgeServices(t, cfg)
+			svc.caAdapter = newTestCA(t)
+			_, _, httpsHandler := createHTTPHandlers(svc, cfg, zerowrap.Default(), nil)
+
+			for url, want := range map[string]int{
+				"https://gordon.example/v2/":                    http.StatusUnauthorized,
+				"https://ci.example/v2/":                        http.StatusUnauthorized,
+				"https://gordon.example/.well-known/gordon/":    http.StatusOK,
+				"https://gordon.example/.well-known/gordon/ca":  http.StatusOK,
+				"https://app.example/.well-known/gordon/ca.crt": http.StatusForbidden,
+			} {
+				req := httptest.NewRequest(http.MethodGet, url, nil)
+				req.RemoteAddr = directAddr
+				rec := httptest.NewRecorder()
+				httpsHandler.ServeHTTP(rec, req)
+				assert.Equal(t, want, rec.Code, url)
+			}
+		})
+	}
+}
+
 func TestCreateHTTPHandlers_RedirectUsesSelectedEntrypointPorts(t *testing.T) {
 	t.Parallel()
 	cfg := Config{}
@@ -364,7 +475,7 @@ func TestCreateHTTPHandlers_HTTPSOnboarding_DoesNotPreemptAppHostCAPath(t *testi
 	_, _, httpsHandler := createHTTPHandlers(svc, cfg, zerowrap.Default(), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/.well-known/gordon/ca", nil)
-	req.RemoteAddr = directAddr
+	req.RemoteAddr = trustedProxyAddr // listed, so the app path is reached
 	req.Host = "app.example.com"
 	rec := httptest.NewRecorder()
 	httpsHandler.ServeHTTP(rec, req)

@@ -34,20 +34,25 @@ type Handler struct {
 	registryHandler http.Handler
 	// ciHandler serves the CI host in-process. Nil means no CI router is
 	// wired and CI-host matching is skipped.
-	ciHandler   http.Handler
+	ciHandler http.Handler
+	// appHandler resolves and forwards app and external-route requests,
+	// behind the restriction set with WithAppAccess.
+	appHandler  http.Handler
 	activeConns atomic.Int64
 }
 
 // NewHandler creates a new proxy HTTP handler. The registry domain is refused
 // until a handler is wired with WithRegistryHandler.
 func NewHandler(proxySvc in.ProxyService, trustedNets []*net.IPNet, log zerowrap.Logger) *Handler {
-	return &Handler{
+	h := &Handler{
 		proxySvc:     proxySvc,
 		log:          log,
 		trustedNets:  trustedNets,
 		appTransport: newAppTransport(),
 		h2cTransport: newH2CTransport(),
 	}
+	h.appHandler = http.HandlerFunc(h.serveTarget)
+	return h
 }
 
 // WithRegistryHandler serves public registry-domain requests with the
@@ -64,6 +69,17 @@ func (h *Handler) WithRegistryHandler(registry http.Handler) *Handler {
 // registry listener or an app.
 func (h *Handler) WithCIHandler(ci http.Handler) *Handler {
 	h.ciHandler = ci
+	return h
+}
+
+// WithAppAccess restricts every request that is not for the registry or CI
+// host: app, external-route and unknown hosts. It runs before the target
+// lookup, so a refused client can neither probe hosts nor wake a backend.
+// A nil middleware means no restriction.
+func (h *Handler) WithAppAccess(mw func(http.Handler) http.Handler) *Handler {
+	if mw != nil {
+		h.appHandler = mw(http.HandlerFunc(h.serveTarget))
+	}
 	return h
 }
 
@@ -146,6 +162,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.appHandler.ServeHTTP(w, r)
+}
+
+// serveTarget resolves the backend of an app or external-route host and
+// forwards the request to it. ServeHTTP has already validated the host.
+func (h *Handler) serveTarget(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	log := zerowrap.FromCtx(ctx)
+	host := normalizeRequestHost(r.Host)
+
 	// Get target for this domain
 	log.Debug().Str("resolving_target_for", host).Msg("looking up proxy target")
 	target, err := h.proxySvc.GetTarget(ctx, host)
@@ -161,7 +187,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Str("container_id", target.ContainerID).
 		Msg("resolved proxy target")
 
-	h.forwardToTarget(w, r, target, cfg.MaxResponseSize)
+	h.forwardToTarget(w, r, target, h.proxySvc.ProxyConfig().MaxResponseSize)
 }
 
 func normalizeRequestHost(host string) string {
