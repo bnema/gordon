@@ -653,7 +653,7 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	if cfg.Server.MaxProxyBodySize != "" {
 		parsedSize, err := bytesize.Parse(cfg.Server.MaxProxyBodySize)
 		if err != nil {
-			return nil, log.WrapErrWithFields(err, "invalid server.max_proxy_body_size configuration", map[string]any{"value": cfg.Server.MaxProxyBodySize})
+			return nil, fmt.Errorf("invalid server.max_proxy_body_size configuration: %w", err)
 		}
 		maxProxyBodySize = parsedSize
 	}
@@ -662,7 +662,7 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	if cfg.Server.MaxBlobChunkSize != "" {
 		parsedSize, err := bytesize.Parse(cfg.Server.MaxBlobChunkSize)
 		if err != nil {
-			return nil, log.WrapErrWithFields(err, "invalid server.max_blob_chunk_size configuration", map[string]any{"value": cfg.Server.MaxBlobChunkSize})
+			return nil, fmt.Errorf("invalid server.max_blob_chunk_size configuration: %w", err)
 		}
 		maxBlobChunkSize = parsedSize
 	}
@@ -671,7 +671,7 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	if cfg.Server.MaxBlobSize != "" {
 		parsedSize, err := bytesize.Parse(cfg.Server.MaxBlobSize)
 		if err != nil {
-			return nil, log.WrapErrWithFields(err, "invalid server.max_blob_size configuration", map[string]any{"value": cfg.Server.MaxBlobSize})
+			return nil, fmt.Errorf("invalid server.max_blob_size configuration: %w", err)
 		}
 		maxBlobSize = parsedSize
 	}
@@ -680,7 +680,7 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	if cfg.Server.MaxProxyResponseSize != "" {
 		parsedSize, err := bytesize.Parse(cfg.Server.MaxProxyResponseSize)
 		if err != nil {
-			return nil, log.WrapErrWithFields(err, "invalid server.max_proxy_response_size configuration", map[string]any{"value": cfg.Server.MaxProxyResponseSize})
+			return nil, fmt.Errorf("invalid server.max_proxy_response_size configuration: %w", err)
 		}
 		maxProxyResponseSize = parsedSize
 	}

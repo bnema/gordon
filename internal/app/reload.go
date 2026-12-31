@@ -46,7 +46,7 @@ func configFileReader(v *viper.Viper) configReader {
 	return func() (*viper.Viper, error) {
 		next := viper.New()
 		if err := loadConfig(next, path); err != nil {
-			return nil, err
+			return nil, redactParseError(err)
 		}
 		if next.ConfigFileUsed() == "" {
 			return nil, errors.New("no config file found")
@@ -54,6 +54,21 @@ func configFileReader(v *viper.Viper) configReader {
 		next.Set("server.data_dir", dataDir)
 		return next, nil
 	}
+}
+
+// redactParseError replaces a parse error, whose text quotes the file and so
+// possibly a secret, by the position of the fault.
+func redactParseError(err error) error {
+	var parse viper.ConfigParseError
+	if !errors.As(err, &parse) {
+		return err
+	}
+	var at interface{ Position() (int, int) }
+	if errors.As(err, &at) {
+		line, column := at.Position()
+		return fmt.Errorf("failed to read config file: syntax error at line %d, column %d", line, column)
+	}
+	return errors.New("failed to read config file: syntax error")
 }
 
 // reloadCandidate holds the values of a config being applied that the config
@@ -313,9 +328,8 @@ func (c *reloadCoordinator) runTrailingReload(ctx context.Context, generation ui
 		return
 	}
 	c.trailingTimer = nil
-	if err := c.reloadLocked(ctx); err != nil {
-		c.log.Error().Err(err).Msg("failed trailing config reload")
-	}
+	// reloadLocked logs a refusal and hands the error to any waiting caller.
+	_ = c.reloadLocked(ctx)
 }
 
 // Stop cancels reload work without waiting for the reload serialization lock
@@ -428,26 +442,26 @@ func (c *reloadCoordinator) reloadLocked(ctx context.Context) (err error) {
 	now := time.Now()
 	v, err := c.read()
 	if err != nil {
-		c.log.Error().Err(err).Msg("failed to reload config")
+		c.logRefused(err)
 		return fmt.Errorf("failed to reload config: %w", err)
 	}
 
 	return c.applyConfig(ctx, v, now)
 }
 
-// applyConfig validates the candidate read in v, applies it, and publishes it.
-func (c *reloadCoordinator) applyConfig(ctx context.Context, v *viper.Viper, now time.Time) error {
+// acceptConfig validates the candidate read in v and applies it to the runtime.
+// An error means the running config is unchanged.
+func (c *reloadCoordinator) acceptConfig(ctx context.Context, v *viper.Viper) (Config, *proxyConfigResult, error) {
 	if err := c.checkReload(ctx); err != nil {
-		return err
+		return Config{}, nil, err
 	}
 	reloadCfg, err := c.loadedConfig(v)
 	if err != nil {
-		return err
+		return Config{}, nil, err
 	}
 	values, err := c.configSvc.Decode(ctx, v)
 	if err != nil {
-		c.log.Error().Err(err).Msg("failed to load configuration on reload")
-		return fmt.Errorf("failed to load configuration on reload: %w", err)
+		return Config{}, nil, fmt.Errorf("failed to load configuration on reload: %w", err)
 	}
 	reloadCfg.candidate = &reloadCandidate{
 		externalRoutes: values.ExternalRoutes,
@@ -458,15 +472,31 @@ func (c *reloadCoordinator) applyConfig(ctx context.Context, v *viper.Viper, now
 
 	reloadedProxy, err := buildProxyConfig(reloadCfg, c.log)
 	if err != nil {
-		c.log.Error().Err(err).Msg("failed to parse proxy config on reload")
-		return fmt.Errorf("failed to parse proxy config on reload: %w", err)
+		return Config{}, nil, fmt.Errorf("failed to parse proxy config on reload: %w", err)
 	}
 
 	if c.applyRuntime != nil {
 		if err := c.applyRuntime(ctx, reloadCfg); err != nil {
-			c.log.Error().Err(err).Msg("failed to apply runtime config on reload")
-			return fmt.Errorf("failed to apply runtime config on reload: %w", err)
+			return Config{}, nil, fmt.Errorf("failed to apply runtime config on reload: %w", err)
 		}
+	}
+	return reloadCfg, reloadedProxy, nil
+}
+
+// logRefused is the one log of a refused reload, whatever asked for it.
+func (c *reloadCoordinator) logRefused(err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	c.log.Error().Err(err).Msg("config reload refused; the running config is unchanged")
+}
+
+// applyConfig validates the candidate read in v, applies it, and publishes it.
+func (c *reloadCoordinator) applyConfig(ctx context.Context, v *viper.Viper, now time.Time) error {
+	reloadCfg, reloadedProxy, err := c.acceptConfig(ctx, v)
+	if err != nil {
+		c.logRefused(err)
+		return err
 	}
 	// Again when the runtime already did it: publication is idempotent.
 	reloadCfg.publishCandidate()
@@ -646,7 +676,6 @@ func (c *reloadCoordinator) checkReload(ctx context.Context) error {
 func (c *reloadCoordinator) loadedConfig(v *viper.Viper) (Config, error) {
 	var reloadCfg Config
 	if err := decodeConfig(v, &reloadCfg); err != nil {
-		c.log.Error().Err(err).Msg("failed to unmarshal config on reload")
 		return Config{}, fmt.Errorf("failed to unmarshal config on reload: %w", err)
 	}
 	if err := validateHTTPTimeouts(reloadCfg); err != nil {
