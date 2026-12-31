@@ -135,7 +135,7 @@ A failed backup job now has a short, fixed `error`. The command output is in a n
 - When an OpenTelemetry collector is slow, Gordon drops log records above a fixed memory limit.
 - A request refused by the per-IP rate limit no longer uses the global limit.
 - With DNS-01, a host whose zone cannot be read no longer blocks certificates for the other hosts.
-- At boot, Gordon routes a service only to a port that the container engine confirms.
+- After a restart, Gordon routes an app only once it has checked the app's current container ports; see [Startup Recovery](./cli/serve.md#startup-recovery).
 
 ## Post-quantum internal CA
 
