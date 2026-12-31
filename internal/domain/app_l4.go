@@ -35,11 +35,9 @@ func CanonicalBindHost(host string) string {
 func EntryPointCarriesTransport(protocol EntryPointProtocol, transport NetworkProtocol) bool {
 	switch transport {
 	case NetworkProtocolTCP:
-		switch protocol {
-		case EntryPointProtocolTCP, EntryPointProtocolTLSMux, EntryPointProtocolSmartTCP:
-			return true
-		}
-		return false
+		// smart_tcp and tls_mux route by HTTP host or SNI: an app TCP
+		// interface on them never forms a valid traffic graph.
+		return protocol == EntryPointProtocolTCP
 	case NetworkProtocolUDP:
 		return protocol == EntryPointProtocolUDP
 	default:

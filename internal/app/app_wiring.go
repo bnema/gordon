@@ -72,6 +72,7 @@ func (si *serviceInit) initApps() error {
 	if si.svc.volumeSvc != nil {
 		si.svc.volumeSvc.WithPrunePorts(store, si.svc.runtime, si.svc.gcBarrier)
 	}
+	si.svc.publishInstallation(si.cfg)
 	registryDomain := si.svc.configSvc.GetRegistryDomain()
 	resolver := si.svc.newImageResolver(registryDomain)
 	// The publisher is the single serialized HTTP/L4 boundary: raw
@@ -109,6 +110,7 @@ func (si *serviceInit) initApps() error {
 		Limits:        limits,
 		StrictProfile: strictProfile,
 		ImagePolicy:   si.svc.ImagePolicy,
+		Installation:  si.svc.installation.Load,
 		Traffic:       si.svc.appTrafficPublisher,
 		SecretFiles:   secretFiles,
 		Guard:         guard,
@@ -137,7 +139,7 @@ func (si *serviceInit) initApps() error {
 	si.svc.appDeploySvc.SetCapabilityPolicies(capabilityPolicies)
 	appSvcImpl := newAppDaemonService(si.ctx, store, si.svc.appDeploySvc, appsecrets.NewStore(si.log), si.log).
 		WithResourceLimits(limits).
-		WithEntrypoints(appEntrypointListeners(si.cfg)).
+		WithInstallation(si.svc.installation.Load).
 		WithGCBarrier(si.svc.gcBarrier).
 		WithImagePolicy(si.svc.ImagePolicy).
 		WithBindPolicies(mountPolicies).
@@ -265,16 +267,6 @@ func appEntrypointPolicies(cfg Config) map[string]apptraffic.EntrypointPolicy {
 		}
 	}
 	return policies
-}
-
-// appEntrypointListeners maps installation entrypoints to the canonical
-// listener an app L4 publish declaration must match exactly.
-func appEntrypointListeners(cfg Config) map[string]domain.EntryPointListener {
-	listeners := make(map[string]domain.EntryPointListener, len(cfg.EntryPoints))
-	for name, entry := range cfg.EntryPoints {
-		listeners[name] = domain.EntryPointListener{Address: entry.Address, Protocol: entry.Protocol}
-	}
-	return listeners
 }
 
 // rebuildAppHostIndex re-projects ACTIVE state into the proxy host index

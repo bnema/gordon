@@ -26,7 +26,7 @@ type Service struct {
 	resourceLimits deployment.ResourceLimits
 	store          out.AppApplyStore
 	log            zerowrap.Logger
-	listeners      map[string]domain.EntryPointListener
+	installation   func() *domain.InstallationInterfaces
 	// barrier is the process-wide GC barrier. An apply holds the shared
 	// lease from validation through durable publication, so prune can
 	// never snapshot between a staged intent and its materialization.
@@ -182,11 +182,11 @@ func (s *Service) acquireSharedLease(ctx context.Context) (out.GCLease, error) {
 	return lease, nil
 }
 
-// WithEntrypoints supplies the installation entrypoint listeners so Apply
-// can reject an L4 publish declaration that does not match the listener
-// that will actually bind it. A nil map leaves the check to projection.
-func (s *Service) WithEntrypoints(listeners map[string]domain.EntryPointListener) *Service {
-	s.listeners = listeners
+// WithInstallation supplies the provider of the interfaces the current
+// installation config owns, so Apply refuses to claim one of them. Without it
+// the check is left to the traffic projection.
+func (s *Service) WithInstallation(current func() *domain.InstallationInterfaces) *Service {
+	s.installation = current
 	return s
 }
 
@@ -338,10 +338,7 @@ func (s *Service) ValidateSpec(spec domain.AppSpec) error {
 	if err := s.validateCapabilityPolicies(spec); err != nil {
 		return err
 	}
-	if err := s.validateEntrypointCompatibility(spec); err != nil {
-		return err
-	}
-	return nil
+	return s.validateInstallationInterfaces(spec)
 }
 
 // validateBindPolicies resolves every declared bind against the
@@ -412,37 +409,15 @@ func (s *Service) validateCapabilityPolicies(spec domain.AppSpec) error {
 	return nil
 }
 
-// validateEntrypointCompatibility checks every declared TCP/UDP interface
-// against the installation entrypoint listeners before any persistence or
-// workload effect. The runtime binds the entrypoint address, so a publish
-// bind that differs from it (for example loopback) must be rejected
-// rather than silently exposed on the public listener.
-func (s *Service) validateEntrypointCompatibility(spec domain.AppSpec) error {
-	if s.listeners == nil {
+// validateInstallationInterfaces refuses hosts and entrypoints the
+// installation owns, and publish binds that differ from the entrypoint
+// listener, before any persistence or workload effect.
+func (s *Service) validateInstallationInterfaces(spec domain.AppSpec) error {
+	if s.installation == nil {
 		return nil
 	}
-	for _, svc := range spec.Services {
-		for _, t := range svc.TCP {
-			if err := s.checkPublish(svc.Name, "tcp", t.Entrypoint, t.Publish, domain.NetworkProtocolTCP); err != nil {
-				return err
-			}
-		}
-		for _, u := range svc.UDP {
-			if err := s.checkPublish(svc.Name, "udp", u.Entrypoint, u.Publish, domain.NetworkProtocolUDP); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (s *Service) checkPublish(service, kind, entrypoint, publish string, transport domain.NetworkProtocol) error {
-	listener, ok := s.listeners[entrypoint]
-	if !ok {
-		return fmt.Errorf("%w: service %q %s interface references unknown entrypoint %q", domain.ErrInvalidAppSpec, service, kind, entrypoint)
-	}
-	if err := domain.ValidatePublishForListener(publish, transport, listener, entrypoint); err != nil {
-		return fmt.Errorf("apps: service %q: %w", service, err)
+	if err := s.installation().CheckSpec(spec); err != nil {
+		return fmt.Errorf("apps: app %q %w", spec.Name, err)
 	}
 	return nil
 }

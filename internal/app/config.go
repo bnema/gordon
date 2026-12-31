@@ -498,6 +498,9 @@ func loadConfig(v *viper.Viper, configPath string) error {
 	v.SetDefault("traffic.udp.drain_timeout", "30s")
 	v.SetDefault("traffic.tcp.max_connections", 0) // 0 = runtime default
 	v.SetDefault("traffic.udp.max_sessions", 0)    // 0 = runtime default
+	v.SetDefault("traffic.tcp.max_connections_per_source", 0)
+	v.SetDefault("traffic.udp.max_sessions_per_source", 0)
+	v.SetDefault("traffic.source_limit_exempt", []string{})
 
 	ConfigureViper(v, configPath)
 

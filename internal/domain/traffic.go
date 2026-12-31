@@ -3,6 +3,7 @@ package domain
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -51,6 +52,9 @@ type TrafficGraph struct {
 }
 
 type TrafficOptions struct {
+	// SourceLimitExempt lists the networks without a per-source limit.
+	SourceLimitExempt []netip.Prefix
+
 	TCP  TCPOptions
 	UDP  UDPOptions
 	HTTP HTTPOptions
@@ -61,12 +65,16 @@ type TCPOptions struct {
 	IdleTimeout    time.Duration
 	DrainTimeout   time.Duration
 	MaxConnections int
+	// MaxConnectionsPerSource bounds one client address, or one IPv6 /64.
+	MaxConnectionsPerSource int
 }
 
 type UDPOptions struct {
 	IdleTimeout  time.Duration
 	DrainTimeout time.Duration
 	MaxSessions  int
+	// MaxSessionsPerSource bounds one client address, or one IPv6 /64.
+	MaxSessionsPerSource int
 }
 
 type EntryPoint struct {
@@ -257,6 +265,12 @@ func validateTrafficOptions(options TrafficOptions) error {
 	}
 	if options.TCP.MaxConnections < 0 {
 		return fmt.Errorf("traffic.tcp.max_connections must be non-negative")
+	}
+	if options.TCP.MaxConnectionsPerSource < 0 {
+		return fmt.Errorf("traffic.tcp.max_connections_per_source must be non-negative")
+	}
+	if options.UDP.MaxSessionsPerSource < 0 {
+		return fmt.Errorf("traffic.udp.max_sessions_per_source must be non-negative")
 	}
 	if err := validateOptionalPositiveDuration(options.UDP.IdleTimeout, "traffic.udp.idle_timeout"); err != nil {
 		return err

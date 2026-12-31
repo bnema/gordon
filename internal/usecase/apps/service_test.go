@@ -323,15 +323,31 @@ func TestApply_InvalidSpecFailsBeforeStore(t *testing.T) {
 	store.AssertNotCalled(t, "Recover", mock.Anything)
 }
 
+func installed(listeners map[string]domain.EntryPointListener) func() *domain.InstallationInterfaces {
+	interfaces := domain.NewInstallationInterfaces(listeners)
+	interfaces.OwnHost("ci.example.com", "server.ci_domain")
+	return func() *domain.InstallationInterfaces { return interfaces }
+}
+
+func TestApply_RejectsInstallationHostBeforeStore(t *testing.T) {
+	store := outmocks.NewMockAppState(t)
+	svc := apps.NewService(store, zerowrap.Default()).WithInstallation(installed(nil))
+	spec := testSpec("blog")
+	spec.Services[0].HTTP[0].Host = "ci.example.com"
+	_, _, err := svc.Apply(context.Background(), spec, []byte("m"), apps.ApplyOptions{DryRun: true})
+	require.ErrorIs(t, err, domain.ErrAppReservationConflict)
+	require.ErrorContains(t, err, "server.ci_domain")
+}
+
 // TestApply_RejectsPublishMismatchBeforeStore proves an L4 publish that does
 // not match the entrypoint listener is refused before any persistence or
 // workload effect, so the runtime can never widen a narrower declaration.
 func TestApply_RejectsPublishMismatchBeforeStore(t *testing.T) {
 	ctx := context.Background()
 	store := outmocks.NewMockAppState(t)
-	svc := apps.NewService(store, zerowrap.Default()).WithEntrypoints(map[string]domain.EntryPointListener{
+	svc := apps.NewService(store, zerowrap.Default()).WithInstallation(installed(map[string]domain.EntryPointListener{
 		"tcp": {Address: "0.0.0.0:25432", Protocol: domain.EntryPointProtocolTCP},
-	})
+	}))
 
 	spec := testSpec("game")
 	spec.Services[0].HTTP = nil
@@ -347,7 +363,7 @@ func TestApply_RejectsPublishMismatchBeforeStore(t *testing.T) {
 func TestApply_RejectsUnknownEntrypointBeforeStore(t *testing.T) {
 	ctx := context.Background()
 	store := outmocks.NewMockAppState(t)
-	svc := apps.NewService(store, zerowrap.Default()).WithEntrypoints(map[string]domain.EntryPointListener{})
+	svc := apps.NewService(store, zerowrap.Default()).WithInstallation(installed(map[string]domain.EntryPointListener{}))
 
 	spec := testSpec("game")
 	spec.Services[0].HTTP = nil

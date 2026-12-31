@@ -130,20 +130,7 @@ func validateSetImageConfig(v *viper.Viper, cfg Config) error {
 	return err
 }
 
-// validateCIAppHosts runs against the detached ACTIVE-derived view before publication.
-func validateCIAppHosts(cfg Config, hosts appHostRoutes) error {
-	if cfg.Server.CIDomain == "" || hosts == nil {
-		return nil
-	}
-	for _, host := range hosts.AppHosts() {
-		if canonicalHostsEqual(host.Host, cfg.Server.CIDomain) {
-			return fmt.Errorf("server.ci_domain collides with an app host")
-		}
-	}
-	return nil
-}
-
-// initSetImageSnapshot validates persisted served hosts before startup can continue.
+// initSetImageSnapshot publishes the first set-image generation.
 func (si *serviceInit) initSetImageSnapshot() error {
 	snapshot, err := buildSetImageSnapshot(si.cfg)
 	if err != nil {
@@ -152,11 +139,6 @@ func (si *serviceInit) initSetImageSnapshot() error {
 	imagePolicy, err := buildImagePolicy(si.cfg)
 	if err != nil {
 		return err
-	}
-	if si.cfg.Server.CIDomain != "" && si.svc.appTrafficPublisher != nil {
-		if _, err := si.svc.appTrafficPublisher.projectCandidate(si.ctx, si.cfg); err != nil {
-			return err
-		}
 	}
 	si.svc.publishSetImage(snapshot, imagePolicy, si.cfg)
 	return nil

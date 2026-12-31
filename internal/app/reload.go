@@ -352,6 +352,7 @@ func (r *reloadRuntime) Apply(ctx context.Context, cfg Config) error {
 			return fmt.Errorf("apply serving config: %w", err)
 		}
 	}
+	r.svc.publishInstallation(cfg)
 	r.applyAppPolicies(plan)
 	r.svc.publishSetImage(plan.setImage, plan.imagePolicy, cfg)
 	if r.svc.containerSvc != nil {

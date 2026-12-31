@@ -14,6 +14,13 @@ Gordon v3.10.0 and earlier cannot read an ML-DSA CA. Follow [Downgrade Gordon](.
 - `server.data_dir` must be absolute or start with `~/`, which now expands to the home directory. Earlier versions created a directory literally named `~` in the working directory. If Gordon finds one at startup, it stops and prints its path: stop the old process, move the data to the expected directory, then start Gordon again.
 - `gordon auth token` commands apply the same `GORDON_*` variables and token secret source as the server. With the `unsafe` backend, `auth.token_secret` is a file name under `{data_dir}/secrets/`, never the secret itself.
 
+## Entrypoints and connection limits
+
+- App, external, registry, admin, and CI hosts answer only on their own entrypoint: `edge`, or the only route-capable one. Set `http_routes = true` on another entrypoint that must serve them too, for example a plain HTTP entrypoint behind a CDN. ACME HTTP-01 and HTTPS redirects need no change.
+- One source address can hold 256 TCP connections and 1024 UDP sessions per entrypoint. Private peers and the networks in `api.rate_limit.trusted_proxies` and `server.proxy_allowed_ips` are exempt. Add other proxies to `traffic.source_limit_exempt`. See [Limits per Source](./config/traffic.md#limits-per-source).
+- An app that uses a host or an entrypoint owned by the installation config is refused at apply and deploy. If it is already active, only that interface loses its route.
+- External routes reach public addresses only. See [Allowed Targets](./config/external-routes.md#allowed-targets).
+
 ## v3.0.0: Declarative Apps (breaking)
 
 Gordon v3 replaces route-container management with declarative apps. One standalone TOML file defines one app; `gordon apps apply` persists desired state and `gordon apps deploy` activates it. Push transfers OCI content only and never deploys.

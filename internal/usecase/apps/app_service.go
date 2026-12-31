@@ -169,10 +169,10 @@ func (s *AppServiceImpl) scheduleExecution(claim deployment.DeployClaim) error {
 	return nil
 }
 
-// WithEntrypoints supplies the installation entrypoint listeners used to
-// validate L4 publish declarations at apply time.
-func (s *AppServiceImpl) WithEntrypoints(listeners map[string]domain.EntryPointListener) *AppServiceImpl {
-	s.core.WithEntrypoints(listeners)
+// WithInstallation supplies the provider of the interfaces the installation
+// config owns.
+func (s *AppServiceImpl) WithInstallation(current func() *domain.InstallationInterfaces) *AppServiceImpl {
+	s.core.WithInstallation(current)
 	return s
 }
 

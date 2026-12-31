@@ -49,6 +49,8 @@ type udpEntryPointRuntime struct {
 	mu        sync.Mutex
 	accepting bool
 	sessions  map[netip.AddrPort]*udpSession
+
+	sources sourceLimiter
 }
 
 type udpDatagram struct {
@@ -66,6 +68,9 @@ type udpSession struct {
 	backendRef domain.TrafficBackend
 	lastSeen   atomic.Int64
 	once       sync.Once
+	// releaseSource returns the slot of the client's own limit. It is set
+	// before publication and called when the session closes.
+	releaseSource func()
 }
 
 func newUDPEntryPointRuntime(parentCtx context.Context, manager *Manager, entryPoint domain.EntryPoint, packetConn net.PacketConn, trusted []*net.IPNet) *udpEntryPointRuntime {
@@ -197,6 +202,11 @@ func (r *udpEntryPointRuntime) session(clientAddr netip.AddrPort, options domain
 		return nil, false
 	}
 
+	source, limited := sourceOf(clientAddr.Addr(), r.manager.sourceLimitExempt())
+	if limited && r.sources.full(source, options.MaxSessionsPerSource) {
+		r.refuseSource(source, options.MaxSessionsPerSource)
+		return nil, false
+	}
 	r.mu.Lock()
 	if options.MaxSessions > 0 && len(r.sessions) >= options.MaxSessions {
 		r.mu.Unlock()
@@ -252,6 +262,16 @@ func (r *udpEntryPointRuntime) publishSession(session *udpSession, options domai
 		r.counters.totalRefused.Add(1)
 		return nil, false
 	}
+	if source, limited := sourceOf(session.clientAddr.Addr(), r.manager.sourceLimitExempt()); limited {
+		release, ok := r.sources.acquire(source, options.MaxSessionsPerSource)
+		if !ok {
+			r.mu.Unlock()
+			_ = session.backend.Close()
+			r.refuseSource(source, options.MaxSessionsPerSource)
+			return nil, false
+		}
+		session.releaseSource = release
+	}
 	r.sessions[session.clientAddr] = session
 	r.runWG.Add(1)
 	r.counters.activeUDPSessions.Add(1)
@@ -260,6 +280,14 @@ func (r *udpEntryPointRuntime) publishSession(session *udpSession, options domai
 
 	go r.backendLoop(session)
 	return session, true
+}
+
+func (r *udpEntryPointRuntime) refuseSource(source netip.Prefix, limit int) {
+	r.counters.totalRefused.Add(1)
+	if r.sources.shouldWarn(time.Now()) {
+		trafficWarn(r.ctx).Str("entrypoint", r.entryPointSnapshot().Name).Stringer("source", source).Int("limit", limit).
+			Msg("source reached traffic.udp.max_sessions_per_source")
+	}
 }
 
 func trafficBackendEqual(left domain.TrafficBackend, right domain.TrafficBackend) bool {
@@ -560,5 +588,8 @@ func (s *udpSession) touch() { s.lastSeen.Store(time.Now().UnixNano()) }
 func (s *udpSession) close() {
 	s.once.Do(func() {
 		_ = s.backend.Close()
+		if s.releaseSource != nil {
+			s.releaseSource()
+		}
 	})
 }

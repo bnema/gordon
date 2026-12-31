@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -657,6 +658,13 @@ func snapshotTCPOptions(graph *domain.TrafficGraph) domain.TCPOptions {
 	return graph.Options.TCP
 }
 
+func (m *Manager) sourceLimitExempt() []netip.Prefix {
+	if graph := m.snapshot.Load(); graph != nil {
+		return graph.Options.SourceLimitExempt
+	}
+	return nil
+}
+
 func snapshotUDPOptions(graph *domain.TrafficGraph) domain.UDPOptions {
 	if graph == nil {
 		return domain.UDPOptions{}
@@ -724,6 +732,8 @@ func defaultTCPOptions() domain.TCPOptions {
 		IdleTimeout:    5 * time.Minute,
 		DrainTimeout:   30 * time.Second,
 		MaxConnections: 1024,
+
+		MaxConnectionsPerSource: defaultMaxConnectionsPerSource,
 	}
 }
 
@@ -741,11 +751,14 @@ func effectiveTCPOptions(options domain.TCPOptions) domain.TCPOptions {
 	if options.MaxConnections <= 0 {
 		options.MaxConnections = defaults.MaxConnections
 	}
+	if options.MaxConnectionsPerSource <= 0 {
+		options.MaxConnectionsPerSource = defaults.MaxConnectionsPerSource
+	}
 	return options
 }
 
 func defaultUDPOptions() domain.UDPOptions {
-	return domain.UDPOptions{IdleTimeout: 30 * time.Second, DrainTimeout: 30 * time.Second, MaxSessions: 4096}
+	return domain.UDPOptions{IdleTimeout: 30 * time.Second, DrainTimeout: 30 * time.Second, MaxSessions: 4096, MaxSessionsPerSource: defaultMaxSessionsPerSource}
 }
 
 func effectiveUDPOptions(options domain.UDPOptions) domain.UDPOptions {
@@ -758,6 +771,9 @@ func effectiveUDPOptions(options domain.UDPOptions) domain.UDPOptions {
 	}
 	if options.MaxSessions <= 0 {
 		options.MaxSessions = defaults.MaxSessions
+	}
+	if options.MaxSessionsPerSource <= 0 {
+		options.MaxSessionsPerSource = defaults.MaxSessionsPerSource
 	}
 	return options
 }

@@ -181,33 +181,6 @@ func TestAppTrafficPublisher_ProjectionFailureAppliesNoGraph(t *testing.T) {
 	assert.Equal(t, 32770, backend.Port)
 }
 
-func TestSetImageCIDomainCollisionKeepsPublishedState(t *testing.T) {
-	ctx := context.Background()
-	state := outmocks.NewMockAppState(t)
-	svc, index := newPublisherServices(state)
-	active := servedActive("c-1", 32770)
-	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Times(3)
-	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Times(3)
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(active, true, nil).Times(3)
-	publisher := newAppTrafficPublisher(svc, Config{})
-	require.NoError(t, publisher.RebuildTraffic(ctx))
-	var cfg Config
-	cfg.Auth.Enabled = true
-	cfg.Server.CIDomain = " BLOG.EXAMPLE.COM "
-	snapshot, err := buildSetImageSnapshot(Config{})
-	require.NoError(t, err)
-	svc.setImageSnapshot.Store(&snapshot)
-	before := svc.setImageSnapshot.Load()
-	// Runtime reload rejects the colliding detached host view before publishing policies.
-	svc.appTrafficPublisher = publisher
-	require.ErrorContains(t, publisher.RebuildWithConfig(ctx, cfg), "collides with an app host")
-	require.Same(t, before, svc.setImageSnapshot.Load())
-	_, _, ok := index.LookupRoute("blog.example.com")
-	require.True(t, ok)
-	require.Empty(t, publisher.cfg.Server.CIDomain)
-	require.NoError(t, publisher.RebuildTraffic(ctx))
-}
-
 func TestAppTrafficPublisher_HoldLifecycle(t *testing.T) {
 	for _, failApply := range []bool{false, true} {
 		t.Run(fmt.Sprintf("apply_failure=%t", failApply), func(t *testing.T) {

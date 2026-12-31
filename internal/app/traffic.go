@@ -29,9 +29,11 @@ func applyTrafficRuntimeConfig(ctx context.Context, manager *trafficadapter.Mana
 	if err != nil {
 		return fmt.Errorf("convert standalone service config: %w", err)
 	}
+	trafficCfg := cfg.Traffic
+	trafficCfg.SourceLimitExempt = sourceLimitExemptions(cfg)
 	graph, err := trafficbuilder.Build(trafficbuilder.Input{
 		EntryPoints:     cfg.EntryPoints,
-		Traffic:         cfg.Traffic,
+		Traffic:         trafficCfg,
 		Routes:          appHostDomainRoutes(hosts),
 		ExternalRoutes:  configSvc.GetExternalRoutes(),
 		NetworkServices: cfg.NetworkServices,

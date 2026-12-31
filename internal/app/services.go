@@ -54,18 +54,21 @@ type services struct {
 	// imagePolicy is the current installation image-source policy,
 	// published with each set-image generation. Consumers read it through
 	// ImagePolicy.
-	imagePolicy           atomic.Pointer[domain.ImageSourcePolicy]
-	runtime               *docker.Runtime
-	eventBus              *eventbus.InMemory
-	metrics               *telemetry.Metrics
-	blobStorage           *filesystem.BlobStorage
-	manifestStorage       *filesystem.ManifestStorage
-	backupStorage         *filesystem.BackupStorage
-	volumeBackupStore     out.VolumeBackupStorage
-	volumeBackupCfg       domain.VolumeBackupConfig
-	logWriter             *logwriter.LogWriter
-	tokenStore            out.TokenStore
-	configSvc             *config.Service
+	imagePolicy       atomic.Pointer[domain.ImageSourcePolicy]
+	runtime           *docker.Runtime
+	eventBus          *eventbus.InMemory
+	metrics           *telemetry.Metrics
+	blobStorage       *filesystem.BlobStorage
+	manifestStorage   *filesystem.ManifestStorage
+	backupStorage     *filesystem.BackupStorage
+	volumeBackupStore out.VolumeBackupStorage
+	volumeBackupCfg   domain.VolumeBackupConfig
+	logWriter         *logwriter.LogWriter
+	tokenStore        out.TokenStore
+	configSvc         *config.Service
+	// installation holds the interfaces the current config owns, replaced on
+	// every reload.
+	installation          atomic.Pointer[domain.InstallationInterfaces]
 	containerSvc          *container.Service
 	backupSvc             *backup.Service
 	volumeBackupSvc       *backup.VolumeService

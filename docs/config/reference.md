@@ -293,6 +293,10 @@ keep_last = 3                                # Keep N newest tags per repository
 | `entrypoints.<name>.address` | none | Deployment-selected listen address; `edge` is conventional for route-capable entrypoints but is not required when exactly one `smart_tcp` or `tls_mux` entrypoint exists |
 | `entrypoints.<name>.protocol` | none | Entrypoint protocol: `smart_tcp`, `tls_mux`, `tcp`, or `udp` |
 | `entrypoints.<name>.trusted_cidrs` | `[]` | Peer socket IP allowlist for all traffic on the entrypoint |
+| `entrypoints.<name>.http_routes` | `false` | Serve every HTTP host on this additional `smart_tcp` or `tls_mux` entrypoint too |
+| `traffic.tcp.max_connections_per_source` | `256` | Open TCP connections of one source address (IPv6 `/64`) per entrypoint |
+| `traffic.udp.max_sessions_per_source` | `1024` | UDP sessions of one source address (IPv6 `/64`) per entrypoint |
+| `traffic.source_limit_exempt` | `[]` | Addresses and networks without a per-source limit |
 | `entrypoints.<name>.raw_fallback` | `""` | TCP router used by smart TCP for unknown non-HTTP/non-TLS bytes |
 | `entrypoints.<name>.raw_fallback_trusted_cidrs` | `[]` | Peer socket IP allowlist for smart TCP raw fallback |
 | `entrypoints.<name>.allow_public_raw_fallback` | `false` | Explicit acknowledgement for public raw fallback exposure |

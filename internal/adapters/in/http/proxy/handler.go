@@ -67,6 +67,17 @@ func (h *Handler) WithCIHandler(ci http.Handler) *Handler {
 	return h
 }
 
+type noRoutesKey struct{}
+
+// WithoutRoutes wraps a handler for an entrypoint that serves no app, external,
+// registry or CI host. What the wrapped chain answers before the proxy still
+// works there: ACME challenges, HTTPS redirects and CA onboarding.
+func WithoutRoutes(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), noRoutesKey{}, true)))
+	})
+}
+
 // ServeHTTP handles incoming HTTP requests and proxies them to the appropriate backend.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cfg := h.proxySvc.ProxyConfig()
@@ -102,6 +113,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host := normalizeRequestHost(r.Host)
 	if host == "" {
 		proxyError(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+
+	// Hosts belong to one entrypoint, whose trusted_cidrs must not be bypassed
+	// through another one.
+	if ctx.Value(noRoutesKey{}) != nil {
+		log.Debug().Msg("request refused: this entrypoint serves no host")
+		proxyError(w, "404 page not found", http.StatusNotFound)
 		return
 	}
 

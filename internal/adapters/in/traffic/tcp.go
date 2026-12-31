@@ -52,6 +52,8 @@ type entryPointRuntime struct {
 	smartTLSDone      chan struct{}
 
 	rawFallbackTrusted []*net.IPNet
+
+	sources sourceLimiter
 }
 
 type trackedTCPConn struct {
@@ -274,7 +276,9 @@ func (r *entryPointRuntime) acceptLoop() {
 
 func (r *entryPointRuntime) handleTCPConn(client net.Conn) {
 	options := effectiveTCPOptions(snapshotTCPOptions(r.manager.snapshot.Load()))
-	if !r.reserveConnection(options.MaxConnections) {
+	releaseSource, ok := r.reserveSource(client.RemoteAddr(), options.MaxConnectionsPerSource)
+	if !ok || !r.reserveConnection(options.MaxConnections) {
+		releaseSource()
 		r.counters.totalRefused.Add(1)
 		_ = client.Close()
 		r.activeWG.Done()
@@ -285,10 +289,12 @@ func (r *entryPointRuntime) handleTCPConn(client net.Conn) {
 	tracked.onDone = func() {
 		r.untrack(tracked)
 		r.releaseConnection()
+		releaseSource()
 		r.activeWG.Done()
 	}
 	if !r.track(tracked) {
 		r.releaseConnection()
+		releaseSource()
 		_ = client.Close()
 		r.activeWG.Done()
 		return
@@ -718,6 +724,24 @@ func isExpectedCopyError(err error) bool {
 		return true
 	}
 	return false
+}
+
+// reserveSource takes a slot of the peer's own limit. The release function is
+// never nil.
+func (r *entryPointRuntime) reserveSource(peer net.Addr, limit int) (release func(), ok bool) {
+	source, limited := sourceOf(peerAddr(peer), r.manager.sourceLimitExempt())
+	if !limited {
+		return func() {}, true
+	}
+	release, ok = r.sources.acquire(source, limit)
+	if !ok {
+		if r.sources.shouldWarn(time.Now()) {
+			trafficWarn(r.ctx).Str("entrypoint", r.entryPointSnapshot().Name).Stringer("source", source).Int("limit", limit).
+				Msg("source reached traffic.tcp.max_connections_per_source; add known proxies to traffic.source_limit_exempt")
+		}
+		return func() {}, false
+	}
+	return release, true
 }
 
 func (r *entryPointRuntime) reserveConnection(maxConnections int) bool {

@@ -3,7 +3,11 @@ package apptraffic
 import (
 	"context"
 	"fmt"
+	"maps"
+	"net"
+	"slices"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -158,12 +162,17 @@ func NewActivator(log zerowrap.Logger) *Activator {
 // index. The daemon calls it after each activation and at boot.
 // STOPPED-intent apps are skipped: their backends must not stay
 // routable merely because ACTIVE retains their effective spec.
+//
+// An app that no longer fits the installation config, or an entry that
+// collides with it or with another app, is left out and logged. It must not
+// make the graph invalid, which would block routing changes for every app.
 func (a *Activator) RebuildHostIndex(
 	ctx context.Context,
 	index *HostIndex,
 	state out.AppStateReader,
 	entrypoints map[string]EntrypointPolicy,
 	holds *Holds,
+	installation *domain.InstallationInterfaces,
 ) error {
 	apps, err := state.ListApps(ctx)
 	if err != nil {
@@ -193,48 +202,58 @@ func (a *Activator) RebuildHostIndex(
 		holds.Prune(actives)
 		source = holds
 	}
-	projections, err := ProjectAll(actives, entrypoints, source)
-	if err != nil {
-		return err
+	var projected []RouteEntry
+	for _, app := range slices.Sorted(maps.Keys(actives)) {
+		entries, err := Project(app, actives[app], entrypoints, source)
+		if err != nil {
+			a.log.Warn().Err(err).Str("app", app).Msg("apptraffic: app is not routed, it does not fit the installation config")
+			continue
+		}
+		projected = append(projected, entries...)
 	}
-	var entries []RouteEntry
-	for _, app := range sortedKeys(projections) {
-		entries = append(entries, projections[app]...)
-	}
+	entries := a.admitEntries(projected, installation)
 	index.Replace(entries)
 	a.log.Info().Int("hosts", len(entries)).Msg("apptraffic: host index rebuilt")
 	return nil
 }
 
-// AppStateReader is the ACTIVE/intent subset read paths need.
-// Narrower than out.AppState so read paths never gain write access.
-// (Re-exported alias: the canonical definition lives in out.)
-
-func sortedKeys(projections map[string][]RouteEntry) []string {
-	apps := make([]string, 0, len(projections))
-	for app := range projections {
-		apps = append(apps, app)
-	}
-	sort.Strings(apps)
-	return apps
-}
-func ProjectAll(
-	apps map[string]domain.AppActive,
-	entrypoints map[string]EntrypointPolicy,
-	holds HoldSource,
-) (map[string][]RouteEntry, error) {
-	names := make([]string, 0, len(apps))
-	for app := range apps {
-		names = append(names, app)
-	}
-	sort.Strings(names)
-	projections := make(map[string][]RouteEntry, len(apps))
-	for _, app := range names {
-		entries, err := Project(app, apps[app], entrypoints, holds)
-		if err != nil {
-			return nil, err
+// admitEntries drops the entries that collide with the installation config or
+// with an entry kept before them. Between two apps, the first one in name order
+// that has a backend wins.
+func (a *Activator) admitEntries(projected []RouteEntry, installation *domain.InstallationInterfaces) []RouteEntry {
+	kept := make([]RouteEntry, 0, len(projected))
+	holders := map[string]int{}
+	for _, entry := range projected {
+		if err := checkInstalled(entry, installation); err != nil {
+			a.log.Warn().Err(err).Str("app", entry.App).Str("service", entry.Service).
+				Msg("apptraffic: interface is not routed, the installation config owns it")
+			continue
 		}
-		projections[app] = entries
+		key := entry.Kind + "\x00" + entry.Host + "\x00" + entry.Entrypoint
+		at, taken := holders[key]
+		if !taken {
+			holders[key] = len(kept)
+			kept = append(kept, entry)
+			continue
+		}
+		dropped := entry
+		if entry.Backend.Resolved() && !kept[at].Backend.Resolved() {
+			dropped, kept[at] = kept[at], entry
+		}
+		a.log.Warn().Str("app", dropped.App).Str("service", dropped.Service).Str("router", dropped.RouterName).
+			Str("owner", kept[at].App+"/"+kept[at].Service).Msg("apptraffic: interface is not routed, another app uses it")
 	}
-	return projections, nil
+	return kept
+}
+
+func checkInstalled(entry RouteEntry, installation *domain.InstallationInterfaces) error {
+	publish := net.JoinHostPort(entry.BindIP, strconv.Itoa(entry.BindPort))
+	switch entry.Kind {
+	case "http":
+		return installation.CheckHost(entry.Host)
+	case "udp":
+		return installation.CheckPublish(entry.Entrypoint, publish, domain.NetworkProtocolUDP)
+	default:
+		return installation.CheckPublish(entry.Entrypoint, publish, domain.NetworkProtocolTCP)
+	}
 }

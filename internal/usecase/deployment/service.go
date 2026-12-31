@@ -48,6 +48,10 @@ type Deps struct {
 	// enforced on every path, including boot, restart, and recovery. Nil
 	// means the zero policy with Registry.Domain as installation registry.
 	ImagePolicy func() domain.ImageSourcePolicy
+	// Installation returns the interfaces the current config owns. The config
+	// can change between apply and deploy, so preflight checks it again. Nil
+	// skips the check.
+	Installation func() *domain.InstallationInterfaces
 	// Traffic is the serialized HTTP/L4 publish boundary. Rebuilt after
 	// every activation (deploy/start/restart/stop/remove) so the proxy
 	// host index follows ACTIVE; recovery also withdraws one service
@@ -1048,8 +1052,14 @@ func (s *Service) checkImageVolumes(ctx context.Context, svc domain.AppService, 
 	return nil
 }
 
-// recheckReservations re-validates against the live global table.
+// recheckReservations re-validates against the installation config and the live
+// global table.
 func (s *Service) recheckReservations(ctx context.Context, app string, rev domain.AppDesiredRevision) error {
+	if s.deps.Installation != nil {
+		if err := s.deps.Installation().CheckSpec(rev.Spec); err != nil {
+			return fmt.Errorf("deployment: app %q %w", app, err)
+		}
+	}
 	checkpoint, err := s.deps.State.LoadCheckpoint(ctx)
 	if err != nil {
 		return err
