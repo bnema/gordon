@@ -208,13 +208,13 @@ func TestApplyTrafficRuntimeConfigFusesAppL4Routes(t *testing.T) {
 	hosts := &stubL4Hosts{
 		entries: []apptraffic.RouteEntry{
 			{
-				Kind: "tcp", RouterName: "app-game--server--tcp-9000", Entrypoint: "tcp",
+				Kind: "tcp", RouterName: "app-game/server/tcp-9000-tcp", Entrypoint: "tcp",
 				BindIP: tcpHost, BindPort: tcpPort,
 				App: "game", Service: "server",
 				Backend: domain.AppBackend{Host: "127.0.0.1", Port: 19000, ContainerPort: 9000, ContainerID: "c-game"},
 			},
 			{
-				Kind: "udp", RouterName: "app-game--server--udp-9000", Entrypoint: "udp",
+				Kind: "udp", RouterName: "app-game/server/udp-9000-udp", Entrypoint: "udp",
 				BindIP: udpHost, BindPort: udpPort,
 				App: "game", Service: "server",
 				Backend: domain.AppBackend{Host: "127.0.0.1", Port: 19001, ContainerPort: 9000, ContainerID: "c-game"},
@@ -232,23 +232,23 @@ func TestApplyTrafficRuntimeConfigFusesAppL4Routes(t *testing.T) {
 	for _, router := range status.Routers {
 		routers[router.Name] = router
 	}
-	require.Contains(t, routers, "app-game--server--tcp-9000")
-	require.Contains(t, routers, "app-game--server--udp-9000")
-	assert.Equal(t, domain.RouterProtocolTCP, routers["app-game--server--tcp-9000"].Protocol)
-	assert.Equal(t, domain.RouterProtocolUDP, routers["app-game--server--udp-9000"].Protocol)
-	assert.True(t, routers["app-game--server--tcp-9000"].Active)
-	assert.True(t, routers["app-game--server--udp-9000"].Active)
+	require.Contains(t, routers, "app-game/server/tcp-9000-tcp")
+	require.Contains(t, routers, "app-game/server/udp-9000-udp")
+	assert.Equal(t, domain.RouterProtocolTCP, routers["app-game/server/tcp-9000-tcp"].Protocol)
+	assert.Equal(t, domain.RouterProtocolUDP, routers["app-game/server/udp-9000-udp"].Protocol)
+	assert.True(t, routers["app-game/server/tcp-9000-tcp"].Active)
+	assert.True(t, routers["app-game/server/udp-9000-udp"].Active)
 	services := map[string]domain.TrafficServiceStatus{}
 	for _, service := range status.Services {
 		services[service.Name] = service
 	}
-	tcpSvc, ok := services["service:game--server:tcp-9000"]
+	tcpSvc, ok := services["service:game/server:tcp-9000-tcp"]
 	require.True(t, ok)
 	require.Len(t, tcpSvc.Backends, 1)
 	assert.Equal(t, "127.0.0.1", tcpSvc.Backends[0].Host)
 	assert.Equal(t, 19000, tcpSvc.Backends[0].Port)
 	assert.Equal(t, domain.NetworkProtocolTCP, tcpSvc.Backends[0].Protocol)
-	udpSvc, ok := services["service:game--server:udp-9000"]
+	udpSvc, ok := services["service:game/server:udp-9000-udp"]
 	require.True(t, ok)
 	require.Len(t, udpSvc.Backends, 1)
 	assert.Equal(t, "127.0.0.1", udpSvc.Backends[0].Host)
@@ -256,10 +256,10 @@ func TestApplyTrafficRuntimeConfigFusesAppL4Routes(t *testing.T) {
 	assert.Equal(t, domain.NetworkProtocolUDP, udpSvc.Backends[0].Protocol)
 }
 
-// TestApplyTrafficRuntimeConfigRejectsMismatchedAppL4Bind proves the graph
-// stage refuses a projected bind that differs from the entrypoint listener,
+// TestApplyTrafficRuntimeConfigSkipsMismatchedAppL4Bind proves the graph
+// stage leaves out a projected bind that differs from the entrypoint listener,
 // so a mismatched declaration can never be silently widened.
-func TestApplyTrafficRuntimeConfigRejectsMismatchedAppL4Bind(t *testing.T) {
+func TestApplyTrafficRuntimeConfigSkipsMismatchedAppL4Bind(t *testing.T) {
 	manager := trafficadapter.NewManager()
 	defer func() { require.NoError(t, manager.Shutdown(context.Background())) }()
 	tcpAddress := freeTCPAddress(t)
@@ -270,7 +270,7 @@ func TestApplyTrafficRuntimeConfigRejectsMismatchedAppL4Bind(t *testing.T) {
 	}
 	hosts := &stubL4Hosts{
 		entries: []apptraffic.RouteEntry{{
-			Kind: "tcp", RouterName: "app-game--server--tcp-9000", Entrypoint: "tcp",
+			Kind: "tcp", RouterName: "app-game/server/tcp-9000-tcp", Entrypoint: "tcp",
 			BindIP: "127.0.0.1", BindPort: 1,
 			App: "game", Service: "server",
 			Backend: domain.AppBackend{Host: "127.0.0.1", Port: 19000, ContainerPort: 9000, ContainerID: "c-game"},
@@ -279,8 +279,8 @@ func TestApplyTrafficRuntimeConfigRejectsMismatchedAppL4Bind(t *testing.T) {
 	configSvc := inmocks.NewMockConfigService(t)
 	configSvc.EXPECT().GetExternalRoutes().Return(nil)
 
-	err := applyTrafficRuntimeConfig(context.Background(), manager, cfg, configSvc, hosts)
-	require.Error(t, err)
+	require.NoError(t, applyTrafficRuntimeConfig(context.Background(), manager, cfg, configSvc, hosts))
+	assert.Empty(t, manager.Status().Routers)
 }
 
 func entryPointNames(entries []domain.EntryPoint) []string {
@@ -328,11 +328,11 @@ func freeUDPAddress(t *testing.T) string {
 func TestAddAppL4RoutesHeldService(t *testing.T) {
 	until := time.Now().Add(time.Minute)
 	graph := domain.TrafficGraph{EntryPoints: []domain.EntryPoint{{Name: "tcp", Address: ":9000", Protocol: domain.EntryPointProtocolTCP}}}
-	hosts := &stubL4Hosts{entries: []apptraffic.RouteEntry{{Kind: "tcp", RouterName: "app-game--server--tcp-9000", Entrypoint: "tcp", BindIP: "0.0.0.0", BindPort: 9000, App: "game", Service: "server", Backend: domain.AppBackend{ContainerPort: 9000}, HoldUntil: until}}}
-	require.NoError(t, addAppL4Routes(&graph, hosts))
+	hosts := &stubL4Hosts{entries: []apptraffic.RouteEntry{{Kind: "tcp", RouterName: "app-game/server/tcp-9000-tcp", Entrypoint: "tcp", BindIP: "0.0.0.0", BindPort: 9000, App: "game", Service: "server", Backend: domain.AppBackend{ContainerPort: 9000}, HoldUntil: until}}}
+	require.NoError(t, addAppL4Routes(context.Background(), &graph, hosts))
 	require.Len(t, graph.Routers, 1)
 	require.Len(t, graph.Services, 1)
 	require.Nil(t, graph.Services[0].Backends)
 	require.Equal(t, until, graph.Services[0].HoldUntil)
-	require.Equal(t, "service:game--server:tcp-9000", graph.Services[0].Name)
+	require.Equal(t, "service:game/server:tcp-9000-tcp", graph.Services[0].Name)
 }

@@ -22,6 +22,8 @@ protocol = "smart_tcp"
 http_routes = true
 ```
 
+With several `smart_tcp` or `tls_mux` entrypoints and none named `edge`, only the entrypoints with `http_routes = true` serve hosts. If `server.ci_domain` is set, or authentication is enabled and `server.registry_domain` (or its fallback `server.gordon_domain`) is set, and none of them does, Gordon refuses to start or reload: name one entrypoint `edge`, or set `http_routes = true`.
+
 Do not treat `entrypoints.edge.address` as an HTTP port or an HTTPS port. It is one TCP socket that sniffs each new connection and dispatches the original byte stream.
 
 Supported entrypoint protocols are `smart_tcp`, `tls_mux`, `tcp`, and `udp`. `smart_tcp` is the primary public edge model; `tls_mux` can also serve app HTTP hosts through TLS fallback, `tcp` and `udp` are for explicit L4 services, and UDP remains separate from the TCP entrypoint.

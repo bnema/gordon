@@ -162,12 +162,15 @@ type ContainerConfig struct {
 type ContainerStatus string
 
 const (
-	ContainerStatusRunning ContainerStatus = "running"
-	ContainerStatusStopped ContainerStatus = "stopped"
-	ContainerStatusCreated ContainerStatus = "created"
-	ContainerStatusExited  ContainerStatus = "exited"
-	ContainerStatusPaused  ContainerStatus = "paused"
-	ContainerStatusUnknown ContainerStatus = "unknown"
+	ContainerStatusRunning    ContainerStatus = "running"
+	ContainerStatusStopped    ContainerStatus = "stopped"
+	ContainerStatusCreated    ContainerStatus = "created"
+	ContainerStatusExited     ContainerStatus = "exited"
+	ContainerStatusPaused     ContainerStatus = "paused"
+	ContainerStatusRestarting ContainerStatus = "restarting"
+	ContainerStatusRemoving   ContainerStatus = "removing"
+	ContainerStatusDead       ContainerStatus = "dead"
+	ContainerStatusUnknown    ContainerStatus = "unknown"
 )
 
 // RestartPolicy is the native runtime restart policy name.

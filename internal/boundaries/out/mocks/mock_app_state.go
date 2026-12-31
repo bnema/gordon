@@ -1288,6 +1288,63 @@ func (_c *MockAppState_ReleaseBackendBinds_Call) RunAndReturn(run func(ctx conte
 	return _c
 }
 
+// ReleaseBackendClaim provides a mock function for the type MockAppState
+func (_mock *MockAppState) ReleaseBackendClaim(ctx context.Context, claim domain.AppListenerReservation) error {
+	ret := _mock.Called(ctx, claim)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ReleaseBackendClaim")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, domain.AppListenerReservation) error); ok {
+		r0 = returnFunc(ctx, claim)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockAppState_ReleaseBackendClaim_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ReleaseBackendClaim'
+type MockAppState_ReleaseBackendClaim_Call struct {
+	*mock.Call
+}
+
+// ReleaseBackendClaim is a helper method to define mock.On call
+//   - ctx context.Context
+//   - claim domain.AppListenerReservation
+func (_e *MockAppState_Expecter) ReleaseBackendClaim(ctx any, claim any) *MockAppState_ReleaseBackendClaim_Call {
+	return &MockAppState_ReleaseBackendClaim_Call{Call: _e.mock.On("ReleaseBackendClaim", ctx, claim)}
+}
+
+func (_c *MockAppState_ReleaseBackendClaim_Call) Run(run func(ctx context.Context, claim domain.AppListenerReservation)) *MockAppState_ReleaseBackendClaim_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 domain.AppListenerReservation
+		if args[1] != nil {
+			arg1 = args[1].(domain.AppListenerReservation)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *MockAppState_ReleaseBackendClaim_Call) Return(err error) *MockAppState_ReleaseBackendClaim_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockAppState_ReleaseBackendClaim_Call) RunAndReturn(run func(ctx context.Context, claim domain.AppListenerReservation) error) *MockAppState_ReleaseBackendClaim_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ReplaceBackendBinds provides a mock function for the type MockAppState
 func (_mock *MockAppState) ReplaceBackendBinds(ctx context.Context, live []domain.AppBackendBinds) error {
 	ret := _mock.Called(ctx, live)

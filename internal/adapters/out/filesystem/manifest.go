@@ -236,7 +236,23 @@ func (s *ManifestStorage) ListRepositories() ([]string, error) {
 	reposDir := filepath.Join(s.rootDir, "repositories")
 
 	var repositories []string
-	err := filepath.Walk(reposDir, func(path string, info os.FileInfo, err error) error {
+	err := filepath.Walk(reposDir, repositoryCollector(reposDir, &repositories))
+
+	if err != nil {
+		return nil, fmt.Errorf("failed to list repositories: %w", err)
+	}
+
+	return repositories, nil
+}
+
+// repositoryCollector appends every directory below reposDir that holds
+// manifests. Gordon never removes or renames these directories, so ignoring a
+// vanished entry cannot hide a repository, and its blobs, from prune.
+func repositoryCollector(reposDir string, repositories *[]string) filepath.WalkFunc {
+	return func(path string, info os.FileInfo, err error) error {
+		if vanished(reposDir, path, err) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -251,18 +267,12 @@ func (s *ManifestStorage) ListRepositories() ([]string, error) {
 			// Check if this directory contains manifests
 			manifestsDir := filepath.Join(path, "manifests")
 			if _, err := os.Stat(manifestsDir); err == nil {
-				repositories = append(repositories, relPath)
+				*repositories = append(*repositories, relPath)
 			}
 		}
 
 		return nil
-	})
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to list repositories: %w", err)
 	}
-
-	return repositories, nil
 }
 
 // GetManifestModTime returns the manifest modification time.

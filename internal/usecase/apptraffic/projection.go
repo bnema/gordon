@@ -3,7 +3,10 @@
 package apptraffic
 
 import (
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,25 +67,30 @@ func (e RouteEntry) Held() bool { return !e.HoldUntil.IsZero() && !e.Backend.Res
 // Loopback endpoints resolve from each service's recorded backend binds;
 // services without a recorded bind for an interface port project with an
 // empty BackendHost (proxy fails closed).
+//
+// An invalid interface is left out and reported in the joined error, which
+// comes with the entries of all the valid ones. A caller that validates an app
+// must treat any error as a refusal.
 func Project(app string, active domain.AppActive, entrypoints map[string]EntrypointPolicy, holds HoldSource) ([]RouteEntry, error) {
 	if active.App != "" && active.App != app {
 		return nil, fmt.Errorf("%w: projection for %q got active state of %q", domain.ErrAppTrafficProjection, app, active.App)
 	}
 	var entries []RouteEntry
-	for name, svc := range active.Services {
-		svcEntries, err := projectService(app, name, svc, entrypoints, holds)
+	var invalid []error
+	for _, name := range slices.Sorted(maps.Keys(active.Services)) {
+		svcEntries, err := projectService(app, name, active.Services[name], entrypoints, holds)
 		if err != nil {
-			return nil, err
+			invalid = append(invalid, err)
 		}
 		entries = append(entries, svcEntries...)
 	}
-	sort.Slice(entries, func(i, j int) bool {
+	sort.SliceStable(entries, func(i, j int) bool {
 		if entries[i].RouterName != entries[j].RouterName {
 			return entries[i].RouterName < entries[j].RouterName
 		}
 		return entries[i].Backend.ContainerPort < entries[j].Backend.ContainerPort
 	})
-	return entries, nil
+	return entries, errors.Join(invalid...)
 }
 
 // projectService maps one effective service to entries. Endpoints
@@ -109,54 +117,55 @@ func projectService(app, name string, eff domain.AppEffectiveService, entrypoint
 			Backend:    eff.BackendFor(h.Port),
 		})
 	}
+	var invalid []error
 	for _, t := range spec.TCP {
-		policy, err := lookupEntrypoint(entrypoints, t.Entrypoint, app, spec.Name, "tcp")
+		entry, err := projectL4(app, spec.Name, domain.NetworkProtocolTCP, t.Entrypoint, t.Publish, t.Port, entrypoints)
 		if err != nil {
-			return nil, err
+			invalid = append(invalid, err)
+			continue
 		}
-		host, port, err := domain.ParsePublish(t.Publish)
-		if err != nil {
-			return nil, err
-		}
-		if err := domain.ValidatePublishForListener(t.Publish, domain.NetworkProtocolTCP, policy.listener(), t.Entrypoint); err != nil {
-			return nil, fmt.Errorf("%w: service %q tcp interface: %s", domain.ErrAppTrafficProjection, spec.Name, err)
-		}
-		entries = append(entries, RouteEntry{
-			Kind:       "tcp",
-			RouterName: "app-" + app + "--" + spec.Name + "--tcp-" + itoa(t.Port),
-			Entrypoint: t.Entrypoint,
-			BindIP:     host,
-			BindPort:   port,
-			App:        app,
-			Service:    spec.Name,
-			Backend:    eff.BackendFor(t.Port),
-		})
+		entry.Backend = eff.BackendFor(t.Port)
+		entries = append(entries, entry)
 	}
 	for _, u := range spec.UDP {
-		policy, err := lookupEntrypoint(entrypoints, u.Entrypoint, app, spec.Name, "udp")
+		entry, err := projectL4(app, spec.Name, domain.NetworkProtocolUDP, u.Entrypoint, u.Publish, u.Port, entrypoints)
 		if err != nil {
-			return nil, err
+			invalid = append(invalid, err)
+			continue
 		}
-		host, port, err := domain.ParsePublish(u.Publish)
-		if err != nil {
-			return nil, err
-		}
-		if err := domain.ValidatePublishForListener(u.Publish, domain.NetworkProtocolUDP, policy.listener(), u.Entrypoint); err != nil {
-			return nil, fmt.Errorf("%w: service %q udp interface: %s", domain.ErrAppTrafficProjection, spec.Name, err)
-		}
-		entries = append(entries, RouteEntry{
-			Kind:       "udp",
-			RouterName: "app-" + app + "--" + spec.Name + "--udp-" + itoa(u.Port),
-			Entrypoint: u.Entrypoint,
-			BindIP:     host,
-			BindPort:   port,
-			App:        app,
-			Service:    spec.Name,
-			Backend:    eff.BackendForProtocol(u.Port, domain.NetworkProtocolUDP),
-		})
+		entry.Backend = eff.BackendForProtocol(u.Port, domain.NetworkProtocolUDP)
+		entries = append(entries, entry)
 	}
 	applyHolds(entries, app, name, holds)
-	return entries, nil
+	return entries, errors.Join(invalid...)
+}
+
+// projectL4 maps one TCP or UDP interface to an entry without its backend.
+// The entrypoint is part of the router name: one container port may be
+// declared on several entrypoints. App and service names cannot contain "/",
+// so the name stays unambiguous whatever the entrypoint is called.
+func projectL4(app, service string, transport domain.NetworkProtocol, entrypoint, publish string, containerPort int, entrypoints map[string]EntrypointPolicy) (RouteEntry, error) {
+	kind := string(transport)
+	policy, err := lookupEntrypoint(entrypoints, entrypoint, service, kind)
+	if err != nil {
+		return RouteEntry{}, err
+	}
+	host, port, err := domain.ParsePublish(publish)
+	if err == nil {
+		err = domain.ValidatePublishForListener(publish, transport, policy.listener(), entrypoint)
+	}
+	if err != nil {
+		return RouteEntry{}, fmt.Errorf("%w: service %q %s interface on port %d: %w", domain.ErrAppTrafficProjection, service, kind, containerPort, err)
+	}
+	return RouteEntry{
+		Kind:       kind,
+		RouterName: "app-" + app + "/" + service + "/" + kind + "-" + itoa(containerPort) + "-" + entrypoint,
+		Entrypoint: entrypoint,
+		BindIP:     host,
+		BindPort:   port,
+		App:        app,
+		Service:    service,
+	}, nil
 }
 
 func applyHolds(entries []RouteEntry, app, name string, holds HoldSource) {
@@ -176,7 +185,7 @@ func applyHolds(entries []RouteEntry, app, name string, holds HoldSource) {
 }
 
 // lookupEntrypoint resolves a named installation entrypoint.
-func lookupEntrypoint(entrypoints map[string]EntrypointPolicy, name, app, service, kind string) (EntrypointPolicy, error) {
+func lookupEntrypoint(entrypoints map[string]EntrypointPolicy, name, service, kind string) (EntrypointPolicy, error) {
 	policy, ok := entrypoints[name]
 	if !ok {
 		return EntrypointPolicy{}, fmt.Errorf(
@@ -184,7 +193,6 @@ func lookupEntrypoint(entrypoints map[string]EntrypointPolicy, name, app, servic
 			domain.ErrAppTrafficProjection, service, kind, name,
 		)
 	}
-	_ = app
 	return policy, nil
 }
 

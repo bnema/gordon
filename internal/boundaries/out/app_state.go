@@ -66,6 +66,12 @@ type AppState interface {
 	// that container. Unknown claims are ignored.
 	ReleaseBackendBinds(ctx context.Context, app, containerID string) error
 
+	// ReleaseBackendClaim drops one Gordon-generated loopback claim and, in
+	// the same transaction, the bind ACTIVE records for its container,
+	// protocol and host port. A claim no longer recorded changes nothing.
+	// Other claims and binds of the container stay.
+	ReleaseBackendClaim(ctx context.Context, claim domain.AppListenerReservation) error
+
 	// ListApps returns normalized names of apps with any state.
 	ListApps(ctx context.Context) ([]string, error)
 

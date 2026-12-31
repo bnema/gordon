@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +23,9 @@ type Input struct {
 	ExternalRoutes  map[string]string
 	NetworkServices []NetworkServiceConfig
 	Services        []domain.StandaloneService
+	// ManagementHosts are the served registry and CI hosts. They must be
+	// served somewhere, never on every entrypoint by default.
+	ManagementHosts []string
 }
 
 type EntryPointConfig struct {
@@ -110,6 +114,9 @@ func Build(input Input) (domain.TrafficGraph, error) {
 	b := builder{input: input, services: map[string]domain.TrafficService{}}
 	graph := domain.TrafficGraph{}
 
+	if err := checkManagementEntryPoint(input); err != nil {
+		return domain.TrafficGraph{}, err
+	}
 	options, err := buildOptions(input.Traffic)
 	if err != nil {
 		return domain.TrafficGraph{}, fmt.Errorf("build traffic options: %w", err)
@@ -206,7 +213,21 @@ func (b *builder) addExternalRoutes(graph *domain.TrafficGraph) error {
 	return nil
 }
 
+// checkManagementEntryPoint refuses management hosts that no entrypoint
+// serves because several are route-capable and none is chosen.
+func checkManagementEntryPoint(input Input) error {
+	if !slices.ContainsFunc(input.ManagementHosts, func(host string) bool { return host != "" }) {
+		return nil
+	}
+	if _, err := RouteEntryPoint(input.EntryPoints); err != nil {
+		return fmt.Errorf("server.registry_domain (or server.gordon_domain) and server.ci_domain need an entrypoint: %w; name one %q or set http_routes = true", err, DefaultEdgeEntryPointName)
+	}
+	return nil
+}
+
 // RouteEntryPoint returns the entrypoint app and external hosts belong to.
+// With several route-capable entrypoints and none named edge, it is the first
+// by name that sets http_routes; without one the choice is ambiguous.
 func RouteEntryPoint(entryPoints map[string]EntryPointConfig) (string, error) {
 	if cfg, ok := entryPoints[DefaultEdgeEntryPointName]; ok && routeCapableEntryPoint(cfg.Protocol) {
 		return DefaultEdgeEntryPointName, nil
@@ -224,16 +245,21 @@ func RouteEntryPoint(entryPoints map[string]EntryPointConfig) (string, error) {
 	case 1:
 		return candidates[0], nil
 	default:
+		for _, name := range candidates {
+			if entryPoints[name].HTTPRoutes {
+				return name, nil
+			}
+		}
 		return "", fmt.Errorf("multiple route-capable entrypoints configured without %q: %s", DefaultEdgeEntryPointName, strings.Join(candidates, ", "))
 	}
 }
 
 // ServesHTTPRoutes reports whether an entrypoint serves HTTP hosts. Only the
-// route entrypoint does, unless another one opts in. Without a designated
-// route entrypoint there is nothing to protect, and all of them do.
+// route entrypoint does, unless another one opts in. When the choice is
+// ambiguous only those that opt in do.
 func ServesHTTPRoutes(entryPoints map[string]EntryPointConfig, name string) bool {
 	routeEntryPoint, err := RouteEntryPoint(entryPoints)
-	return err != nil || name == routeEntryPoint || entryPoints[name].HTTPRoutes
+	return entryPoints[name].HTTPRoutes || (err == nil && name == routeEntryPoint)
 }
 
 func routeCapableEntryPoint(protocol domain.EntryPointProtocol) bool {

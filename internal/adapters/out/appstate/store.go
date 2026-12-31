@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1813,6 +1814,62 @@ func (s *Store) ReleaseBackendBinds(ctx context.Context, app, containerID string
 		}
 		return clearContainerBindsLocked(tx, app, containerID)
 	})
+}
+
+// ReleaseBackendClaim implements out.AppState.
+func (s *Store) ReleaseBackendClaim(ctx context.Context, claim domain.AppListenerReservation) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if err := validateBackendClaims([]domain.AppListenerReservation{claim}); err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		checkpoint, bucket, err := loadCheckpointLocked(tx)
+		if err != nil {
+			return err
+		}
+		recorded := len(checkpoint.Reservations)
+		checkpoint.Reservations = slices.DeleteFunc(checkpoint.Reservations, func(res domain.AppListenerReservation) bool {
+			return res.Owner == claim.Owner && res.App == claim.App && res.ContainerID == claim.ContainerID &&
+				res.Proto == claim.Proto && res.Port == claim.Port
+		})
+		if len(checkpoint.Reservations) == recorded {
+			return nil
+		}
+		if err := putCheckpointLocked(bucket, checkpoint); err != nil {
+			return err
+		}
+		return clearClaimBindLocked(tx, claim)
+	})
+}
+
+// clearClaimBindLocked drops the bind ACTIVE records for one claim.
+func clearClaimBindLocked(tx *bolt.Tx, claim domain.AppListenerReservation) error {
+	bucket, err := appBucket(tx, claim.App, false)
+	if err != nil || bucket == nil {
+		return err
+	}
+	var active domain.AppActive
+	found, err := getRecord(bucket, keyActive, &active, "active")
+	if err != nil || !found {
+		return err
+	}
+	for name, svc := range active.Services {
+		if svc.Container != claim.ContainerID {
+			continue
+		}
+		binds := svc.BackendBinds
+		if claim.Proto == "udp" {
+			binds = svc.UDPBackendBinds
+		}
+		maps.DeleteFunc(binds, func(_, hostPort int) bool { return hostPort == claim.Port })
+		active.Services[name] = svc
+	}
+	if bucket, err = appBucket(tx, claim.App, true); err != nil {
+		return err
+	}
+	return putRecord(bucket, keyActive, active)
 }
 
 // backendOverlaps reports exact loopback bind collisions per protocol.
