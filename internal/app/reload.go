@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/bnema/gordon/internal/boundaries/out"
 	"github.com/bnema/gordon/internal/domain"
+	configusecase "github.com/bnema/gordon/internal/usecase/config"
 	"github.com/bnema/gordon/internal/usecase/container"
 	"github.com/bnema/gordon/internal/usecase/proxy"
 )
@@ -27,8 +29,54 @@ type publicTLSReconciler interface {
 	Reconcile(context.Context) error
 }
 
-type configReloader interface {
-	Reload(ctx context.Context) error
+// configPublisher decodes the values of the config service and publishes them.
+type configPublisher interface {
+	Decode(ctx context.Context, v *viper.Viper) (configusecase.Config, error)
+	Publish(configusecase.Config)
+}
+
+// configReader reads the config file into a new instance, so that a refused
+// file changes no instance anything else reads.
+type configReader func() (*viper.Viper, error)
+
+// configFileReader reads the file v was loaded from, configured like v. The
+// data directory stays the one of v: it is never moved under a running daemon.
+func configFileReader(v *viper.Viper) configReader {
+	path, dataDir := v.ConfigFileUsed(), v.GetString("server.data_dir")
+	return func() (*viper.Viper, error) {
+		next := viper.New()
+		if err := loadConfig(next, path); err != nil {
+			return nil, err
+		}
+		if next.ConfigFileUsed() == "" {
+			return nil, errors.New("no config file found")
+		}
+		next.Set("server.data_dir", dataDir)
+		return next, nil
+	}
+}
+
+// reloadCandidate holds the values of a config being applied that the config
+// service does not publish yet.
+type reloadCandidate struct {
+	externalRoutes map[string]string
+	publish        func()
+}
+
+// externalRoutes returns the external routes cfg is applied with: its own while
+// it is reloaded, else the published ones.
+func (cfg Config) externalRoutes(published func() map[string]string) map[string]string {
+	if cfg.candidate != nil {
+		return cfg.candidate.externalRoutes
+	}
+	return published()
+}
+
+// publishCandidate publishes the values of a reloaded config.
+func (cfg Config) publishCandidate() {
+	if cfg.candidate != nil {
+		cfg.candidate.publish()
+	}
 }
 
 type proxyConfigUpdater interface {
@@ -44,7 +92,13 @@ type loadedConfigApplier interface {
 }
 
 type reloadCoordinator struct {
-	mu                 reloadMutex
+	mu reloadMutex
+	// waiting collects the callers of TriggerAndWait that the next reload
+	// answers. Guarded by mu.
+	waiting *reloadOutcome
+	// held refuses reloads during the startup; heldPending records that one
+	// was asked for. Both are guarded by mu.
+	held, heldPending  bool
 	lastRun            time.Time
 	debounce           time.Duration
 	trailingTimer      *time.Timer
@@ -65,8 +119,8 @@ type reloadCoordinator struct {
 	reconcileDone    chan struct{}
 	reconcilePending bool
 
-	configSvc configReloader
-	v         *viper.Viper
+	configSvc configPublisher
+	read      configReader
 	proxySvc  proxyConfigUpdater
 	// applyRuntime applies one validated config to the running daemon
 	// (policies, management hosts, traffic, entrypoints, container
@@ -116,13 +170,13 @@ func (c *reloadCoordinator) reportRestartRequired(cfg Config) {
 	}
 }
 
-func newReloadCoordinator(v *viper.Viper, configSvc configReloader, proxySvc proxyConfigUpdater, registryLimits interface {
+func newReloadCoordinator(read configReader, configSvc configPublisher, proxySvc proxyConfigUpdater, registryLimits interface {
 	UpdateBlobLimits(maxBlobChunkSize, maxBlobSize int64)
 }, eventBus out.EventPublisher, publicTLS publicTLSReconciler, applyRuntime func(context.Context, Config) error, log zerowrap.Logger) *reloadCoordinator {
 	return &reloadCoordinator{
 		debounce:       500 * time.Millisecond,
 		configSvc:      configSvc,
-		v:              v,
+		read:           read,
 		proxySvc:       proxySvc,
 		applyRuntime:   applyRuntime,
 		registryLimits: registryLimits,
@@ -159,32 +213,80 @@ func (c *reloadCoordinator) SetRegistryLimits(limits interface {
 	c.registryLimits = limits
 }
 
-// Trigger requests a config reload that first re-reads config from disk.
-func (c *reloadCoordinator) Trigger(ctx context.Context) error {
-	return c.requestReload(ctx, true)
+// errReloadHeld is returned for a reload asked for during the startup. It runs
+// once the servers are ready.
+var errReloadHeld = errors.New("config reload deferred until startup completes")
+
+// hold makes the coordinator run no reload until release.
+func (c *reloadCoordinator) hold() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.held = true
 }
 
-// ApplyLoadedConfig requests a reload of the config the watcher already
-// loaded from disk. It shares the debounce/coalescing policy with Trigger so
-// a burst of fsnotify callbacks applies the final state exactly once.
+// release lets reloads run again and reports whether one was asked for
+// meanwhile, which the caller then requests.
+func (c *reloadCoordinator) release() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pending := c.heldPending
+	c.held, c.heldPending = false, false
+	return pending
+}
+
+// reloadOutcome is the result of one reload, set before done is closed.
+type reloadOutcome struct {
+	done            chan struct{}
+	restartRequired []string
+	err             error
+}
+
+// Trigger requests a config reload from disk. It does not wait for a reload
+// coalesced into a later one.
+func (c *reloadCoordinator) Trigger(ctx context.Context) error {
+	_, err := c.requestReload(ctx, false)
+	return err
+}
+
+// TriggerAndWait requests a config reload from disk, waits until ctx ends for
+// the reload that covers the request, and returns its result and the settings
+// that then need a restart.
+func (c *reloadCoordinator) TriggerAndWait(ctx context.Context) ([]string, error) {
+	outcome, err := c.requestReload(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-outcome.done:
+		return outcome.restartRequired, outcome.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("waiting for config reload: %w", ctx.Err())
+	case <-c.reloadContext(ctx).Done():
+		return nil, context.Canceled
+	}
+}
+
+// ApplyLoadedConfig requests the reload of a config change seen by the watcher.
+// It shares the debounce/coalescing policy with Trigger so a burst of fsnotify
+// callbacks applies the final state exactly once.
 func (c *reloadCoordinator) ApplyLoadedConfig(ctx context.Context) error {
-	return c.requestReload(ctx, false)
+	return c.Trigger(ctx)
 }
 
 // reloadDebouncedLocked is the single owner of the debounce/coalescing policy
 // shared by every reload entrypoint. Requests inside the debounce window are
-// merged into one trailing reload carrying the latest loadConfig intent.
-func (c *reloadCoordinator) reloadDebouncedLocked(ctx context.Context, loadConfig bool) error {
+// merged into one trailing reload.
+func (c *reloadCoordinator) reloadDebouncedLocked(ctx context.Context) error {
 	now := time.Now()
 	if !c.lastRun.IsZero() && now.Sub(c.lastRun) < c.debounce {
-		c.scheduleTrailingReloadLocked(ctx, loadConfig)
+		c.scheduleTrailingReloadLocked(ctx)
 		return nil
 	}
 
-	return c.reloadLocked(ctx, loadConfig)
+	return c.reloadLocked(ctx)
 }
 
-func (c *reloadCoordinator) scheduleTrailingReloadLocked(ctx context.Context, loadConfig bool) {
+func (c *reloadCoordinator) scheduleTrailingReloadLocked(ctx context.Context) {
 	if c.stopped.Load() {
 		return
 	}
@@ -196,12 +298,12 @@ func (c *reloadCoordinator) scheduleTrailingReloadLocked(ctx context.Context, lo
 	generation := c.trailingGeneration
 	trailingCtx := c.lifecycleCtx
 	c.trailingTimer = time.AfterFunc(c.debounce, func() {
-		c.runTrailingReload(trailingCtx, generation, loadConfig)
+		c.runTrailingReload(trailingCtx, generation)
 	})
 	c.log.Debug().Msg("coalescing config reload trigger")
 }
 
-func (c *reloadCoordinator) runTrailingReload(ctx context.Context, generation uint64, loadConfig bool) {
+func (c *reloadCoordinator) runTrailingReload(ctx context.Context, generation uint64) {
 	if err := c.mu.lockContext(ctx); err != nil {
 		return
 	}
@@ -211,9 +313,8 @@ func (c *reloadCoordinator) runTrailingReload(ctx context.Context, generation ui
 		return
 	}
 	c.trailingTimer = nil
-	if err := c.reloadLocked(ctx, loadConfig); err != nil {
-		c.log.Error().Err(err).Msg("failed trailing config reload")
-	}
+	// reloadLocked logs a refusal and hands the error to any waiting caller.
+	_ = c.reloadLocked(ctx)
 }
 
 // Stop cancels reload work without waiting for the reload serialization lock
@@ -304,7 +405,15 @@ func (c *reloadCoordinator) reloadContext(ctx context.Context) context.Context {
 	return c.lifecycleCtx
 }
 
-func (c *reloadCoordinator) reloadLocked(ctx context.Context, loadConfig bool) error {
+func (c *reloadCoordinator) reloadLocked(ctx context.Context) (err error) {
+	// Every waiting request was made before this reload reads the file.
+	if outcome := c.waiting; outcome != nil {
+		c.waiting = nil
+		defer func() {
+			outcome.restartRequired, outcome.err = c.RestartRequired(), err
+			close(outcome.done)
+		}()
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(c.reloadContext(ctx), cancel)
@@ -316,43 +425,66 @@ func (c *reloadCoordinator) reloadLocked(ctx context.Context, loadConfig bool) e
 		return err
 	}
 	now := time.Now()
-	if loadConfig {
-		if err := c.configSvc.Reload(ctx); err != nil {
-			c.log.Error().Err(err).Msg("failed to reload config")
-			return fmt.Errorf("failed to reload config: %w", err)
-		}
+	v, err := c.read()
+	if err != nil {
+		c.logRefused(err)
+		return fmt.Errorf("failed to reload config: %w", err)
 	}
 
-	if err := c.applyLoadedConfig(ctx, now); err != nil {
-		return err
-	}
-
-	return nil
+	return c.applyConfig(ctx, v, now)
 }
 
-func (c *reloadCoordinator) applyLoadedConfig(ctx context.Context, now time.Time) error {
+// acceptConfig validates the candidate read in v and applies it to the runtime.
+// An error means the running config is unchanged.
+func (c *reloadCoordinator) acceptConfig(ctx context.Context, v *viper.Viper) (Config, *proxyConfigResult, error) {
 	if err := c.checkReload(ctx); err != nil {
-		return err
+		return Config{}, nil, err
 	}
-	reloadCfg, err := c.loadedConfig()
+	reloadCfg, err := c.loadedConfig(v)
 	if err != nil {
-		return err
+		return Config{}, nil, err
+	}
+	values, err := c.configSvc.Decode(ctx, v)
+	if err != nil {
+		return Config{}, nil, fmt.Errorf("failed to load configuration on reload: %w", err)
+	}
+	reloadCfg.candidate = &reloadCandidate{
+		externalRoutes: values.ExternalRoutes,
+		publish:        func() { c.configSvc.Publish(values) },
 	}
 	c.checkReloadedHandover(reloadCfg)
 	reloadCfg.Handover = c.handover
 
 	reloadedProxy, err := buildProxyConfig(reloadCfg, c.log)
 	if err != nil {
-		c.log.Error().Err(err).Msg("failed to parse proxy config on reload")
-		return fmt.Errorf("failed to parse proxy config on reload: %w", err)
+		return Config{}, nil, fmt.Errorf("failed to parse proxy config on reload: %w", err)
 	}
 
 	if c.applyRuntime != nil {
 		if err := c.applyRuntime(ctx, reloadCfg); err != nil {
-			c.log.Error().Err(err).Msg("failed to apply runtime config on reload")
-			return fmt.Errorf("failed to apply runtime config on reload: %w", err)
+			return Config{}, nil, fmt.Errorf("failed to apply runtime config on reload: %w", err)
 		}
 	}
+	return reloadCfg, reloadedProxy, nil
+}
+
+// logRefused is the one log of a refused reload, whatever asked for it.
+func (c *reloadCoordinator) logRefused(err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	c.log.Error().Err(err).Msg("config reload refused; the running config is unchanged")
+}
+
+// applyConfig validates the candidate read in v, applies it, and publishes it.
+func (c *reloadCoordinator) applyConfig(ctx context.Context, v *viper.Viper, now time.Time) error {
+	reloadCfg, reloadedProxy, err := c.acceptConfig(ctx, v)
+	if err != nil {
+		c.logRefused(err)
+		return err
+	}
+	// Again when the runtime already did it: publication is idempotent.
+	reloadCfg.publishCandidate()
 	// The runtime already uses the new config: a caller whose deadline expired
 	// meanwhile must not leave the proxy at the previous version.
 	if c.stopped.Load() {
@@ -397,9 +529,9 @@ func (c *reloadCoordinator) publishConfigReload() error {
 // version. Side effects then run in one fixed order: traffic graph (the
 // only fallible step), app and image policies, management hosts, container
 // config, HTTP entrypoints. Once the graph is accepted the rest always runs,
-// so the graph and the policies never stay at different versions.
+// so the graph and the policies never stay at different versions. The config
+// service values are published then too.
 type reloadRuntime struct {
-	v   *viper.Viper
 	svc *services
 	log zerowrap.Logger
 }
@@ -420,7 +552,7 @@ func (r *reloadRuntime) Apply(ctx context.Context, cfg Config) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	plan, err := r.prepare(ctx, cfg)
+	plan, err := r.prepare(cfg)
 	if err != nil {
 		return fmt.Errorf("prepare reload: %w", err)
 	}
@@ -429,6 +561,8 @@ func (r *reloadRuntime) Apply(ctx context.Context, cfg Config) error {
 			return fmt.Errorf("apply serving config: %w", err)
 		}
 	}
+	cfg.publishCandidate()
+	r.svc.imagePruneKeepLast.Store(int64(cfg.Images.Prune.KeepLast))
 	r.svc.publishInstallation(cfg)
 	r.applyAppPolicies(plan)
 	r.svc.publishSetImage(plan.setImage, plan.imagePolicy, cfg)
@@ -438,7 +572,7 @@ func (r *reloadRuntime) Apply(ctx context.Context, cfg Config) error {
 	return nil
 }
 
-func (r *reloadRuntime) prepare(ctx context.Context, cfg Config) (reloadPlan, error) {
+func (r *reloadRuntime) prepare(cfg Config) (reloadPlan, error) {
 	var plan reloadPlan
 	var err error
 	if plan.setImage, err = buildSetImageSnapshot(cfg); err != nil {
@@ -448,9 +582,7 @@ func (r *reloadRuntime) prepare(ctx context.Context, cfg Config) (reloadPlan, er
 		return plan, err
 	}
 	if r.svc.containerSvc != nil {
-		if plan.containerCfg, err = buildContainerServiceConfig(ctx, r.v, cfg, r.svc, r.log); err != nil {
-			return plan, err
-		}
+		plan.containerCfg = buildContainerServiceConfig(cfg)
 		// The TLS config selects certificates at handshake time, so it is
 		// safe to build before management hosts change; building it here
 		// surfaces keypair load errors before any side effect.
@@ -526,25 +658,24 @@ func (c *reloadCoordinator) checkReload(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (c *reloadCoordinator) loadedConfig() (Config, error) {
+func (c *reloadCoordinator) loadedConfig(v *viper.Viper) (Config, error) {
 	var reloadCfg Config
-	if err := decodeConfig(c.v, &reloadCfg); err != nil {
-		c.log.Error().Err(err).Msg("failed to unmarshal config on reload")
+	if err := decodeConfig(v, &reloadCfg); err != nil {
 		return Config{}, fmt.Errorf("failed to unmarshal config on reload: %w", err)
 	}
 	if err := validateHTTPTimeouts(reloadCfg); err != nil {
 		return Config{}, err
 	}
-	if err := validateEntrypointMigration(c.v, reloadCfg); err != nil {
+	if err := validateEntrypointMigration(v, reloadCfg); err != nil {
 		return Config{}, err
 	}
-	if err := validateRetiredAppConfig(c.v); err != nil {
+	if err := validateRetiredAppConfig(v); err != nil {
 		return Config{}, err
 	}
-	if err := validateSetImageConfig(c.v, reloadCfg); err != nil {
+	if err := validateSetImageConfig(v, reloadCfg); err != nil {
 		return Config{}, err
 	}
-	if err := validateAppPolicies(c.v, reloadCfg); err != nil {
+	if err := validateAppPolicies(v, reloadCfg); err != nil {
 		return Config{}, err
 	}
 
@@ -571,17 +702,37 @@ func (m *reloadMutex) lockContext(ctx context.Context) error {
 	}
 }
 
-func (c *reloadCoordinator) requestReload(ctx context.Context, loadConfig bool) error {
+// requestReload runs or schedules a reload. With wait, it returns the outcome
+// of the reload that will cover the request, which then carries its error.
+func (c *reloadCoordinator) requestReload(ctx context.Context, wait bool) (*reloadOutcome, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(c.reloadContext(ctx), cancel)
 	defer stop()
 	if err := c.mu.lockContext(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	defer c.mu.Unlock()
 	if err := c.checkReload(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	return c.reloadDebouncedLocked(ctx, loadConfig)
+	var outcome *reloadOutcome
+	if wait {
+		if c.waiting == nil {
+			c.waiting = &reloadOutcome{done: make(chan struct{})}
+		}
+		outcome = c.waiting
+	}
+	if c.held {
+		c.heldPending = true
+		if wait {
+			return outcome, nil
+		}
+		return nil, errReloadHeld
+	}
+	err := c.reloadDebouncedLocked(ctx)
+	if wait {
+		return outcome, nil
+	}
+	return nil, err
 }

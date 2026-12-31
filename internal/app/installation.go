@@ -45,7 +45,7 @@ func installationInterfaces(cfg Config, external map[string]string) *domain.Inst
 }
 
 func (svc *services) publishInstallation(cfg Config) {
-	svc.installation.Store(installationInterfaces(cfg, svc.externalRoutes()))
+	svc.installation.Store(installationInterfaces(cfg, cfg.externalRoutes(svc.externalRoutes)))
 }
 
 func (svc *services) externalRoutes() map[string]string {

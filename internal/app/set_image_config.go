@@ -109,6 +109,10 @@ func validateCIDomain(cfg Config) error {
 			return fmt.Errorf("server.ci_domain collides with a management domain")
 		}
 	}
+	// The registry domain may carry a port, which the first argument drops.
+	if canonicalHostsEqual(cfg.Server.RegistryDomain, cfg.Server.CIDomain) {
+		return fmt.Errorf("server.ci_domain collides with server.registry_domain")
+	}
 	return nil
 }
 

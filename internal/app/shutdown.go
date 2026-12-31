@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -128,9 +129,29 @@ func joinReloadCoordinator(coordinator *reloadCoordinator, timeout time.Duration
 // stopAppRecovery stops the periodic pass, then the boot recoveries. In this
 // order no recovery can start once it returns: a pass may run the boot
 // recovery itself.
-func stopAppRecovery(svc *services) {
+func stopAppRecovery(svc *services) error {
 	svc.appMonitor.Stop()
-	stopBootRecovery(svc)
+	return stopBootRecovery(svc)
+}
+
+// recoveredAdministration is the app administration of a daemon whose boot
+// recovery was stopped with err: an unfinished recovery forbids the teardown
+// like an unfinished execution does.
+type recoveredAdministration struct {
+	appAdministration
+	err error
+}
+
+// Shutdown implements appAdministration.
+func (a recoveredAdministration) Shutdown(ctx context.Context) error {
+	return errors.Join(a.err, a.appAdministration.Shutdown(ctx))
+}
+
+// shutdownServices stops the app recovery, then tears the daemon down. Both the
+// normal shutdown and the abort before serving go through it.
+func shutdownServices(svc *services, registrySrvs []*http.Server, proxySrv, tlsSrv *http.Server, log zerowrap.Logger, drain time.Duration) error {
+	admin := recoveredAdministration{appAdministration: svc.appSvcImpl, err: stopAppRecovery(svc)}
+	return gracefulShutdown(registrySrvs, proxySrv, tlsSrv, svc.containerSvc, svc.proxySvc, svc.pkiSvc, svc.publicTLSSvc, svc.trafficManager, svc.appMonitor, admin, svc.appState, log, drain)
 }
 
 // drainIngress keeps registry backends available until frontends and tracked

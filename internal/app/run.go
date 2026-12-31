@@ -22,7 +22,6 @@ import (
 
 	"bnema.dev/zerowrap"
 	zerowrapotel "bnema.dev/zerowrap/otel"
-	"github.com/spf13/viper"
 
 	"github.com/bnema/gordon/internal/adapters/out/accesslog"
 	"github.com/bnema/gordon/internal/adapters/out/telemetry"
@@ -121,6 +120,10 @@ func Run(ctx context.Context, configPath string) error {
 	originalCleanup := cleanupHandlers
 	cleanupHandlers = func() { stopWatcher(); originalCleanup() }
 
+	// No reload runs before runServers reports the servers ready.
+	held := &heldReloads{}
+	svc.reloadCoordinator.hold()
+
 	serve := func() error {
 		// Start event bus
 		if err := svc.eventBus.Start(); err != nil {
@@ -129,15 +132,16 @@ func Run(ctx context.Context, configPath string) error {
 		defer svc.eventBus.Stop()
 
 		// Start servers, wait for listeners to bind, then sync/auto-start containers.
-		return runServers(signalCtx, v, cfg, svc, svc.reloadCoordinator, reloadChan, cleanupHandlers, log)
+		ready := func() { held.release(reloadChan, svc.reloadCoordinator.release()) }
+		return runServers(signalCtx, cfg, svc, svc.reloadCoordinator, reloadChan, ready, cleanupHandlers, log)
 	}
 	abort := func() error {
 		cleanupHandlers()
-		return gracefulShutdown(nil, nil, nil, svc.containerSvc, svc.proxySvc, svc.pkiSvc, svc.publicTLSSvc, svc.trafficManager, svc.appMonitor, svc.appSvcImpl, svc.appState, log, drainTimeout(cfg))
+		return shutdownServices(svc, nil, nil, nil, log, drainTimeout(cfg))
 	}
 	start := bootSequence{
 		apps: svc.appDeploySvc, configSvc: svc.configSvc, coordinator: svc.reloadCoordinator,
-		reload: reloadChan, serve: serve, abort: abort,
+		held: held, reload: reloadChan, serve: serve, abort: abort,
 	}
 	return start.run(signalCtx, watchCtx)
 }
@@ -151,8 +155,10 @@ type bootSequence struct {
 	apps        bootPreparer
 	configSvc   configWatcher
 	coordinator loadedConfigApplier
-	// reload receives the reload requested by a config change made while the
-	// preparation ran.
+	// held keeps the reloads back during the startup; serve releases it once
+	// the servers are ready. Nil creates one.
+	held *heldReloads
+	// reload receives the reload requested by a config change made meanwhile.
 	reload chan<- os.Signal
 	serve  func() error
 	// abort tears the services down when nothing was served.
@@ -160,12 +166,16 @@ type bootSequence struct {
 }
 
 // run watches the config, replaces the app binds recorded before this start,
-// then serves. No reload runs before the preparation returned. A failed
+// then serves. No reload runs before the servers are ready. A failed
 // preparation does not stop the daemon: the preparer logs it, apps stay
 // unrouted, and the app monitor retries. When ctx ends during the preparation,
 // nothing is served.
 func (b bootSequence) run(ctx, watchCtx context.Context) error {
-	held := &heldReloads{next: b.coordinator, holding: true}
+	held := b.held
+	if held == nil {
+		held = &heldReloads{}
+	}
+	held.next, held.holding = b.coordinator, true
 	if err := setupConfigHotReload(watchCtx, b.configSvc, held); err != nil {
 		return err
 	}
@@ -173,13 +183,8 @@ func (b bootSequence) run(ctx, watchCtx context.Context) error {
 	if ctx.Err() != nil {
 		return b.abort()
 	}
-	if held.release() {
-		// Applied by the reload loop, once the servers it reconfigures run.
-		select {
-		case b.reload <- syscall.SIGUSR1:
-		default:
-		}
-	}
+	// A change still held when the startup ends or fails stays requested.
+	defer held.release(b.reload, false)
 	return b.serve()
 }
 
@@ -205,12 +210,20 @@ func (h *heldReloads) ApplyLoadedConfig(ctx context.Context) error {
 	return h.next.ApplyLoadedConfig(ctx)
 }
 
-// release lets later changes through and reports whether one was held.
-func (h *heldReloads) release() bool {
+// release lets later changes through. When one was held, or pending reports a
+// refused request, it queues one reload for the reload loop.
+func (h *heldReloads) release(reload chan<- os.Signal, pending bool) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.holding = false
-	return h.held
+	pending = pending || h.held
+	h.holding, h.held = false, false
+	h.mu.Unlock()
+	if !pending {
+		return
+	}
+	select {
+	case reload <- syscall.SIGUSR1:
+	default:
+	}
 }
 
 // initLogger initializes the zerowrap logger.
@@ -288,7 +301,7 @@ func initAccessLog(cfg Config, log zerowrap.Logger) (*accesslog.Writer, error) {
 // - SIGUSR1: arrives on reloadChan and reloads the config without restart
 // (SIGUSR2 manual route deploy was removed with the declarative-apps
 // cutover; app deploys are explicit via `gordon apps deploy`.)
-func runServers(ctx context.Context, v *viper.Viper, cfg Config, svc *services, reload reloadTrigger, reloadChan <-chan os.Signal, cleanupHandlers func(), log zerowrap.Logger) error {
+func runServers(ctx context.Context, cfg Config, svc *services, reload reloadTrigger, reloadChan <-chan os.Signal, ready, cleanupHandlers func(), log zerowrap.Logger) error {
 	accessWriter, closeAccessLog, err := openAccessLog(svc, cfg, log)
 	if err != nil {
 		return err
@@ -367,6 +380,9 @@ func runServers(ctx context.Context, v *viper.Viper, cfg Config, svc *services, 
 	// leaves healthy converged apps returning 404 until a later lifecycle
 	// operation happens to rebuild it.
 	reconcileAppsAtBoot(ctx, svc, log)
+	// Entrypoints, traffic graph and boot publication are in place: a reload
+	// can no longer run concurrently with them.
+	ready()
 	stopLogExport := startContainerLogExport(ctx, svc, log)
 	defer stopLogExport()
 
@@ -383,7 +399,7 @@ func runServers(ctx context.Context, v *viper.Viper, cfg Config, svc *services, 
 	// Seeding lists stored backups (S3 for volumes); never delay startup.
 	go seedBackupMetrics(ctx, svc, log)
 
-	schedulerCleanup, err := startOptionalSchedulers(ctx, cfg, svc, log, v)
+	schedulerCleanup, err := startOptionalSchedulers(ctx, cfg, svc, log)
 	if err != nil {
 		cleanupAfterLocalAdmin(registrySrv, internalRegistrySrv, proxySrv, tlsSrv)
 		return err
@@ -400,9 +416,8 @@ func runServers(ctx context.Context, v *viper.Viper, cfg Config, svc *services, 
 	// Stop app administration before tearing down traffic/runtime dependencies,
 	// so no new mutation can begin during shutdown.
 	localAdmin.Close()
-	stopAppRecovery(svc)
 	registrySrvs := []*http.Server{registrySrv, internalRegistrySrv}
-	return gracefulShutdown(registrySrvs, proxySrv, tlsSrv, svc.containerSvc, svc.proxySvc, svc.pkiSvc, svc.publicTLSSvc, svc.trafficManager, svc.appMonitor, svc.appSvcImpl, svc.appState, log, drainTimeout(cfg))
+	return shutdownServices(svc, registrySrvs, proxySrv, tlsSrv, log, drainTimeout(cfg))
 }
 
 // workloadLogExporter returns the OTLP workload log exporter, or nil

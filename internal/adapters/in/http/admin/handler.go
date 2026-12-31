@@ -30,9 +30,9 @@ const maxAdminRequestSize = 1 << 20 // 1MB
 const maxLogLines = 10000
 
 type reloadTrigger interface {
-	Trigger(ctx context.Context) error
-	// RestartRequired returns the changed config keys that need a restart.
-	RestartRequired() []string
+	// TriggerAndWait reloads the config and returns the changed keys that
+	// need a restart, once the reload covering the request ran.
+	TriggerAndWait(ctx context.Context) (restartRequired []string, err error)
 }
 
 // BuildInfo contains build metadata injected by the application.
@@ -689,14 +689,15 @@ func (h *Handler) handleReload(w http.ResponseWriter, r *http.Request) {
 	reloadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := h.reloadTrigger.Trigger(reloadCtx); err != nil {
+	restartRequired, err := h.reloadTrigger.TriggerAndWait(reloadCtx)
+	if err != nil {
 		log.Error().Err(err).Msg("failed to reload config")
 		h.sendError(w, http.StatusInternalServerError, "failed to reload config")
 		return
 	}
 
 	log.Info().Msg("config reloaded via admin API")
-	h.sendJSON(w, http.StatusOK, dto.ReloadResponse{Status: "reloaded", RestartRequired: h.reloadTrigger.RestartRequired()})
+	h.sendJSON(w, http.StatusOK, dto.ReloadResponse{Status: "reloaded", RestartRequired: restartRequired})
 }
 
 // handleConfig handles /admin/config endpoint.

@@ -312,8 +312,8 @@ func TestReload_UnchangedTildePathsNeedNoRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, v.ReadInConfig())
 
-	coordinator := &reloadCoordinator{v: v, log: zerowrap.Default()}
-	reloaded, err := coordinator.loadedConfig()
+	coordinator := &reloadCoordinator{log: zerowrap.Default()}
+	reloaded, err := coordinator.loadedConfig(v)
 	require.NoError(t, err)
 
 	assert.Empty(t, restartRequiredChanges(startup, reloaded))

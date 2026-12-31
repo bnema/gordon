@@ -66,6 +66,9 @@ type services struct {
 	logWriter         *logwriter.LogWriter
 	tokenStore        out.TokenStore
 	configSvc         *config.Service
+	// imagePruneKeepLast is images.prune.keep_last of the accepted config,
+	// read by every scheduled prune.
+	imagePruneKeepLast atomic.Int64
 	// installation holds the interfaces the current config owns, replaced on
 	// every reload.
 	installation          atomic.Pointer[domain.InstallationInterfaces]
@@ -208,8 +211,9 @@ func createServicesWithOptions(ctx context.Context, v *viper.Viper, cfg Config, 
 		return nil, err
 	}
 
-	runtime := &reloadRuntime{v: v, svc: si.svc, log: log}
-	si.svc.reloadCoordinator = newReloadCoordinator(v, si.svc.configSvc, si.svc.proxySvc, nil, si.svc.eventBus, si.svc.publicTLSSvc, runtime.Apply, log)
+	si.svc.imagePruneKeepLast.Store(int64(si.cfg.Images.Prune.KeepLast))
+	runtime := &reloadRuntime{svc: si.svc, log: log}
+	si.svc.reloadCoordinator = newReloadCoordinator(configFileReader(v), si.svc.configSvc, si.svc.proxySvc, nil, si.svc.eventBus, si.svc.publicTLSSvc, runtime.Apply, log)
 	si.svc.reloadCoordinator.SetHandoverConfig(si.cfg.Handover)
 	si.svc.reloadCoordinator.SetStartupConfig(si.cfg)
 
@@ -417,9 +421,7 @@ func containerResourceLimits(cfg Config) (deployment.ResourceLimits, error) {
 func (si *serviceInit) initRuntimeAndProxy() error {
 	var err error
 
-	if si.svc.containerSvc, err = createContainerService(si.ctx, si.v, si.cfg, si.svc, si.log); err != nil {
-		return err
-	}
+	si.svc.containerSvc = createContainerService(si.cfg, si.svc)
 
 	if si.svc.backupStorage, si.svc.backupSvc, err = createBackupService(si.cfg, si.svc, si.log); err != nil {
 		return err
@@ -651,7 +653,7 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	if cfg.Server.MaxProxyBodySize != "" {
 		parsedSize, err := bytesize.Parse(cfg.Server.MaxProxyBodySize)
 		if err != nil {
-			return nil, log.WrapErrWithFields(err, "invalid server.max_proxy_body_size configuration", map[string]any{"value": cfg.Server.MaxProxyBodySize})
+			return nil, fmt.Errorf("invalid server.max_proxy_body_size configuration: %w", err)
 		}
 		maxProxyBodySize = parsedSize
 	}
@@ -660,7 +662,7 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	if cfg.Server.MaxBlobChunkSize != "" {
 		parsedSize, err := bytesize.Parse(cfg.Server.MaxBlobChunkSize)
 		if err != nil {
-			return nil, log.WrapErrWithFields(err, "invalid server.max_blob_chunk_size configuration", map[string]any{"value": cfg.Server.MaxBlobChunkSize})
+			return nil, fmt.Errorf("invalid server.max_blob_chunk_size configuration: %w", err)
 		}
 		maxBlobChunkSize = parsedSize
 	}
@@ -669,7 +671,7 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	if cfg.Server.MaxBlobSize != "" {
 		parsedSize, err := bytesize.Parse(cfg.Server.MaxBlobSize)
 		if err != nil {
-			return nil, log.WrapErrWithFields(err, "invalid server.max_blob_size configuration", map[string]any{"value": cfg.Server.MaxBlobSize})
+			return nil, fmt.Errorf("invalid server.max_blob_size configuration: %w", err)
 		}
 		maxBlobSize = parsedSize
 	}
@@ -678,7 +680,7 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	if cfg.Server.MaxProxyResponseSize != "" {
 		parsedSize, err := bytesize.Parse(cfg.Server.MaxProxyResponseSize)
 		if err != nil {
-			return nil, log.WrapErrWithFields(err, "invalid server.max_proxy_response_size configuration", map[string]any{"value": cfg.Server.MaxProxyResponseSize})
+			return nil, fmt.Errorf("invalid server.max_proxy_response_size configuration: %w", err)
 		}
 		maxProxyResponseSize = parsedSize
 	}
@@ -792,19 +794,13 @@ func buildDNSConfig(cfg Config) (publictls.DNSConfig, error) {
 	return dnsCfg, nil
 }
 
-func buildContainerServiceConfig(_ context.Context, v *viper.Viper, _ Config, _ *services, _ zerowrap.Logger) (container.Config, error) {
-	return container.Config{
-		NetworkPrefix: v.GetString("network_isolation.network_prefix"),
-	}, nil
+func buildContainerServiceConfig(cfg Config) container.Config {
+	return container.Config{NetworkPrefix: cfg.NetworkIsolation.Prefix}
 }
 
 // createContainerService creates the container service with configuration.
-func createContainerService(ctx context.Context, v *viper.Viper, cfg Config, svc *services, log zerowrap.Logger) (*container.Service, error) {
-	containerConfig, err := buildContainerServiceConfig(ctx, v, cfg, svc, log)
-	if err != nil {
-		return nil, err
-	}
-	return container.NewService(svc.runtime, svc.eventBus, svc.logWriter, containerConfig), nil
+func createContainerService(cfg Config, svc *services) *container.Service {
+	return container.NewService(svc.runtime, svc.eventBus, svc.logWriter, buildContainerServiceConfig(cfg))
 }
 
 // registerEventHandlers registers event handlers. Push-triggered

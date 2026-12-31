@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,6 +20,8 @@ import (
 
 // Config holds the application configuration.
 type Config struct {
+	// candidate is set on a reloaded config until its values are published.
+	candidate *reloadCandidate
 	// Handover is parsed at startup for deployment and proxy wiring.
 	Handover         HandoverConfig          `mapstructure:"-"`
 	TrustedIssuers   []TrustedIssuerConfig   `mapstructure:"trusted_issuers"`
@@ -403,6 +406,25 @@ func resolveRegistryDomains(cfg Config) (string, []string) {
 	return registryDomain, append([]string{}, cfg.Server.LegacyRegistryDomains...)
 }
 
+// RedactParseError replaces a config parse error, whose text quotes the file and
+// so possibly a secret, by the file and the position of the fault. Any other
+// error is returned unchanged.
+func RedactParseError(err error, path string) error {
+	var parse viper.ConfigParseError
+	if !errors.As(err, &parse) {
+		return err
+	}
+	if path == "" {
+		path = "config file"
+	}
+	var at interface{ Position() (int, int) }
+	if errors.As(err, &at) {
+		line, column := at.Position()
+		return fmt.Errorf("%s: syntax error at line %d, column %d", path, line, column)
+	}
+	return fmt.Errorf("%s: syntax error", path)
+}
+
 // loadConfig loads configuration from file and sets defaults.
 func loadConfig(v *viper.Viper, configPath string) error {
 	v.SetDefault("server.registry_port", 5000)
@@ -527,7 +549,7 @@ func loadConfig(v *viper.Viper, configPath string) error {
 
 	if err := v.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
-			return fmt.Errorf("failed to read config file: %w", err)
+			return fmt.Errorf("failed to read config file: %w", RedactParseError(err, v.ConfigFileUsed()))
 		}
 	}
 

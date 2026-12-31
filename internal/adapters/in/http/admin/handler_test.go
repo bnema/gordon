@@ -31,10 +31,7 @@ type stubImageService struct {
 
 type noopReloadTrigger struct{}
 
-func (noopReloadTrigger) Trigger(context.Context) error { return nil }
-func (noopReloadTrigger) RestartRequired() []string     { return nil }
-
-func (r *reloadTriggerRecorder) RestartRequired() []string { return r.restartRequired }
+func (noopReloadTrigger) TriggerAndWait(context.Context) ([]string, error) { return nil, nil }
 
 type reloadTriggerRecorder struct {
 	restartRequired []string
@@ -44,11 +41,11 @@ type reloadTriggerRecorder struct {
 	hasDeadline     bool
 }
 
-func (r *reloadTriggerRecorder) Trigger(ctx context.Context) error {
+func (r *reloadTriggerRecorder) TriggerAndWait(ctx context.Context) ([]string, error) {
 	r.calls++
 	r.ctxErrAtCall = ctx.Err()
 	_, r.hasDeadline = ctx.Deadline()
-	return r.err
+	return r.restartRequired, r.err
 }
 
 func (s *stubImageService) ListImages(ctx context.Context) ([]domain.ImageInfo, error) {

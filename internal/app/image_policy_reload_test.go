@@ -88,7 +88,7 @@ func TestReload_ImagePolicyFollowsCIDomain(t *testing.T) {
 	digest := "@sha256:" + strings.Repeat("a", 64)
 	v, cfg := withCIDomain(t, "")
 	si := imagePolicyServices(t, v, cfg)
-	runtime := &reloadRuntime{v: v, svc: si.svc, log: zerowrap.Default()}
+	runtime := &reloadRuntime{svc: si.svc, log: zerowrap.Default()}
 	resolver := si.svc.newImageResolver("gordon.example.com")
 
 	require.ErrorIs(t, dryRunImage(t, si, "ci.example.com/web"+digest), domain.ErrAppImageNotAllowed, "no CI domain at startup")
@@ -130,9 +130,9 @@ func TestReload_ImagePolicyFollowsCIDomain(t *testing.T) {
 // policy does not validate fails and leaves the published policy, and the
 // set-image generation published with it, unchanged.
 func TestReload_InvalidImagePolicyKeepsPrevious(t *testing.T) {
-	v, cfg := withCIDomain(t, "ci.example.com")
+	_, cfg := withCIDomain(t, "ci.example.com")
 	svc := &services{}
-	runtime := &reloadRuntime{v: v, svc: svc, log: zerowrap.Default()}
+	runtime := &reloadRuntime{svc: svc, log: zerowrap.Default()}
 	require.NoError(t, runtime.Apply(t.Context(), cfg))
 	beforePolicy := svc.imagePolicy.Load()
 	beforeSetImage := svc.setImageSnapshot.Load()
@@ -150,10 +150,10 @@ func TestReload_InvalidImagePolicyKeepsPrevious(t *testing.T) {
 // TestImagePolicy_SnapshotIsImmutable proves the published policy shares no
 // slice with the config or with readers.
 func TestImagePolicy_SnapshotIsImmutable(t *testing.T) {
-	v, cfg := withCIDomain(t, "ci.example.com")
+	_, cfg := withCIDomain(t, "ci.example.com")
 	cfg.Images.AllowedRegistries = []string{"registry.example.com"}
 	svc := &services{}
-	require.NoError(t, (&reloadRuntime{v: v, svc: svc, log: zerowrap.Default()}).Apply(t.Context(), cfg))
+	require.NoError(t, (&reloadRuntime{svc: svc, log: zerowrap.Default()}).Apply(t.Context(), cfg))
 
 	cfg.Images.AllowedRegistries[0] = "changed.example.com"
 	read := svc.ImagePolicy()
@@ -172,10 +172,10 @@ func TestImagePolicy_SnapshotIsImmutable(t *testing.T) {
 // every reader to start, then for new reads after each reload, so reads are
 // guaranteed to overlap the reload sequence.
 func TestImagePolicy_ConcurrentReadsDuringReload(t *testing.T) {
-	v, first := withCIDomain(t, "ci.example.com")
+	_, first := withCIDomain(t, "ci.example.com")
 	_, second := withCIDomain(t, "ci2.example.com")
 	svc := &services{}
-	runtime := &reloadRuntime{v: v, svc: svc, log: zerowrap.Default()}
+	runtime := &reloadRuntime{svc: svc, log: zerowrap.Default()}
 	require.NoError(t, runtime.Apply(t.Context(), first))
 
 	const readerCount = 4

@@ -7,13 +7,12 @@ import (
 	"time"
 
 	"bnema.dev/zerowrap"
-	"github.com/spf13/viper"
 
 	"github.com/bnema/gordon/internal/domain"
 	cronSvc "github.com/bnema/gordon/internal/usecase/cron"
 )
 
-func startOptionalSchedulers(ctx context.Context, cfg Config, svc *services, log zerowrap.Logger, v *viper.Viper) (func(), error) {
+func startOptionalSchedulers(ctx context.Context, cfg Config, svc *services, log zerowrap.Logger) (func(), error) {
 	schedulers := make([]*cronSvc.Scheduler, 0, 3)
 	stopAll := func() {
 		for i := len(schedulers) - 1; i >= 0; i-- {
@@ -41,7 +40,7 @@ func startOptionalSchedulers(ctx context.Context, cfg Config, svc *services, log
 	}
 
 	imageScheduler, err := startImagePruneScheduler(ctx, cfg, svc, log, func() int {
-		return v.GetInt("images.prune.keep_last")
+		return int(svc.imagePruneKeepLast.Load())
 	})
 	if err != nil {
 		stopAll()

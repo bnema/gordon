@@ -26,7 +26,7 @@ func newReconcileTestCoordinator(t *testing.T, publicTLS publicTLSReconciler, pu
 		*published++
 		return nil
 	})
-	c := newReloadCoordinator(v, &reloadRecorder{}, &proxyRecorder{}, nil, publisher, publicTLS, nil, log)
+	c := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, publisher, publicTLS, nil, log)
 	c.debounce = 0
 	return c
 }

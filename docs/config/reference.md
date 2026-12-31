@@ -509,7 +509,8 @@ or fragment. Unknown issuer/policy keys, undeclared policy issuers, invalid
 app/service/repository names, wildcards (`*`), and duplicate
 `(issuer, subject, app, service)` grants are rejected. Duplicate issuer
 declarations are also rejected. `ci_domain` requires `auth.enabled` and must
-not equal `gordon_domain`, a legacy registry domain, or a served app host.
+not equal `gordon_domain`, `registry_domain` (whatever its port), a legacy
+registry domain, or a served app host.
 `ci_domain` must be a public DNS hostname, not an IP, URL, wildcard, or
 host with a port or trailing dot (matching route-domain validation).
 Surrounding whitespace and case are ignored in host comparisons; collision

@@ -59,8 +59,8 @@ func TestReloadRuntime_ManagementHostsIncludeCIDomain(t *testing.T) {
 	_, cfg := readSetImageConfig(t, setImageTOML)
 	publicTLS := inmocks.NewMockPublicTLSService(t)
 	publicTLS.EXPECT().SetAdditionalHosts(mock.Anything, []string{"gordon.example", "ci.example"}).Once()
-	v, svc := newTestServicesWithContainer(t, publicTLS)
-	require.NoError(t, (&reloadRuntime{v: v, svc: svc, log: zerowrap.Default()}).Apply(ctx, cfg))
+	_, svc := newTestServicesWithContainer(t, publicTLS)
+	require.NoError(t, (&reloadRuntime{svc: svc, log: zerowrap.Default()}).Apply(ctx, cfg))
 }
 
 func TestInstallationImagePolicy_AliasesCIDomain(t *testing.T) {
