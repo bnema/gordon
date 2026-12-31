@@ -2,10 +2,12 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/bnema/gordon/internal/boundaries/out"
+	"github.com/bnema/gordon/internal/domain"
 	"github.com/bnema/gordon/internal/usecase/apptraffic"
 )
 
@@ -123,7 +125,7 @@ func (p *appTrafficPublisher) WithdrawService(ctx context.Context, app, service 
 	defer p.release()
 	p.svc.appHolds.Drop(app, service)
 	if err := p.withdrawFromState(ctx, app, service); err != nil {
-		return err
+		return p.unrouteUnreadable(ctx, err)
 	}
 	return p.rebuildWithdrawn(ctx)
 }
@@ -136,10 +138,21 @@ func (p *appTrafficPublisher) HoldService(ctx context.Context, app, service stri
 	}
 	defer p.release()
 	if err := p.withdrawFromState(ctx, app, service); err != nil {
-		return err
+		return p.unrouteUnreadable(ctx, err)
 	}
 	p.svc.appHolds.Set(app, service, until)
 	return p.rebuildWithdrawn(ctx)
+}
+
+// unrouteUnreadable handles a withdrawal that could not be recorded. When the
+// app's state is unreadable its binds cannot be cleared, but the projection
+// leaves such an app out, so republishing still takes it out of the routes. The
+// error is returned in every case, so the caller keeps its inhibition.
+func (p *appTrafficPublisher) unrouteUnreadable(ctx context.Context, err error) error {
+	if !errors.Is(err, domain.ErrAppStateCorrupt) {
+		return err
+	}
+	return errors.Join(err, p.rebuildWithdrawn(ctx))
 }
 
 func (p *appTrafficPublisher) rebuildWithdrawn(ctx context.Context) error {

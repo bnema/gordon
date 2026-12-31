@@ -137,3 +137,57 @@ func TestReconcileRunning_UnpublishesOldPortOfAppWithUnreadableRecord(t *testing
 		})
 	}
 }
+
+// ACTIVE can become unreadable while the daemon runs. Its binds cannot be
+// cleared then, so the app must leave the live routes, and only that app.
+func TestAppTrafficPublisher_UnroutesAppWhoseActiveBecameUnreadable(t *testing.T) {
+	for name, withdraw := range map[string]func(context.Context, *appTrafficPublisher) error{
+		"withdraw": func(ctx context.Context, p *appTrafficPublisher) error {
+			return p.WithdrawService(ctx, "blog", "web")
+		},
+		"hold": func(ctx context.Context, p *appTrafficPublisher) error {
+			return p.HoldService(ctx, "blog", "web", time.Now().Add(time.Minute))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			state := outmocks.NewMockAppState(t)
+			svc, index := newPublisherServices(state)
+			healthy := domain.AppActive{App: "shop", Services: map[string]domain.AppEffectiveService{
+				"web": {Container: "c-2", BackendBinds: map[int]int{8080: 42001}, Spec: domain.AppService{
+					Name: "web", HTTP: []domain.AppHTTPInterface{{Host: "shop.example.com", Port: 8080}},
+				}},
+			}}
+			unreadable := false
+			state.EXPECT().ListApps(mock.Anything).Return([]string{"blog", "shop"}, nil)
+			state.EXPECT().LoadIntent(mock.Anything, mock.Anything).Return(domain.AppStopIntent{}, nil)
+			state.EXPECT().LoadActive(mock.Anything, "shop").Return(healthy, true, nil)
+			state.EXPECT().LoadActive(mock.Anything, "blog").RunAndReturn(func(context.Context, string) (domain.AppActive, bool, error) {
+				if unreadable {
+					return domain.AppActive{}, false, domain.ErrAppStateCorrupt
+				}
+				return servedActive("c-1", oldPort), true, nil
+			})
+			state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(domain.ErrAppStateCorrupt)
+			publisher := newReadyTrafficPublisher(svc, edgeConfig())
+			publisher.applyGraph = func(context.Context, Config, appHostRoutes) error { return nil }
+			require.NoError(t, publisher.RebuildTraffic(ctx))
+			require.Equal(t, oldPort, resolvedPort(index))
+			unreadable = true
+
+			err := withdraw(ctx, publisher)
+
+			require.ErrorIs(t, err, domain.ErrAppStateCorrupt)
+			assert.Zero(t, resolvedPort(index))
+			_, _, ok := index.LookupRoute("shop.example.com")
+			assert.True(t, ok, "the healthy app stays routed")
+			_, held := svc.appHolds.Until("blog", "web")
+			assert.False(t, held)
+
+			publisher.applyGraph = func(context.Context, Config, appHostRoutes) error { return assert.AnError }
+			err = withdraw(ctx, publisher)
+			require.ErrorIs(t, err, domain.ErrAppStateCorrupt)
+			assert.ErrorIs(t, err, assert.AnError)
+		})
+	}
+}
