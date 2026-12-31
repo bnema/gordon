@@ -186,7 +186,9 @@ func (s *Service) releaseStaleClaims(ctx context.Context, claims []domain.AppLis
 		if !conflicts || !s.claimIsStale(ctx, held) {
 			continue
 		}
-		if err := s.deps.State.ReleaseBackendBinds(ctx, held.App, held.ContainerID); err != nil {
+		// Only the claim just checked: the other app may have restarted the
+		// same container since, without this app holding its lock.
+		if err := s.deps.State.ReleaseBackendClaim(ctx, held); err != nil {
 			return released, fmt.Errorf("deployment: release outdated claim of %s/%s: %w", held.App, held.Service, err)
 		}
 		released = true
@@ -195,7 +197,8 @@ func (s *Service) releaseStaleClaims(ctx context.Context, claims []domain.AppLis
 }
 
 // claimIsStale reports whether the engine proves that the claiming container
-// no longer holds the port. An engine error proves nothing.
+// no longer holds the port. An engine error or an unknown state proves nothing.
+// A restarting container holds no port: the engine allocates again on start.
 func (s *Service) claimIsStale(ctx context.Context, held domain.AppListenerReservation) bool {
 	container, err := s.deps.Runtime.InspectContainer(ctx, held.ContainerID)
 	if errors.Is(err, domain.ErrContainerNotFound) {
@@ -205,9 +208,10 @@ func (s *Service) claimIsStale(ctx context.Context, held domain.AppListenerReser
 		return false
 	}
 	switch domain.ContainerStatus(container.Status) {
-	case domain.ContainerStatusExited, domain.ContainerStatusStopped, domain.ContainerStatusCreated:
+	case domain.ContainerStatusExited, domain.ContainerStatusStopped, domain.ContainerStatusCreated,
+		domain.ContainerStatusRestarting, domain.ContainerStatusDead, domain.ContainerStatusRemoving:
 		return true
-	case domain.ContainerStatusRunning:
+	case domain.ContainerStatusRunning, domain.ContainerStatusPaused:
 	default:
 		return false
 	}
