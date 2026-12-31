@@ -30,25 +30,16 @@ func AuthMiddleware(
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
 
-			// Check global rate limit
-			if globalLimiter != nil && !globalLimiter.Allow(ctx, "global") {
+			// The per-IP limit comes first: a client refused by its own
+			// limit must not spend the budget shared with other clients.
+			ipKey := "ip:" + middleware.GetClientIP(r, trustedNets)
+			if (ipLimiter != nil && !ipLimiter.Allow(ctx, ipKey)) ||
+				(globalLimiter != nil && !globalLimiter.Allow(ctx, "global")) {
 				setAdminJSONHeaders(w)
 				w.Header().Set("Retry-After", "1")
 				w.WriteHeader(http.StatusTooManyRequests)
 				_ = json.NewEncoder(w).Encode(dto.ErrorResponse{Error: "rate limit exceeded"})
 				return
-			}
-
-			// Check per-IP rate limit
-			if ipLimiter != nil {
-				ip := middleware.GetClientIP(r, trustedNets)
-				if !ipLimiter.Allow(ctx, "ip:"+ip) {
-					setAdminJSONHeaders(w)
-					w.Header().Set("Retry-After", "1")
-					w.WriteHeader(http.StatusTooManyRequests)
-					_ = json.NewEncoder(w).Encode(dto.ErrorResponse{Error: "rate limit exceeded"})
-					return
-				}
 			}
 
 			// Authentication is always required for admin APIs.

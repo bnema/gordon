@@ -33,11 +33,31 @@ func TestRateLimitMiddleware_Disabled(t *testing.T) {
 	}
 }
 
+// One client above its own limit must not exhaust the shared budget.
+func TestRateLimitMiddleware_OneClientCannotDrainGlobalBudget(t *testing.T) {
+	globalLimiter := ratelimit.NewMemoryStore(0.001, 10, testLogger())
+	ipLimiter := ratelimit.NewMemoryStore(0.001, 2, testLogger())
+	handler := RateLimitMiddleware(globalLimiter, ipLimiter, nil, testLogger())(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	send := func(ip string) int {
+		req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+		req.RemoteAddr = ip + ":1234"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for range 100 {
+		send("203.0.113.9")
+	}
+	assert.Equal(t, http.StatusOK, send("198.51.100.7"))
+}
+
 func TestRateLimitMiddleware_GlobalLimitHit(t *testing.T) {
 	globalLimiter := outmocks.NewMockRateLimiter(t)
 	ipLimiter := outmocks.NewMockRateLimiter(t)
 
-	// Global limiter returns false (rate limited)
+	// The client is within its own limit, the shared one is exhausted
+	ipLimiter.EXPECT().Allow(context.Background(), "ip:192.168.1.100").Return(true)
 	globalLimiter.EXPECT().Allow(context.Background(), "global").Return(false)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -61,8 +81,8 @@ func TestRateLimitMiddleware_PerIPLimitHit(t *testing.T) {
 	globalLimiter := outmocks.NewMockRateLimiter(t)
 	ipLimiter := outmocks.NewMockRateLimiter(t)
 
-	// Global limiter allows, IP limiter denies
-	globalLimiter.EXPECT().Allow(context.Background(), "global").Return(true)
+	// The IP limiter denies first: a refused client must not spend the
+	// global budget the other clients need (no global expectation).
 	ipLimiter.EXPECT().Allow(context.Background(), "ip:192.168.1.100").Return(false)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -161,6 +181,7 @@ func TestRateLimitMiddleware_ResponseFormat(t *testing.T) {
 	globalLimiter := outmocks.NewMockRateLimiter(t)
 	ipLimiter := outmocks.NewMockRateLimiter(t)
 
+	ipLimiter.EXPECT().Allow(context.Background(), "ip:192.168.1.100").Return(true)
 	globalLimiter.EXPECT().Allow(context.Background(), "global").Return(false)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

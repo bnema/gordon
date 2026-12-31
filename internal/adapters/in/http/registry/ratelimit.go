@@ -36,15 +36,10 @@ func RateLimitMiddleware(
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
 
-			// Check global rate limit
-			if !globalLimiter.Allow(ctx, "global") {
-				sendRateLimitError(w)
-				return
-			}
-
-			// Check per-IP rate limit
+			// The per-IP limit comes first: a client refused by its own
+			// limit must not spend the budget shared with other clients.
 			ip := middleware.GetClientIP(r, trustedNets)
-			if !ipLimiter.Allow(ctx, "ip:"+ip) {
+			if !ipLimiter.Allow(ctx, "ip:"+ip) || !globalLimiter.Allow(ctx, "global") {
 				sendRateLimitError(w)
 				return
 			}
