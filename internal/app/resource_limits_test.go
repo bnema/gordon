@@ -8,6 +8,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStrictContainerProfile(t *testing.T) {
+	for profile, want := range map[string]bool{"": false, "compat": false, "strict": true} {
+		cfg := Config{}
+		cfg.Containers.SecurityProfile = profile
+		got, err := strictContainerProfile(cfg)
+		require.NoError(t, err, profile)
+		assert.Equal(t, want, got, profile)
+	}
+	cfg := Config{}
+	cfg.Containers.SecurityProfile = "Strict "
+	_, err := strictContainerProfile(cfg)
+	require.ErrorContains(t, err, "containers.security_profile")
+}
+
 func TestContainerResourceLimitsCPUConversion(t *testing.T) {
 	for _, tc := range []struct {
 		cpus    float64

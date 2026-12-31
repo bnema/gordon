@@ -39,6 +39,9 @@ type Deps struct {
 	// Limits are the installation container resource limits applied on
 	// every create and recovery path. Zero means unlimited.
 	Limits ResourceLimits
+	// StrictProfile gives app containers a read-only root filesystem and only
+	// NET_BIND_SERVICE, besides administrative capability grants.
+	StrictProfile bool
 	// ImagePolicy returns the current policy restricting which registries
 	// and references may be resolved, pulled, or run. Reload publishes new
 	// policies through it; each preflight step reads it once. It is
@@ -868,6 +871,9 @@ func (s *Service) preflightServices(ctx context.Context, app string, rev domain.
 			sharedNetworks: domain.AppServiceSharedNetworks(rev.Spec, svc.Name),
 			revisionSpec:   &rev.Spec,
 		})
+	}
+	if err := s.preflightNetworks(ctx, ownership.ID, pinned); err != nil {
+		return nil, err
 	}
 	if err := s.recheckReservations(ctx, app, rev); err != nil {
 		return nil, err

@@ -46,6 +46,12 @@ var allowedAppCapabilities = []string{
 // (on top of cap_drop = ALL). Granted capabilities are added to it.
 var defaultAppCapAdd = []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "NET_BIND_SERVICE"}
 
+// StrictAppCapAdd returns the base capability add set of the strict
+// container profile.
+func StrictAppCapAdd() []string {
+	return []string{"NET_BIND_SERVICE"}
+}
+
 // DefaultAppCapAdd returns Gordon's base capability add set. The slice is a
 // copy.
 func DefaultAppCapAdd() []string {

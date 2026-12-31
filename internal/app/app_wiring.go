@@ -81,6 +81,10 @@ func (si *serviceInit) initApps() error {
 	if err != nil {
 		return err
 	}
+	strictProfile, err := strictContainerProfile(si.cfg)
+	if err != nil {
+		return err
+	}
 	secretFiles, guard, err := buildAppRuntimeSafety(si, dataDir)
 	if err != nil {
 		return si.log.WrapErr(err, "failed to prepare app runtime safety")
@@ -101,12 +105,13 @@ func (si *serviceInit) initApps() error {
 			Prefix:   si.cfg.NetworkIsolation.Prefix,
 			Internal: si.cfg.NetworkIsolation.Internal,
 		},
-		Limits:      limits,
-		ImagePolicy: si.svc.ImagePolicy,
-		Traffic:     si.svc.appTrafficPublisher,
-		SecretFiles: secretFiles,
-		Guard:       guard,
-		Manifests:   si.svc.manifestStorage,
+		Limits:        limits,
+		StrictProfile: strictProfile,
+		ImagePolicy:   si.svc.ImagePolicy,
+		Traffic:       si.svc.appTrafficPublisher,
+		SecretFiles:   secretFiles,
+		Guard:         guard,
+		Manifests:     si.svc.manifestStorage,
 	}, si.log).WithGCBarrier(si.svc.gcBarrier)
 	// createServices runs before any listener starts, so no deploy can
 	// race this sweep of secret files left by crashes or downgrades.

@@ -187,3 +187,53 @@ func TestCreateAndStart_DistinctAppsNeverShareNetwork(t *testing.T) {
 	}
 	assert.NotEqual(t, networks["blog"], networks["shop"])
 }
+
+// Engines cannot make an existing network internal. Reusing one would leave
+// the configured egress block without effect, so it is refused, before a
+// serving container is retired.
+func TestNetworks_RefuseReuseWithoutConfiguredEgressBlock(t *testing.T) {
+	private := &domain.NetworkInfo{Name: domain.AppPrivateNetworkName("gordon", "app-1"), Labels: domain.AppPrivateNetworkLabels("blog", "app-1")}
+	shared := &domain.NetworkInfo{Name: domain.AppSharedNetworkName("gordon", "database"), Labels: domain.AppSharedNetworkLabels("database")}
+	services := []pinnedService{{name: "web", sharedNetworks: []domain.AppSharedNetwork{{Network: "database", Services: []string{"web"}}}}}
+
+	for name, tc := range map[string]struct {
+		internal, privateInternal, sharedInternal, refused bool
+	}{
+		"private network allows egress": {internal: true, sharedInternal: true, refused: true},
+		"shared network allows egress":  {internal: true, privateInternal: true, refused: true},
+		"both internal":                 {internal: true, privateInternal: true, sharedInternal: true},
+		"policy off":                    {},
+		"policy off, internal networks": {privateInternal: true, sharedInternal: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			private.Internal, shared.Internal = tc.privateInternal, tc.sharedInternal
+			runtime := outmocks.NewMockContainerRuntime(t)
+			runtime.EXPECT().ListNetworks(mock.Anything).Return([]*domain.NetworkInfo{private, shared}, nil).Maybe()
+			svc := networkTestService(t, outmocks.NewMockAppState(t), runtime, NetworkConfig{Prefix: "gordon", Internal: tc.internal}, ResourceLimits{})
+			for step, err := range map[string]error{
+				"preflight": svc.preflightNetworks(t.Context(), "app-1", services),
+				"create":    svc.ensureAppNetworks(t.Context(), "blog", "app-1", svc.resolveAppNetworks("app-1", services[0].sharedNetworks)),
+			} {
+				if tc.refused {
+					require.ErrorIs(t, err, domain.ErrAppStateConflict, step)
+					assert.ErrorContains(t, err, "still allows external egress", step)
+					continue
+				}
+				require.NoError(t, err, step)
+			}
+		})
+	}
+}
+
+func TestCreateAndStart_StrictProfile(t *testing.T) {
+	state, runtime := outmocks.NewMockAppState(t), outmocks.NewMockContainerRuntime(t)
+	state.EXPECT().LoadOwnership(mock.Anything, "blog").Return(domain.AppOwnership{App: "blog", ID: "app-1"}, nil).Once()
+	runtime.EXPECT().ListNetworks(mock.Anything).Return(nil, nil).Once()
+	runtime.EXPECT().CreateNetwork(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	runtime.EXPECT().CreateContainer(mock.Anything, mock.MatchedBy(func(cfg *domain.ContainerConfig) bool {
+		return cfg.ReadOnlyRootFS && assert.ObjectsAreEqual([]string{"NET_BIND_SERVICE"}, cfg.CapAdd)
+	})).Return(nil, assert.AnError).Once()
+	svc := NewService(Deps{State: state, Runtime: runtime, Networks: NetworkConfig{Prefix: "gordon"}, StrictProfile: true}, zerowrap.Default())
+	_, err := svc.createAndStart(t.Context(), "blog", "rev-1", pinnedService{name: "web", spec: domain.AppService{Name: "web"}}, "op-1", nil)
+	require.ErrorIs(t, err, assert.AnError)
+}

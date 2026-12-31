@@ -76,3 +76,27 @@ func CPUsToNanoCPUs(cpus float64) (int64, error) {
 	}
 	return int64(rounded), nil
 }
+
+// AppContainerPolicy is the installation-dependent part of a container's
+// configuration: resolved limits (zero means none) and the hardening profile.
+type AppContainerPolicy struct {
+	Memory     int64 `json:"memory,omitempty"`
+	MemorySwap int64 `json:"memory_swap,omitempty"`
+	NanoCPUs   int64 `json:"nano_cpus,omitempty"`
+	PidsLimit  int64 `json:"pids_limit,omitempty"`
+	Strict     bool  `json:"strict,omitempty"`
+}
+
+// cpuQuotaUnit is the resolution engines keep: 1 microsecond per 100 ms period.
+const cpuQuotaUnit = 10_000
+
+// HeldBy reports whether an inspected container has every restriction of the
+// policy. Limits the policy does not set are not compared: engines fill in
+// their own defaults.
+func (p AppContainerPolicy) HeldBy(c Container) bool {
+	return (p.Memory == 0 || c.MemoryLimit == p.Memory) &&
+		(p.MemorySwap == 0 || c.MemorySwap == p.MemorySwap) &&
+		(p.NanoCPUs == 0 || c.NanoCPUs/cpuQuotaUnit == p.NanoCPUs/cpuQuotaUnit) &&
+		(p.PidsLimit == 0 || c.PidsLimit == p.PidsLimit) &&
+		(!p.Strict || c.ReadOnlyRootFS)
+}

@@ -160,3 +160,24 @@ func TestStopService_WithdrawFailureBlocksStop(t *testing.T) {
 	assert.Equal(t, domain.AppStepFailed, step.State)
 	runtime.AssertNotCalled(t, "StopContainer", mock.Anything, mock.Anything, mock.Anything)
 }
+
+// No part of a secret may survive, whatever the overlap, order or line breaks.
+func TestRedactValues_CoversOverlapsAndLineBreaks(t *testing.T) {
+	const dsn = "postgres://blogapp:pw@db/blog"
+	for _, values := range [][]string{{"blogapp", dsn}, {dsn, "blogapp"}} {
+		assert.Equal(t, "cannot connect: [redacted]!", redactValues("cannot connect: "+dsn+"!", values))
+	}
+	assert.Equal(t, "x[redacted]y", redactValues("xabcdey", []string{"abcd", "cde"}), "partial overlap")
+	assert.Equal(t, "[redacted] [redacted]", redactValues("aaa aa", []string{"aa"}))
+	assert.Equal(t, "plain", redactValues("plain", []string{"other"}))
+}
+
+func TestRedactDiagnostics_MatchesMultilineValuesPerLine(t *testing.T) {
+	state, secrets := outmocks.NewMockAppState(t), outmocks.NewMockSecretProvider(t)
+	state.EXPECT().LoadOwnership(mock.Anything, "blog").Return(domain.AppOwnership{App: "blog", ID: "app-1"}, nil).Once()
+	secrets.EXPECT().GetSecret(mock.Anything, mock.Anything).Return("KEY-LINE-1\r\nKEY-LINE-2\n", nil).Once()
+	svc := NewService(Deps{State: state, Secrets: secrets}, zerowrap.Default())
+	p := pinnedService{name: "web", spec: domain.AppService{Name: "web", Secrets: map[string]string{"KEY": "key"}}}
+	assert.Equal(t, []string{"a [redacted]", "[redacted] b"},
+		svc.redactDiagnostics(t.Context(), "blog", p, []string{"a KEY-LINE-1", "KEY-LINE-2 b"}))
+}

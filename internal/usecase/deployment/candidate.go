@@ -32,6 +32,37 @@ type startedCandidate struct {
 // the unpublished journaled candidate.
 type preparedCandidate struct{ Container *domain.Container }
 
+// createServiceVolumes reserves and creates the volumes of a service. It
+// returns the writable and read-only mounts, keyed by container path.
+func (s *Service) createServiceVolumes(ctx context.Context, app, appID, revision string, p pinnedService) (map[string]string, map[string]string, error) {
+	volumes := map[string]string{}
+	readOnlyVolumes := map[string]string{}
+	for _, vol := range p.spec.Volumes {
+		runtimeName := domain.RuntimeVolumeName(app, p.spec.Name, vol.Name)
+		// Durable ownership is reserved BEFORE the runtime volume
+		// exists: a crash in between leaves a protected record, never
+		// an unowned volume that prune could later adopt. The
+		// incarnation ID is already validated above, so the labels
+		// carry the same ID without another ownership load.
+		if err := s.reserveVolumeOwnership(ctx, app, appID, p.spec.Name, vol.Name, runtimeName); err != nil {
+			return nil, nil, err
+		}
+		if err := s.deps.Runtime.CreateVolume(ctx, runtimeName, volumeProvenanceLabels(app, appID, p.spec.Name, revision)); err != nil {
+			// CreateVolume is idempotent at the adapter; existence was
+			// checked at preflight, so only real backend errors fail here.
+			return nil, nil, fmt.Errorf("deployment: create volume %q: %w", vol.Name, err)
+		}
+		// A declared read-only mount must reach the runtime as read-only:
+		// a writable mount would let the service modify protected data.
+		if vol.ReadOnly {
+			readOnlyVolumes[vol.Path] = runtimeName
+			continue
+		}
+		volumes[vol.Path] = runtimeName
+	}
+	return volumes, readOnlyVolumes, nil
+}
+
 // prepareCandidate creates, journals and connects a candidate without starting
 // it. No restart policy may be applied until its first explicit start.
 func (s *Service) prepareCandidate(ctx context.Context, app, revision string, p pinnedService, opID string, journal candidateJournal) (preparedCandidate, error) {
@@ -68,30 +99,9 @@ func (s *Service) prepareCandidate(ctx context.Context, app, revision string, p 
 	if err := s.ensureAppNetworks(ctx, app, appID, nets); err != nil {
 		return preparedCandidate{}, err
 	}
-	volumes := map[string]string{}
-	readOnlyVolumes := map[string]string{}
-	for _, vol := range p.spec.Volumes {
-		runtimeName := domain.RuntimeVolumeName(app, p.spec.Name, vol.Name)
-		// Durable ownership is reserved BEFORE the runtime volume
-		// exists: a crash in between leaves a protected record, never
-		// an unowned volume that prune could later adopt. The
-		// incarnation ID is already validated above, so the labels
-		// carry the same ID without another ownership load.
-		if err := s.reserveVolumeOwnership(ctx, app, appID, p.spec.Name, vol.Name, runtimeName); err != nil {
-			return preparedCandidate{}, err
-		}
-		if err := s.deps.Runtime.CreateVolume(ctx, runtimeName, volumeProvenanceLabels(app, appID, p.spec.Name, revision)); err != nil {
-			// CreateVolume is idempotent at the adapter; existence was
-			// checked at preflight, so only real backend errors fail here.
-			return preparedCandidate{}, fmt.Errorf("deployment: create volume %q: %w", vol.Name, err)
-		}
-		// A declared read-only mount must reach the runtime as read-only:
-		// a writable mount would let the service modify protected data.
-		if vol.ReadOnly {
-			readOnlyVolumes[vol.Path] = runtimeName
-			continue
-		}
-		volumes[vol.Path] = runtimeName
+	volumes, readOnlyVolumes, err := s.createServiceVolumes(ctx, app, appID, revision, p)
+	if err != nil {
+		return preparedCandidate{}, err
 	}
 	dns, err := p.spec.DNSAddrs()
 	if err != nil {
@@ -120,6 +130,10 @@ func (s *Service) prepareCandidate(ctx context.Context, app, revision string, p 
 		MemorySwap:        resources.MemorySwap,
 		NanoCPUs:          resources.NanoCPUs,
 		PidsLimit:         s.deps.Limits.PidsLimit,
+	}
+	if s.deps.StrictProfile {
+		config.ReadOnlyRootFS = true
+		config.CapAdd = domain.StrictAppCapAdd()
 	}
 	created, err := s.createWithSecretFiles(ctx, app, p.name, config, files)
 	if err != nil {

@@ -63,19 +63,39 @@ func (l ResourceLimits) ValidateResourceSpec(spec domain.AppSpec) error {
 	return nil
 }
 
-func (s *Service) effectiveResourcesChanged(spec domain.AppService, previous *domain.AppResources) bool {
-	// Older ACTIVE records did not record effective resources. Their running
-	// containers already inherited installation limits; absence is unknown,
-	// not evidence that the container is unlimited.
-	if previous == nil && spec.Resources == (domain.AppResources{}) {
+// containerPolicy returns the installation settings a container of spec would
+// be created with now.
+func (s *Service) containerPolicy(spec domain.AppService) (domain.AppContainerPolicy, error) {
+	resources, err := s.deps.Limits.resolveServiceResources(spec)
+	if err != nil {
+		return domain.AppContainerPolicy{}, err
+	}
+	return domain.AppContainerPolicy{
+		Memory: resources.Memory, MemorySwap: resources.MemorySwap, NanoCPUs: resources.NanoCPUs,
+		PidsLimit: s.deps.Limits.PidsLimit, Strict: s.deps.StrictProfile,
+	}, nil
+}
+
+// containerPolicyChanged reports whether the recorded policy of a container
+// differs from the current one. Records written before policies were stored
+// are unknown: heldBy then checks the container itself.
+func (s *Service) containerPolicyChanged(spec domain.AppService, eff domain.AppEffectiveService) bool {
+	policy, err := s.containerPolicy(spec)
+	if err != nil {
+		return true
+	}
+	if eff.Policy != nil {
+		return *eff.Policy != policy
+	}
+	if eff.Resources == nil && spec.Resources == (domain.AppResources{}) {
 		return false
 	}
-	resources, err := s.deps.Limits.ResolveServiceResources(spec)
-	var old domain.AppResources
-	if previous != nil {
-		old = *previous
+	var recorded domain.AppResources
+	if eff.Resources != nil {
+		recorded = *eff.Resources
 	}
-	return err != nil || resources != old
+	resources, err := s.deps.Limits.ResolveServiceResources(spec)
+	return err != nil || resources != recorded
 }
 
 // preflightServicePolicies keeps all installation grants and ceilings ahead of mutation.

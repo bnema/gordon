@@ -101,11 +101,55 @@ func (s *Service) ensureNetwork(ctx context.Context, byName map[string]*domain.N
 		if !domain.NetworkOwnedBy(existing.Labels, labels) {
 			return fmt.Errorf("deployment: network %q exists without Gordon ownership: %w", name, domain.ErrAppStateConflict)
 		}
-		return nil
+		return s.checkNetworkInternal(existing)
 	}
 	config := domain.NetworkConfig{Driver: "bridge", Internal: s.deps.Networks.Internal, Labels: labels}
 	if err := s.deps.Runtime.CreateNetwork(ctx, name, config); err != nil {
 		return fmt.Errorf("deployment: create network %q: %w", name, err)
+	}
+	return nil
+}
+
+// checkNetworkInternal refuses a network that allows the external egress the
+// installation policy blocks. Engines cannot change this on an existing
+// network, and joining it silently would leave the policy without effect.
+func (s *Service) checkNetworkInternal(network *domain.NetworkInfo) error {
+	if !s.deps.Networks.Internal || network.Internal {
+		return nil
+	}
+	return fmt.Errorf("deployment: network %q was created before network_isolation.internal was enabled and still allows external egress; "+
+		"stop every app attached to it, remove the network, then start them again: %w", network.Name, domain.ErrAppStateConflict)
+}
+
+// preflightNetworks applies checkNetworkInternal to the networks the services
+// would join, before any serving container is touched.
+func (s *Service) preflightNetworks(ctx context.Context, appID string, services []pinnedService) error {
+	if !s.deps.Networks.Internal {
+		return nil
+	}
+	names := map[string]struct{}{}
+	for _, p := range services {
+		nets := s.resolveAppNetworks(appID, p.sharedNetworks)
+		if appID != "" {
+			names[nets.private] = struct{}{}
+		}
+		for _, shared := range nets.shared {
+			names[shared.runtime] = struct{}{}
+		}
+	}
+	observed, err := s.deps.Runtime.ListNetworks(ctx)
+	if err != nil {
+		return fmt.Errorf("deployment: list networks: %w", err)
+	}
+	for _, network := range observed {
+		if network == nil {
+			continue
+		}
+		if _, joined := names[network.Name]; joined {
+			if err := s.checkNetworkInternal(network); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

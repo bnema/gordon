@@ -373,6 +373,18 @@ func (si *serviceInit) initRuntimeProxyAndTraffic() error {
 	return nil
 }
 
+// strictContainerProfile parses containers.security_profile.
+func strictContainerProfile(cfg Config) (bool, error) {
+	switch cfg.Containers.SecurityProfile {
+	case "", "compat":
+		return false, nil
+	case "strict":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid containers.security_profile %q: use compat or strict", cfg.Containers.SecurityProfile)
+	}
+}
+
 func containerResourceLimits(cfg Config) (deployment.ResourceLimits, error) {
 	limits := deployment.ResourceLimits{PidsLimit: cfg.Containers.PidsLimit}
 	if cfg.Containers.MemoryLimit != "" {

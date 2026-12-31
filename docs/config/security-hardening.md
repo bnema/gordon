@@ -203,6 +203,8 @@ enabled = true
 internal = true
 ```
 
+Networks that already exist keep their egress. See [Network Isolation](./network-isolation.md#enabling-internal-networks) before enabling this on an installation with running apps.
+
 `internal = false` remains the compatibility default because some applications need direct egress during startup.
 
 Every app container joins an incarnation-owned private network derived from the app's internal UUID; shared memberships come only from explicit `[[network.shared]]` declarations, and memory/CPU/PID limits apply on every create and recovery path.
@@ -238,7 +240,9 @@ security_profile = "compat" # or "strict"
 - `compat` preserves broad image compatibility while retaining `no-new-privileges` and default capability restrictions.
 - `strict` enables a read-only root filesystem, drops all capabilities, and only adds `NET_BIND_SERVICE`.
 
-Use `strict` for images designed to write only to mounted volumes and run without extra Linux capabilities.
+Use `strict` for images designed to write only to mounted volumes and run without extra Linux capabilities. [Administrative capability grants](./apps.md) are added on top. Any other value stops Gordon at startup.
+
+Profile and installation limit changes need a restart of Gordon and apply to each app on its next `gordon apps deploy`, which replaces containers created with other settings. An in-place restart keeps the existing container.
 
 ## Runtime guard
 

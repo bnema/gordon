@@ -31,6 +31,12 @@ type Container struct {
 	// by the engine (names may carry a CAP_ prefix). Nil when the engine
 	// reports none. Reuse paths compare it with the current authorization.
 	CapAdd []string
+	// Configured resource limits and root filesystem mode, zero when unset.
+	MemoryLimit    int64
+	MemorySwap     int64
+	NanoCPUs       int64
+	PidsLimit      int64
+	ReadOnlyRootFS bool
 }
 
 // ContainerVolumeMount describes a mounted volume-like resource on a container.
@@ -49,6 +55,8 @@ type NetworkInfo struct {
 	Driver     string
 	Containers []string
 	Labels     map[string]string
+	// Internal reports that the network blocks external egress.
+	Internal bool
 }
 
 // NetworkConfig holds options for creating a container network.

@@ -817,7 +817,7 @@ func (r *Runtime) InspectContainer(ctx context.Context, containerID string) (*do
 		capAdd = append([]string(nil), resp.HostConfig.CapAdd...)
 	}
 
-	return &domain.Container{
+	inspected := &domain.Container{
 		ID:           resp.ID,
 		Image:        resp.Config.Image,
 		ImageID:      resp.Image,
@@ -831,7 +831,15 @@ func (r *Runtime) InspectContainer(ctx context.Context, containerID string) (*do
 		StartedAt:    startedAt,
 		Env:          resp.Config.Env,
 		CapAdd:       capAdd,
-	}, nil
+	}
+	if host := resp.HostConfig; host != nil {
+		inspected.MemoryLimit, inspected.MemorySwap = host.Memory, host.MemorySwap
+		inspected.NanoCPUs, inspected.ReadOnlyRootFS = host.NanoCPUs, host.ReadonlyRootfs
+		if host.PidsLimit != nil {
+			inspected.PidsLimit = *host.PidsLimit
+		}
+	}
+	return inspected, nil
 }
 
 // GetContainerLogsSince gets container logs emitted at or after since.
@@ -2142,6 +2150,7 @@ func (r *Runtime) ListNetworks(ctx context.Context) ([]*domain.NetworkInfo, erro
 			Driver:     net.Driver,
 			Containers: containers,
 			Labels:     net.Labels,
+			Internal:   networkInspect.Network.Internal,
 		})
 	}
 
