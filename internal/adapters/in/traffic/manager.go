@@ -132,34 +132,22 @@ func (m *Manager) Apply(ctx context.Context, graph *domain.TrafficGraph) error {
 	oldListeners, oldUDPListeners := m.listeners, m.udpListeners
 	m.commitGraph(&nextGraph, newListeners, newUDPListeners, createdListeners, createdUDPListeners, tcpUpdates, udpUpdates)
 	m.bindMu.Unlock()
+	// Registered before mu is released: a Shutdown from here on waits for them.
+	removedTCP, removedUDP := m.markRetiring(oldListeners, oldUDPListeners)
 	m.mu.Unlock()
 
 	tcpDrainTimeout := effectiveTCPOptions(snapshotTCPOptions(&nextGraph)).DrainTimeout
-	stoppedTCP := 0
-	for _, runtime := range oldListeners {
-		if tcpRuntimeRetained(newListeners, runtime) {
-			continue
-		}
-		stoppedTCP++
+	for _, runtime := range removedTCP {
 		_ = runtime.listener.Close()
 		m.retire(ctx, runtime, tcpDrainTimeout)
 	}
 	udpDrainTimeout := effectiveUDPOptions(snapshotUDPOptions(&nextGraph)).DrainTimeout
-	stoppedUDP := 0
-	for _, runtime := range oldUDPListeners {
-		if udpRuntimeRetained(newUDPListeners, runtime) {
-			if backend, ok := runtime.resolveUDPBackend(); ok {
-				runtime.drainSessionsNotMatchingAfter(backend, udpDrainTimeout)
-			} else {
-				runtime.drainSessionsAfter(udpDrainTimeout)
-			}
-			continue
-		}
-		stoppedUDP++
+	drainRetainedUDPSessions(oldUDPListeners, newUDPListeners, udpDrainTimeout)
+	for _, runtime := range removedUDP {
 		_ = runtime.packetConn.Close()
 		m.retire(ctx, runtime, udpDrainTimeout)
 	}
-	logAppliedTrafficGraph(ctx, newListeners, newUDPListeners, createdListeners, createdUDPListeners, stoppedTCP, stoppedUDP)
+	logAppliedTrafficGraph(ctx, newListeners, newUDPListeners, createdListeners, createdUDPListeners, len(removedTCP), len(removedUDP))
 	return nil
 }
 
@@ -167,12 +155,45 @@ type stoppableRuntime interface {
 	stop(ctx context.Context, drainTimeout time.Duration)
 }
 
+// markRetiring records the entrypoints the committed graph no longer has and
+// returns them. The caller holds mu and must retire each of them.
+func (m *Manager) markRetiring(oldListeners map[string]*entryPointRuntime, oldUDPListeners map[string]*udpEntryPointRuntime) ([]*entryPointRuntime, []*udpEntryPointRuntime) {
+	var removed []*entryPointRuntime
+	for _, runtime := range oldListeners {
+		if !tcpRuntimeRetained(m.listeners, runtime) {
+			removed = append(removed, runtime)
+			m.retiring[runtime] = struct{}{}
+		}
+	}
+	var removedUDP []*udpEntryPointRuntime
+	for _, runtime := range oldUDPListeners {
+		if !udpRuntimeRetained(m.udpListeners, runtime) {
+			removedUDP = append(removedUDP, runtime)
+			m.retiring[runtime] = struct{}{}
+		}
+	}
+	return removed, removedUDP
+}
+
+// drainRetainedUDPSessions ends the sessions that no longer match the backend
+// of an entrypoint that stayed.
+func drainRetainedUDPSessions(oldListeners, newListeners map[string]*udpEntryPointRuntime, drainTimeout time.Duration) {
+	for _, runtime := range oldListeners {
+		if !udpRuntimeRetained(newListeners, runtime) {
+			continue
+		}
+		if backend, ok := runtime.resolveUDPBackend(); ok {
+			runtime.drainSessionsNotMatchingAfter(backend, drainTimeout)
+		} else {
+			runtime.drainSessionsAfter(drainTimeout)
+		}
+	}
+}
+
 // retire drains a removed entrypoint in the background: its clients must not
-// delay the reload that removed it. The caller has closed its socket.
+// delay the reload that removed it. The caller has closed its socket and
+// marked it as retiring.
 func (m *Manager) retire(ctx context.Context, runtime stoppableRuntime, drainTimeout time.Duration) {
-	m.mu.Lock()
-	m.retiring[runtime] = struct{}{}
-	m.mu.Unlock()
 	go func() {
 		runtime.stop(context.WithoutCancel(ctx), drainTimeout)
 		m.mu.Lock()

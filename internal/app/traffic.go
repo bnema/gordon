@@ -42,6 +42,7 @@ func applyTrafficRuntimeConfig(ctx context.Context, manager *trafficadapter.Mana
 		ExternalRoutes:  configSvc.GetExternalRoutes(),
 		NetworkServices: cfg.NetworkServices,
 		Services:        standaloneServices,
+		ManagementHosts: []string{cfg.Server.GordonDomain, cfg.Server.CIDomain},
 	})
 	if err != nil {
 		return fmt.Errorf("build traffic graph: %w", err)

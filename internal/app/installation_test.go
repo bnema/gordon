@@ -15,6 +15,7 @@ import (
 	inmocks "github.com/bnema/gordon/internal/boundaries/in/mocks"
 	outmocks "github.com/bnema/gordon/internal/boundaries/out/mocks"
 	"github.com/bnema/gordon/internal/domain"
+	proxyusecase "github.com/bnema/gordon/internal/usecase/proxy"
 	"github.com/bnema/gordon/internal/usecase/traffic"
 )
 
@@ -115,4 +116,32 @@ func TestSecondaryEntryPointServesNoHost(t *testing.T) {
 	rec := httptest.NewRecorder()
 	entryPointHandler(cfg, "public", handler).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://gordon.example.com/", nil))
 	require.Equal(t, http.StatusAccepted, rec.Code, "a single entrypoint serves every host whatever its name")
+}
+
+// An entrypoint that serves no host still answers what comes before the proxy.
+func TestSecondaryEntryPointKeepsChallengeOnboardingAndRedirect(t *testing.T) {
+	cfg := newOnboardingConfig()
+	cfg.EntryPoints["public"] = traffic.EntryPointConfig{Address: ":80", Protocol: domain.EntryPointProtocolSmartTCP}
+	serve := func(svc *services, path string) *httptest.ResponseRecorder {
+		_, httpOut, _ := createHTTPHandlers(svc, cfg, zerowrap.Default(), nil)
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr, req.Host = directAddr, "app.example.com"
+		rec := httptest.NewRecorder()
+		entryPointHandler(cfg, "public", httpOut).ServeHTTP(rec, req)
+		return rec
+	}
+
+	publicTLS := inmocks.NewMockPublicTLSService(t)
+	publicTLS.EXPECT().GetHTTP01Challenge(mock.Anything, "token").Return("key-auth", true)
+	rec := serve(&services{publicTLSSvc: publicTLS}, "/.well-known/acme-challenge/token")
+	require.Equal(t, "key-auth", rec.Body.String())
+
+	rec = serve(&services{caAdapter: newTestCA(t)}, "/.well-known/gordon/ca.crt")
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), "BEGIN CERTIFICATE")
+
+	configSvc := inmocks.NewMockConfigService(t)
+	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{"app.example.com": "upstream.example.net:80"})
+	rec = serve(&services{proxySvc: proxyusecase.NewService(configSvc, proxyusecase.Config{})}, "/page")
+	require.Equal(t, http.StatusPermanentRedirect, rec.Code)
 }

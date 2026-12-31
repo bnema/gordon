@@ -208,7 +208,7 @@ func (r *entryPointRuntime) replaceSmartTCPTLSServer(entryPoint domain.EntryPoin
 			trafficWarn(r.ctx).Err(err).Str("entrypoint", entryPoint.Name).Msg("smart tcp https server stopped with error")
 		}
 	}()
-	r.retireHTTPServer(oldListener, oldServer, oldDone, "smart_tcp HTTP")
+	r.retireHTTPServer(oldListener, oldServer, oldDone, "smart_tcp HTTPS")
 }
 
 func (r *entryPointRuntime) stopSmartTCPHTTPServer(ctx context.Context, drainTimeout time.Duration) {
