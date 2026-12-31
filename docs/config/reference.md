@@ -19,7 +19,7 @@ data_dir = "~/.gordon"                       # Data directory (varies by install
 max_blob_chunk_size = "95MB"                 # Max size per registry blob upload chunk
 max_blob_size = "1GB"                        # Max cumulative size per registry blob/layer upload
 registry_allowed_ips = []                    # IPs or CIDR ranges allowed to access the registry (empty = allow all)
-proxy_allowed_ips = []                       # IPs or CIDR ranges allowed to reach HTTP proxy paths (empty = allow all, e.g. Cloudflare IPs)
+proxy_allowed_ips = []                       # IPs or CIDR ranges allowed over cleartext HTTP (empty = allow all); HTTPS is not covered
 registry_listen_address = ""                 # Bind address for registry (empty = all interfaces, "127.0.0.1" = loopback only)
 
 [server.http]                                # Registry HTTP server timeouts (Go durations)
@@ -279,7 +279,7 @@ keep_last = 3                                # Keep N newest tags per repository
 | `server.max_blob_chunk_size` | `"95MB"` | Max size per registry blob upload chunk |
 | `server.max_blob_size` | `"1GB"` | Max cumulative size per registry blob/layer upload |
 | `server.registry_allowed_ips` | `[]` | IPs or CIDR ranges allowed to access the registry (empty = allow all) |
-| `server.proxy_allowed_ips` | `[]` | IPs or CIDR ranges allowed to reach the proxy (empty = allow all) |
+| `server.proxy_allowed_ips` | `[]` | IPs or CIDR ranges allowed to reach apps over cleartext HTTP (empty = allow all). Does not cover HTTPS |
 | `server.registry_listen_address` | `""` | Bind address for registry (empty = all interfaces) |
 | `server.http.read_header_timeout` | `"10s"` | Registry servers: max time to read request headers (env `GORDON_SERVER_HTTP_READ_HEADER_TIMEOUT`) |
 | `server.http.read_timeout` | `"5m"` | Registry servers: max time to read a whole request (env `GORDON_SERVER_HTTP_READ_TIMEOUT`) |

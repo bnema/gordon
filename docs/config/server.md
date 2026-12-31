@@ -39,7 +39,7 @@ protocol = "smart_tcp"
 | `max_blob_chunk_size` | string | `"95MB"` | Maximum request body size for a single registry blob upload chunk |
 | `max_blob_size` | string | `"1GB"` | Maximum cumulative size for one registry blob/layer upload |
 | `registry_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to access the registry (empty = allow all) |
-| `proxy_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to reach HTTP proxy paths (empty = allow all) |
+| `proxy_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to reach apps over cleartext HTTP (empty = allow all). Does not cover HTTPS |
 | `registry_listen_address` | string | `""` | Bind address for registry (empty = all interfaces) |
 
 Public application traffic is configured under `[entrypoints]`. The standard edge listener is a `smart_tcp` socket:
@@ -379,7 +379,9 @@ GORDON_SERVER_REGISTRY_ALLOWED_IPS=100.64.0.0/10
 
 ## Proxy Origin IP Allowlist
 
-The `proxy_allowed_ips` setting restricts which IPs can reach the proxy server. This prevents direct-to-origin attacks that bypass CDN protections (e.g. Cloudflare WAF, DDoS mitigation). When set, only connections from listed CIDRs (plus localhost) are accepted.
+The `proxy_allowed_ips` setting lists the reverse proxies whose cleartext HTTP requests reach your apps. Other clients are redirected to HTTPS or see only the CA onboarding pages. Localhost is always allowed.
+
+> **This setting does not cover HTTPS.** A client outside the list still reaches your apps over HTTPS on the same entrypoint, without passing through your CDN. To accept only CDN traffic, restrict the port in your firewall, or set `trusted_cidrs` on the entrypoint. `trusted_cidrs` covers every protocol, including direct registry, admin, and CI access.
 
 ```toml
 [server]
