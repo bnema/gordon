@@ -120,13 +120,12 @@ type AppState interface {
 	// SaveOwnership persists the ownership record.
 	SaveOwnership(ctx context.Context, ownership domain.AppOwnership) error
 
-	// AcceptApply durably accepts one apply intent: it stages the full
-	// candidate, commits it (the single atomic commit point), and
-	// materializes the revision, desired pointer, and reservation
-	// checkpoint. Each step is its own transaction, so a crash after the
-	// commit is finished by Recover and a staged orphan is swept by GC.
-	// A garbage-collection failure after materialization is logged and
-	// does not fail the accepted apply.
+	// AcceptApply durably accepts one apply intent in one transaction: the
+	// revision, desired pointer, and reservation checkpoint are written
+	// together or not at all. That transaction checks the claims against
+	// the checkpoint it reads and fails with ErrAppReservationConflict when
+	// another app holds one. A garbage-collection failure afterwards is
+	// logged and does not fail the accepted apply.
 	AcceptApply(ctx context.Context, intent domain.AppApplyIntent) error
 
 	// AcceptSetImage atomically checks the request key, desired revision and
