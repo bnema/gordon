@@ -13,23 +13,25 @@ import (
 	"github.com/stretchr/testify/require"
 
 	inmocks "github.com/bnema/gordon/internal/boundaries/in/mocks"
-	outmocks "github.com/bnema/gordon/internal/boundaries/out/mocks"
-	"github.com/bnema/gordon/internal/domain"
+	"github.com/bnema/gordon/internal/usecase/proxy"
 )
 
 func newReconcileTestCoordinator(t *testing.T, publicTLS publicTLSReconciler, published *int, log zerowrap.Logger) *reloadCoordinator {
 	t.Helper()
 	v := viper.New()
 	v.Set("server.gordon_domain", "reload.example.com")
-	publisher := outmocks.NewMockEventPublisher(t)
-	publisher.EXPECT().Publish(domain.EventConfigReload, nil).RunAndReturn(func(domain.EventType, any) error {
-		*published++
-		return nil
-	})
-	c := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, publisher, publicTLS, nil, log)
+	c := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &countingProxy{published: published}, nil, publicTLS, nil, log)
 	c.debounce = 0
 	return c
 }
+
+// countingProxy counts the reloads that reached the proxy.
+type countingProxy struct {
+	proxyRecorder
+	published *int
+}
+
+func (p *countingProxy) UpdateConfig(proxy.Config) { *p.published++ }
 
 func isClosed(done <-chan struct{}) bool {
 	select {

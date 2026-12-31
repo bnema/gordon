@@ -230,6 +230,7 @@ A reload takes effect without waiting for open requests: they finish on the prev
 | `server.max_concurrent_connections`, `server.max_concurrent_requests_per_client`, `server.max_concurrent_requests_per_host` |
 | `server.max_blob_size`, `server.max_blob_chunk_size` |
 | `images.allowed_registries`, `images.require_digest` |
+| `images.prune.keep_last` (at the next scheduled prune) |
 | `app_mounts`, `app_devices`, `app_capabilities` |
 | `set_image_policies`, `trusted_issuers` |
 | `external_routes` |
@@ -256,7 +257,7 @@ A reload takes effect without waiting for open requests: they finish on the prev
 | `api.rate_limit.*` (including `trusted_proxies`) |
 | `auth.*` |
 | `containers.*`, `network_isolation.*`, `apps.*` |
-| `images.prune.*`, `backups.*` |
+| `images.prune.enabled`, `images.prune.schedule`, `backups.*` |
 | `tls.acme.*`, `dns.*` |
 | `traffic.handover.*` |
 | `logging.*`, `telemetry.*` |

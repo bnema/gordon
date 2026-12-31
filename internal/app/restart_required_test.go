@@ -78,7 +78,7 @@ func TestReloadReportsRestartRequiredKeys(t *testing.T) {
 	v := viper.New()
 	v.Set("server.gordon_domain", "reload.example.com")
 	v.Set("server.proxy_allowed_ips", []string{"198.51.100.0/24"})
-	c := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, nil, nil, zerowrap.Default())
+	c := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, nil, zerowrap.Default())
 	var startup Config
 	startup.Server.GordonDomain = "reload.example.com"
 	startup.Server.ProxyAllowedIPs = []string{"192.0.2.0/24"}
@@ -98,7 +98,7 @@ func TestReloadFinishesAfterCallerDeadline(t *testing.T) {
 		cancel(errors.New("caller left"))
 		return nil
 	}
-	c := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, proxySvc, nil, nil, nil, apply, zerowrap.Default())
+	c := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, proxySvc, nil, nil, apply, zerowrap.Default())
 	require.NoError(t, c.Trigger(ctx))
 	require.Equal(t, "reload.example.com", proxySvc.Config().RegistryDomain)
 }

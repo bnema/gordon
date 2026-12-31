@@ -11,7 +11,6 @@ type EventType string
 const (
 	EventImagePushed  EventType = "image.pushed"
 	EventImageDeleted EventType = "image.deleted"
-	EventConfigReload EventType = "config.reload"
 )
 
 // Event represents a domain event that occurred in the system.
@@ -32,14 +31,6 @@ type ImagePushedPayload struct {
 	Reference   string
 	Manifest    []byte
 	Annotations map[string]string
-}
-
-// ConfigReloadPayload contains data for config.reload events.
-type ConfigReloadPayload struct {
-	Source        string // "file" or "manual"
-	AddedRoutes   []string
-	RemovedRoutes []string
-	UpdatedRoutes []string
 }
 
 // Context keys for domain-level concerns.

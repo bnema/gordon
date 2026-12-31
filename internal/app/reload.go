@@ -13,7 +13,6 @@ import (
 	"bnema.dev/zerowrap"
 	"github.com/spf13/viper"
 
-	"github.com/bnema/gordon/internal/boundaries/out"
 	"github.com/bnema/gordon/internal/domain"
 	configusecase "github.com/bnema/gordon/internal/usecase/config"
 	"github.com/bnema/gordon/internal/usecase/container"
@@ -81,6 +80,7 @@ func (cfg Config) publishCandidate() {
 
 type proxyConfigUpdater interface {
 	UpdateConfig(config proxy.Config)
+	RefreshTargets(ctx context.Context) error
 }
 
 type reloadTrigger interface {
@@ -129,7 +129,6 @@ type reloadCoordinator struct {
 	registryLimits interface {
 		UpdateBlobLimits(maxBlobChunkSize, maxBlobSize int64)
 	}
-	eventBus  out.EventPublisher
 	publicTLS publicTLSReconciler
 	// handover holds the startup-only handover limits. Reloads re-unmarshal
 	// config without them, so every reloaded config inherits these values.
@@ -172,7 +171,7 @@ func (c *reloadCoordinator) reportRestartRequired(cfg Config) {
 
 func newReloadCoordinator(read configReader, configSvc configPublisher, proxySvc proxyConfigUpdater, registryLimits interface {
 	UpdateBlobLimits(maxBlobChunkSize, maxBlobSize int64)
-}, eventBus out.EventPublisher, publicTLS publicTLSReconciler, applyRuntime func(context.Context, Config) error, log zerowrap.Logger) *reloadCoordinator {
+}, publicTLS publicTLSReconciler, applyRuntime func(context.Context, Config) error, log zerowrap.Logger) *reloadCoordinator {
 	return &reloadCoordinator{
 		debounce:       500 * time.Millisecond,
 		configSvc:      configSvc,
@@ -180,7 +179,6 @@ func newReloadCoordinator(read configReader, configSvc configPublisher, proxySvc
 		proxySvc:       proxySvc,
 		applyRuntime:   applyRuntime,
 		registryLimits: registryLimits,
-		eventBus:       eventBus,
 		publicTLS:      publicTLS,
 		log:            log,
 	}
@@ -290,17 +288,26 @@ func (c *reloadCoordinator) scheduleTrailingReloadLocked(ctx context.Context) {
 	if c.stopped.Load() {
 		return
 	}
-	if c.trailingTimer != nil {
-		c.trailingTimer.Stop()
-	}
+	c.cancelTrailingLocked()
 	c.reloadContext(ctx)
-	c.trailingGeneration++
 	generation := c.trailingGeneration
 	trailingCtx := c.lifecycleCtx
 	c.trailingTimer = time.AfterFunc(c.debounce, func() {
 		c.runTrailingReload(trailingCtx, generation)
 	})
 	c.log.Debug().Msg("coalescing config reload trigger")
+}
+
+// cancelTrailingLocked drops the pending trailing reload, also one already
+// waiting for the lock, and reports whether there was one.
+func (c *reloadCoordinator) cancelTrailingLocked() bool {
+	c.trailingGeneration++
+	if c.trailingTimer == nil {
+		return false
+	}
+	c.trailingTimer.Stop()
+	c.trailingTimer = nil
+	return true
 }
 
 func (c *reloadCoordinator) runTrailingReload(ctx context.Context, generation uint64) {
@@ -406,10 +413,17 @@ func (c *reloadCoordinator) reloadContext(ctx context.Context) context.Context {
 }
 
 func (c *reloadCoordinator) reloadLocked(ctx context.Context) (err error) {
+	caller := ctx
+	// The pending trailing reload that its caller's departure brought back.
+	rescheduled := false
 	// Every waiting request was made before this reload reads the file.
 	if outcome := c.waiting; outcome != nil {
 		c.waiting = nil
 		defer func() {
+			if rescheduled {
+				c.waiting = outcome
+				return
+			}
 			outcome.restartRequired, outcome.err = c.RestartRequired(), err
 			close(outcome.done)
 		}()
@@ -423,6 +437,17 @@ func (c *reloadCoordinator) reloadLocked(ctx context.Context) (err error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// This reload reads the file after every request made so far, so it covers
+	// the trailing one; later requests wait for the lock and schedule anew.
+	if c.cancelTrailingLocked() {
+		defer func() {
+			// Abandoned by its caller, it covered nothing.
+			if err != nil && caller.Err() != nil {
+				c.scheduleTrailingReloadLocked(caller)
+				rescheduled = true
+			}
+		}()
 	}
 	now := time.Now()
 	v, err := c.read()
@@ -450,7 +475,12 @@ func (c *reloadCoordinator) acceptConfig(ctx context.Context, v *viper.Viper) (C
 	}
 	reloadCfg.candidate = &reloadCandidate{
 		externalRoutes: values.ExternalRoutes,
-		publish:        func() { c.configSvc.Publish(values) },
+		publish: func() {
+			c.configSvc.Publish(values)
+			// After the routes changed, so that no request caches an old
+			// target again. It cannot fail.
+			_ = c.proxySvc.RefreshTargets(ctx)
+		},
 	}
 	c.checkReloadedHandover(reloadCfg)
 	reloadCfg.Handover = c.handover
@@ -496,30 +526,13 @@ func (c *reloadCoordinator) applyConfig(ctx context.Context, v *viper.Viper, now
 		c.registryLimits.UpdateBlobLimits(reloadedProxy.maxBlobChunkSize, reloadedProxy.maxBlobSize)
 	}
 
-	// The event clears the proxy's external route cache, so it must not wait
-	// for certificate work. Removed hosts already lost their certificate
-	// authorization when the runtime config was applied.
-	publishErr := c.publishConfigReload()
-	// Certificates are reconciled even if event delivery failed.
+	// Removed hosts already lost their certificate authorization when the
+	// runtime config was applied.
 	c.requestReconcile(ctx)
-	if publishErr != nil {
-		return publishErr
-	}
 
 	c.lastRun = now
 
 	c.log.Debug().Msg("config hot reload complete")
-	return nil
-}
-
-func (c *reloadCoordinator) publishConfigReload() error {
-	if c.eventBus == nil {
-		return nil
-	}
-	if err := c.eventBus.Publish(domain.EventConfigReload, nil); err != nil {
-		c.log.Error().Err(err).Msg("failed to publish config reload event")
-		return fmt.Errorf("failed to publish config reload event: %w", err)
-	}
 	return nil
 }
 
@@ -664,6 +677,9 @@ func (c *reloadCoordinator) loadedConfig(v *viper.Viper) (Config, error) {
 		return Config{}, fmt.Errorf("failed to unmarshal config on reload: %w", err)
 	}
 	if err := validateHTTPTimeouts(reloadCfg); err != nil {
+		return Config{}, err
+	}
+	if err := validateImagePrune(reloadCfg); err != nil {
 		return Config{}, err
 	}
 	if err := validateEntrypointMigration(v, reloadCfg); err != nil {

@@ -34,7 +34,7 @@ func (r *blockingReloader) Publish(configusecase.Config) {}
 
 func TestReloadStopDoesNotWaitForRunningReload(t *testing.T) {
 	r := &blockingReloader{make(chan context.Context, 1), make(chan struct{})}
-	c := newReloadCoordinator(staticConfig(viper.New()), r, nil, nil, nil, nil, nil, zerowrap.Default())
+	c := newReloadCoordinator(staticConfig(viper.New()), r, &proxyRecorder{}, nil, nil, nil, zerowrap.Default())
 	done := make(chan error, 1)
 	go func() { done <- c.Trigger(context.Background()) }()
 	var reloadCtx context.Context
@@ -268,7 +268,7 @@ func TestDrainIngressKeepsRegistryAvailableForAdmittedFrontend(t *testing.T) {
 
 func TestSignalReloadWorkerStopsWhileCoordinatorBusy(t *testing.T) {
 	r := &blockingReloader{make(chan context.Context, 1), make(chan struct{})}
-	c := newReloadCoordinator(staticConfig(viper.New()), r, nil, nil, nil, nil, nil, zerowrap.Default())
+	c := newReloadCoordinator(staticConfig(viper.New()), r, &proxyRecorder{}, nil, nil, nil, zerowrap.Default())
 	running := make(chan error, 1)
 	go func() { running <- c.Trigger(context.Background()) }()
 	select {
@@ -299,7 +299,7 @@ func TestSignalReloadWorkerStopsWhileCoordinatorBusy(t *testing.T) {
 
 func TestTrailingReloadWaitingBehindBlockedReloadExitsOnStop(t *testing.T) {
 	r := &blockingReloader{make(chan context.Context, 1), make(chan struct{})}
-	c := newReloadCoordinator(staticConfig(viper.New()), r, nil, nil, nil, nil, nil, zerowrap.Default())
+	c := newReloadCoordinator(staticConfig(viper.New()), r, &proxyRecorder{}, nil, nil, nil, zerowrap.Default())
 	running := make(chan error, 1)
 	go func() { running <- c.Trigger(context.Background()) }()
 	select {

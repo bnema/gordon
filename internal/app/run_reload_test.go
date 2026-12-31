@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"bnema.dev/zerowrap"
@@ -118,6 +117,8 @@ type proxyRecorder struct {
 	config proxy.Config
 }
 
+func (p *proxyRecorder) RefreshTargets(context.Context) error { return nil }
+
 func (p *proxyRecorder) UpdateConfig(config proxy.Config) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -177,36 +178,6 @@ func (r *containerConfigApplyRecorder) Apply(ctx context.Context, cfg Config) er
 	return nil
 }
 
-type eventBusRecorder struct {
-	mu        sync.Mutex
-	calls     int
-	eventType domain.EventType
-	payload   any
-	err       error
-}
-
-func (e *eventBusRecorder) Publish(eventType domain.EventType, payload any) error {
-	e.mu.Lock()
-	e.calls++
-	e.eventType = eventType
-	e.payload = payload
-	err := e.err
-	e.mu.Unlock()
-	return err
-}
-
-func (e *eventBusRecorder) Calls() int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.calls
-}
-
-func (e *eventBusRecorder) Type() domain.EventType {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.eventType
-}
-
 func TestSetupConfigHotReload_WatchCallbackInvokesCoordinator(t *testing.T) {
 	ctx := context.Background()
 	configSvc := &watchRecorder{}
@@ -255,22 +226,19 @@ func TestReloadCoordinator_ApplyLoadedConfig_RebuildsProxyConfigAndPublishesEven
 
 	reloadSvc := &reloadRecorder{}
 	proxySvc := &proxyRecorder{}
-	events := &eventBusRecorder{}
 	containerCfg := &containerConfigApplyRecorder{}
 
 	registryLimits := &registryLimitsRecorder{}
-	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, registryLimits, events, nil, containerCfg.Apply, zerowrap.Default())
+	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, registryLimits, nil, containerCfg.Apply, zerowrap.Default())
 	require.NoError(t, coord.ApplyLoadedConfig(ctx))
 
 	require.Equal(t, 1, reloadSvc.Calls())
 	require.Equal(t, 1, proxySvc.Calls())
-	require.Equal(t, 1, events.Calls())
 	require.Equal(t, 1, registryLimits.Calls())
 	require.Equal(t, 1, containerCfg.calls)
 	rlChunk, rlSize := registryLimits.Limits()
 	require.Equal(t, int64(6<<20), rlChunk)
 	require.Equal(t, int64(8<<20), rlSize)
-	require.Equal(t, domain.EventConfigReload, events.Type())
 	require.Equal(t, "reload.example.com", containerCfg.cfg.Server.GordonDomain)
 	require.Equal(t, []string{"old.example.com"}, containerCfg.cfg.Server.LegacyRegistryDomains)
 	require.Equal(t, []string{"docker.io"}, containerCfg.cfg.Images.AllowedRegistries)
@@ -290,7 +258,7 @@ func TestReloadCoordinator_ApplyLoadedConfig_WarnsOnInvalidHandover(t *testing.T
 	var output bytes.Buffer
 	log := zerowrap.New(zerowrap.Config{Level: "warn", Format: "json", Output: &output})
 	proxySvc := &proxyRecorder{}
-	coord := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, proxySvc, nil, nil, nil, nil, log)
+	coord := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, proxySvc, nil, nil, nil, log)
 	coord.SetHandoverConfig(HandoverConfig{MaxHold: 45 * time.Second, MaxHeldRequests: 64})
 	require.NoError(t, coord.ApplyLoadedConfig(context.Background()))
 
@@ -305,7 +273,7 @@ func TestReloadCoordinator_ApplyLoadedConfig_KeepsStartupHandoverLimits(t *testi
 	v.Set("traffic.handover.max_held_requests", 3)
 
 	proxySvc := &proxyRecorder{}
-	coord := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, proxySvc, nil, nil, nil, nil, zerowrap.Default())
+	coord := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, proxySvc, nil, nil, nil, zerowrap.Default())
 	coord.SetHandoverConfig(HandoverConfig{MaxHold: 45 * time.Second, MaxHeldRequests: 64})
 	require.NoError(t, coord.ApplyLoadedConfig(context.Background()))
 
@@ -347,7 +315,7 @@ func TestReloadRuntime_RegistersCustomTLSMuxHTTPSFallback(t *testing.T) {
 			containerSvc:      container.NewService(nil, nil, nil, container.Config{}),
 			internalRegUser:   "gordon",
 			internalRegPass:   "secret",
-			reloadCoordinator: newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, nil, nil, zerowrap.Default()),
+			reloadCoordinator: newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, nil, zerowrap.Default()),
 			trafficManager:    manager,
 			httpsProxyHandler: httpsHandler,
 			pkiSvc:            pkiSvc,
@@ -396,7 +364,7 @@ func TestReloadRuntime_UpdatesManagementHosts(t *testing.T) {
 			containerSvc:      container.NewService(nil, nil, nil, container.Config{}),
 			internalRegUser:   "gordon",
 			internalRegPass:   "secret",
-			reloadCoordinator: newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, publicTLS, nil, zerowrap.Default()),
+			reloadCoordinator: newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, publicTLS, nil, zerowrap.Default()),
 			publicTLSSvc:      publicTLS,
 		}),
 	}
@@ -427,7 +395,7 @@ func TestReloadRuntime_AppliesContainerConfig(t *testing.T) {
 			containerSvc:      container.NewService(nil, nil, nil, container.Config{}),
 			internalRegUser:   "gordon",
 			internalRegPass:   "secret",
-			reloadCoordinator: newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, nil, nil, zerowrap.Default()),
+			reloadCoordinator: newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, nil, zerowrap.Default()),
 		}),
 	}
 
@@ -460,7 +428,7 @@ func TestReloadRuntime_AppliesTraffic(t *testing.T) {
 			containerSvc:      container.NewService(nil, nil, nil, container.Config{}),
 			internalRegUser:   "gordon",
 			internalRegPass:   "secret",
-			reloadCoordinator: newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, nil, nil, zerowrap.Default()),
+			reloadCoordinator: newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, nil, zerowrap.Default()),
 			trafficManager:    manager,
 		}),
 	}
@@ -549,7 +517,7 @@ func TestReloadCoordinator_StopCancelsOwnedTrailingReloadLifecycle(t *testing.T)
 
 	reloadSvc := &reloadRecorder{}
 	proxySvc := &proxyRecorder{}
-	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, nil, nil, nil, zerowrap.Default())
+	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, nil, nil, zerowrap.Default())
 	// Keep the trailing timer pending so Stop is the only thing that can tear
 	// the coordinator-owned lifecycle down.
 	coord.debounce = time.Hour
@@ -581,10 +549,9 @@ func TestReloadCoordinator_DebouncesRepeatedWatchCallbacks(t *testing.T) {
 
 	reloadSvc := &reloadRecorder{}
 	proxySvc := &proxyRecorder{}
-	events := &eventBusRecorder{}
 
 	registryLimits := &registryLimitsRecorder{}
-	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, registryLimits, events, nil, nil, zerowrap.Default())
+	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, registryLimits, nil, nil, zerowrap.Default())
 	coord.debounce = 20 * time.Millisecond
 	require.NoError(t, coord.Trigger(ctx))
 	require.NoError(t, coord.Trigger(ctx))
@@ -594,20 +561,17 @@ func TestReloadCoordinator_DebouncesRepeatedWatchCallbacks(t *testing.T) {
 	// locking the coordinator: the reload event is published last, so waiting
 	// for all recorders proves the trailing reload finished applying.
 	require.Eventually(t, func() bool {
-		return reloadSvc.Calls() == 2 && proxySvc.Calls() == 2 &&
-			events.Calls() == 2 && registryLimits.Calls() == 2
+		return reloadSvc.Calls() == 2 && proxySvc.Calls() == 2 && registryLimits.Calls() == 2
 	}, time.Second, 5*time.Millisecond)
 	// No further reload may fire: the debounce window is over.
 	require.Never(t, func() bool {
-		return proxySvc.Calls() > 2 || events.Calls() > 2
+		return proxySvc.Calls() > 2
 	}, 50*time.Millisecond, 5*time.Millisecond)
 	require.Equal(t, 2, proxySvc.Calls())
-	require.Equal(t, 2, events.Calls())
 	require.Equal(t, 2, registryLimits.Calls())
 	rlChunk, rlSize := registryLimits.Limits()
 	require.Equal(t, int64(6<<20), rlChunk)
 	require.Equal(t, int64(8<<20), rlSize)
-	require.Equal(t, domain.EventConfigReload, events.Type())
 	require.Equal(t, proxy.Config{
 		RegistryDomain:     "new.example.com",
 		MaxBodySize:        5 << 20,
@@ -625,7 +589,7 @@ func TestSetupConfigHotReload_CoalescesRepeatedWatcherCallbacks(t *testing.T) {
 	configSvc := &watchRecorder{}
 	reloadSvc := &reloadRecorder{}
 	proxySvc := &proxyRecorder{}
-	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, nil, nil, nil, zerowrap.Default())
+	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, nil, nil, zerowrap.Default())
 	coord.debounce = 20 * time.Millisecond
 	defer coord.Stop()
 
@@ -652,7 +616,7 @@ func TestReloadCoordinator_TrailingReloadAppliesFinalState(t *testing.T) {
 
 	reloadSvc := &reloadRecorder{}
 	proxySvc := &proxyRecorder{}
-	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, nil, nil, nil, zerowrap.Default())
+	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, nil, nil, zerowrap.Default())
 	coord.debounce = 20 * time.Millisecond
 
 	require.NoError(t, coord.Trigger(ctx))
@@ -676,7 +640,7 @@ func TestReloadCoordinator_InvalidReloadKeepsActiveConfigThenAcceptsValidChange(
 
 	reloadSvc := &reloadRecorder{}
 	proxySvc := &proxyRecorder{}
-	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, nil, nil, nil, zerowrap.Default())
+	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, nil, nil, zerowrap.Default())
 	coord.debounce = 10 * time.Millisecond
 
 	require.NoError(t, coord.Trigger(ctx))
@@ -706,7 +670,7 @@ func TestReloadCoordinator_RetriesImmediatelyAfterFailedReload(t *testing.T) {
 	reloadErr := errors.New("reload failed")
 	reloadSvc := &reloadRecorder{err: reloadErr}
 	proxySvc := &proxyRecorder{}
-	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, nil, nil, nil, zerowrap.Default())
+	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, nil, nil, zerowrap.Default())
 
 	err := coord.Trigger(ctx)
 	require.ErrorIs(t, err, reloadErr)
@@ -718,43 +682,6 @@ func TestReloadCoordinator_RetriesImmediatelyAfterFailedReload(t *testing.T) {
 	require.NoError(t, coord.Trigger(ctx))
 	require.Equal(t, 2, reloadSvc.Calls())
 	assert.Equal(t, 1, proxySvc.Calls())
-}
-
-func TestReloadCoordinator_PublishErrorDoesNotAdvanceDebounceState(t *testing.T) {
-	synctest.Test(t, testPublishErrorDoesNotAdvanceDebounceState)
-}
-
-func testPublishErrorDoesNotAdvanceDebounceState(t *testing.T) {
-	ctx := context.Background()
-	v := viper.New()
-	v.Set("server.gordon_domain", "publish.example.com")
-	v.Set("server.registry_port", 5000)
-	v.Set("server.max_proxy_body_size", "5MB")
-	v.Set("server.max_blob_chunk_size", "6MB")
-	v.Set("server.max_proxy_response_size", "7MB")
-	v.Set("server.max_concurrent_connections", 99)
-
-	publishErr := errors.New("publish failed")
-	reloadSvc := &reloadRecorder{}
-	proxySvc := &proxyRecorder{}
-	events := &eventBusRecorder{err: publishErr}
-	publicTLS := inmocks.NewMockPublicTLSService(t)
-	publicTLS.EXPECT().Reconcile(mock.Anything).Return(nil).Times(2)
-
-	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, events, publicTLS, nil, zerowrap.Default())
-
-	err := coord.Trigger(ctx)
-	require.ErrorIs(t, err, publishErr)
-	synctest.Wait() // let the background reconcile finish
-
-	err = coord.Trigger(ctx)
-	require.ErrorIs(t, err, publishErr)
-	synctest.Wait()
-
-	require.Equal(t, 2, reloadSvc.Calls())
-	require.Equal(t, 2, proxySvc.Calls())
-	require.Equal(t, 2, events.Calls())
-	require.Equal(t, domain.EventConfigReload, events.Type())
 }
 
 func TestReloadCoordinator_SerializesOverlappingReloadRequests(t *testing.T) {
@@ -775,7 +702,7 @@ func TestReloadCoordinator_SerializesOverlappingReloadRequests(t *testing.T) {
 		<-release
 	}}
 	proxySvc := &proxyRecorder{}
-	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, nil, nil, nil, zerowrap.Default())
+	coord := newReloadCoordinator(staticConfig(v), reloadSvc, proxySvc, nil, nil, nil, zerowrap.Default())
 	coord.debounce = 20 * time.Millisecond
 
 	firstDone := make(chan struct{})

@@ -39,7 +39,7 @@ func TestWatcherReloadRefusalIsLoggedOnce(t *testing.T) {
 			require.NoError(t, err)
 			var output bytes.Buffer
 			log := zerowrap.New(zerowrap.Config{Level: "info", Format: "json", Output: &output})
-			c := newReloadCoordinator(configFileReader(v), configusecase.NewService(v, nil), &proxyRecorder{}, nil, nil, nil, nil, log)
+			c := newReloadCoordinator(configFileReader(v), configusecase.NewService(v, nil), &proxyRecorder{}, nil, nil, nil, log)
 			t.Cleanup(c.Stop)
 			watcher := &watchRecorder{}
 			require.NoError(t, setupConfigHotReload(t.Context(), watcher, c))
@@ -71,7 +71,7 @@ func TestWatcherReloadNotRunIsNotLogged(t *testing.T) {
 	} {
 		var output bytes.Buffer
 		log := zerowrap.New(zerowrap.Config{Level: "info", Format: "json", Output: &output})
-		c := newReloadCoordinator(nil, nil, nil, nil, nil, nil, nil, log)
+		c := newReloadCoordinator(nil, nil, nil, nil, nil, nil, log)
 		t.Cleanup(c.Stop)
 		keep(c)
 		watcher := &watchRecorder{}

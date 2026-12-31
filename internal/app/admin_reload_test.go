@@ -27,7 +27,7 @@ func adminReload(c *reloadCoordinator) *httptest.ResponseRecorder {
 func newAdminReloadCoordinator(t *testing.T, v *viper.Viper) *reloadCoordinator {
 	t.Helper()
 	v.Set("server.gordon_domain", "reload.example.com")
-	c := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, nil, nil, zerowrap.Default())
+	c := newReloadCoordinator(staticConfig(v), &reloadRecorder{}, &proxyRecorder{}, nil, nil, nil, zerowrap.Default())
 	var startup Config
 	startup.Server.GordonDomain = "reload.example.com"
 	c.SetStartupConfig(startup)

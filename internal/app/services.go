@@ -213,7 +213,7 @@ func createServicesWithOptions(ctx context.Context, v *viper.Viper, cfg Config, 
 
 	si.svc.imagePruneKeepLast.Store(int64(si.cfg.Images.Prune.KeepLast))
 	runtime := &reloadRuntime{svc: si.svc, log: log}
-	si.svc.reloadCoordinator = newReloadCoordinator(configFileReader(v), si.svc.configSvc, si.svc.proxySvc, nil, si.svc.eventBus, si.svc.publicTLSSvc, runtime.Apply, log)
+	si.svc.reloadCoordinator = newReloadCoordinator(configFileReader(v), si.svc.configSvc, si.svc.proxySvc, nil, si.svc.publicTLSSvc, runtime.Apply, log)
 	si.svc.reloadCoordinator.SetHandoverConfig(si.cfg.Handover)
 	si.svc.reloadCoordinator.SetStartupConfig(si.cfg)
 
@@ -801,28 +801,4 @@ func buildContainerServiceConfig(cfg Config) container.Config {
 // createContainerService creates the container service with configuration.
 func createContainerService(cfg Config, svc *services) *container.Service {
 	return container.NewService(svc.runtime, svc.eventBus, svc.logWriter, buildContainerServiceConfig(cfg))
-}
-
-// registerEventHandlers registers event handlers. Push-triggered
-// route creation (auto-route, previews, image-pushed deploy) is
-// retired: pushes transfer OCI content only and apps deploy
-// explicitly via `gordon apps deploy`. The pre-v3 route-engine
-// deploy arms (config-reload redeploy, manual SIGUSR2 deploy,
-// secrets-changed redeploy) are removed with the declarative-apps
-// cutover: reload never activates app state, and app secret changes
-// take effect on explicit deploy.
-func registerEventHandlers(ctx context.Context, svc *services) (func(), error) {
-	// Proxy cache invalidation on config reload (clears stale targets for removed routes)
-	configReloadProxyHandler := proxy.NewConfigReloadProxyHandler(ctx, svc.proxySvc)
-	if err := svc.eventBus.Subscribe(configReloadProxyHandler); err != nil {
-		return nil, fmt.Errorf("failed to subscribe config reload proxy handler: %w", err)
-	}
-
-	cleanup := func() {
-		if svc.reloadCoordinator != nil {
-			svc.reloadCoordinator.Stop()
-		}
-	}
-
-	return cleanup, nil
 }

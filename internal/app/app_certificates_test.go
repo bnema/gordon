@@ -159,7 +159,7 @@ func TestAppHostReconcileRequests(t *testing.T) {
 			requests++
 			return nil
 		}).Maybe()
-		coordinator := newReloadCoordinator(nil, nil, nil, nil, nil, reconciler, nil, zerowrap.Default())
+		coordinator := newReloadCoordinator(nil, nil, nil, nil, reconciler, nil, zerowrap.Default())
 		certificates := newAppCertificates(refreshedHosts{}, f.index.AppHosts, coordinator.requestReconcile)
 		f.svc.appCertificates = certificates
 		expect := func(host string, want int, why string) {
