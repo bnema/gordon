@@ -385,6 +385,41 @@ func TestTailLines(t *testing.T) {
 	})
 }
 
+func TestService_ContainerLogsWithEngineError(t *testing.T) {
+	// Frames of types 1 (stdout) and 3 (engine error).
+	const line = "\x01\x00\x00\x00\x00\x00\x00\x04one\n"
+	const engineError = "\x03\x00\x00\x00\x00\x00\x00\x06broken"
+	newService := func(t *testing.T, follow bool, stream string) *Service {
+		runtime := mocks.NewMockContainerRuntime(t)
+		runtime.EXPECT().GetContainerLogs(mock.Anything, "abc123", 10, follow).Return(io.NopCloser(strings.NewReader(stream)), nil)
+		svc := NewService("", false, runtime, zerowrap.Default())
+		return svc.WithAppState(stubActiveApps{"app": {App: "app", Services: map[string]domain.AppEffectiveService{
+			"web": {Container: "abc123"},
+		}}})
+	}
+
+	t.Run("returns the collected lines", func(t *testing.T) {
+		lines, err := newService(t, false, line+engineError).GetContainerLogs(t.Context(), "app/web", 10)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"one"}, lines)
+	})
+
+	t.Run("returns the error without a line", func(t *testing.T) {
+		_, err := newService(t, false, engineError).GetContainerLogs(t.Context(), "app/web", 10)
+		require.ErrorContains(t, err, "broken")
+	})
+
+	t.Run("follow sends the lines read before it", func(t *testing.T) {
+		ch, err := newService(t, true, line+engineError).FollowContainerLogs(t.Context(), "app/web", 10)
+		require.NoError(t, err)
+		var lines []string
+		for l := range ch {
+			lines = append(lines, l)
+		}
+		assert.Equal(t, []string{"one"}, lines)
+	})
+}
+
 // mockReader implements io.ReadCloser for testing.
 type mockReader struct{}
 
