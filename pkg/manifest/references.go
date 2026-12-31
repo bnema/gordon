@@ -17,6 +17,8 @@ type References struct {
 	// MediaType is the declared media type, or the one inferred from the
 	// document shape. Empty when neither is known.
 	MediaType string
+	// Declared reports whether the document names its media type itself.
+	Declared bool
 	// Blobs are the config, layer and blob digests, in document order.
 	Blobs []string
 	// Children are the manifests[] entries, followed by the subject.
@@ -60,7 +62,7 @@ func ParseReferences(data []byte) (References, error) {
 		return References{}, err
 	}
 
-	refs := References{MediaType: document.MediaType}
+	refs := References{MediaType: document.MediaType, Declared: document.MediaType != ""}
 	for _, blob := range append(append([]descriptor{document.Config}, document.Layers...), document.Blobs...) {
 		if blob.Digest != "" {
 			refs.Blobs = append(refs.Blobs, blob.Digest)

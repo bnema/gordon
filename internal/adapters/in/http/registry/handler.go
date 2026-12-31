@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
 	"sync/atomic"
@@ -251,6 +252,13 @@ func (h *Handler) handlePutManifest(w http.ResponseWriter, r *http.Request) {
 	if contentType == "" {
 		log.Warn().Str("name", httphelper.LogValue(name)).Str("reference", httphelper.LogValue(reference)).Msg("Content-Type header missing")
 		h.sendRegistryError(w, http.StatusBadRequest, "MANIFEST_INVALID", "Content-Type header required")
+		return
+	}
+
+	// The type is stored and served back, so drop parameters and case.
+	contentType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		h.sendRegistryError(w, http.StatusBadRequest, "MANIFEST_INVALID", "invalid Content-Type header")
 		return
 	}
 

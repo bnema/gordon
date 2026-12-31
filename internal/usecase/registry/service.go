@@ -124,7 +124,7 @@ func (s *Service) PutManifest(ctx context.Context, manifest *domain.Manifest) (s
 		digest = manifest.Reference
 	}
 
-	referenced, err := s.validateManifest(ctx, manifest.Name, manifest.Data)
+	referenced, err := s.validateManifest(ctx, manifest.Name, manifest.ContentType, manifest.Data)
 	if err != nil {
 		return "", log.WrapErr(err, "manifest refused")
 	}
@@ -232,13 +232,16 @@ const maxManifestReferences = 10000
 // manufacture access to content the repository did not receive through an
 // authenticated push. It runs under the registry lock: each distinct digest is
 // looked up once, and a canceled request stops the loop.
-func (s *Service) validateManifest(ctx context.Context, name string, data []byte) ([]string, error) {
+func (s *Service) validateManifest(ctx context.Context, name, contentType string, data []byte) ([]string, error) {
 	refs, err := manifest.ParseReferences(data)
 	if err != nil {
 		return nil, fmt.Errorf("%w: not a manifest document", domain.ErrManifestUnsupported)
 	}
 	if !refs.Supported() {
 		return nil, fmt.Errorf("%w: media type %q", domain.ErrManifestUnsupported, refs.MediaType)
+	}
+	if !contentTypeMatches(contentType, refs) {
+		return nil, fmt.Errorf("%w: content type %q for a %q document", domain.ErrManifestUnsupported, contentType, refs.MediaType)
 	}
 
 	children := make([]string, 0, len(refs.Children))
@@ -273,6 +276,16 @@ func (s *Service) validateManifest(ctx context.Context, name string, data []byte
 		}
 	}
 	return append(blobs, children...), nil
+}
+
+// contentTypeMatches reports whether the pushed content type, which is served
+// back to clients, can describe the document: it must equal the media type the
+// document declares. An OCI document may declare none.
+func contentTypeMatches(contentType string, refs manifest.References) bool {
+	if refs.Declared {
+		return contentType == refs.MediaType
+	}
+	return manifest.References{MediaType: contentType}.Supported()
 }
 
 // distinct returns the first occurrence of every value, in order.
