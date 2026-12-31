@@ -3,6 +3,9 @@ package deployment_test
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -34,11 +37,7 @@ func seedRunningApp(t *testing.T, store *appstate.Store, app string, port int) {
 func expectLivePort(runtime *outmocks.MockContainerRuntime, app string, port int) {
 	container := "c-" + app
 	runtime.EXPECT().IsContainerRunning(mock.Anything, container).Return(true, nil).Maybe()
-	runtime.EXPECT().InspectContainer(mock.Anything, container).
-		Return(&domain.Container{ID: container, Status: "running", StartedAt: executionStartedAt}, nil).Maybe()
-	runtime.EXPECT().GetContainerHealthStatus(mock.Anything, container).Return("", false, nil).Maybe()
-	runtime.EXPECT().GetContainerBackendBinds(mock.Anything, container, mock.Anything).
-		Return([]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: port, Protocol: domain.NetworkProtocolTCP}}, nil).Maybe()
+	expectServing(runtime, container, port)
 }
 
 func activePort(t *testing.T, store *appstate.Store, app string) int {
@@ -66,21 +65,31 @@ func TestReconcileBoot_ReplacesPermutedPorts(t *testing.T) {
 		seedRunningApp(t, store, app, 42000+i)
 		expectLivePort(runtime, app, 42000+(i+1)%len(apps))
 	}
-	checked := false
+	// The first readiness probe runs before any other app was verified. It runs
+	// in a recovery goroutine, so it only records what it sees.
+	var once sync.Once
+	var recorded []int
+	var loadErr error
 	svc := bootService(store, runtime, func(string) int {
-		// The first readiness probe runs before any other app was verified.
-		if !checked {
-			checked = true
-			for i, app := range apps {
-				if port := activePort(t, store, app); port != 0 && port != 42000+(i+1)%len(apps) {
-					t.Errorf("app %s is recorded on the port of another container: %d", app, port)
+		once.Do(func() {
+			for _, app := range apps {
+				active, _, err := store.LoadActive(context.Background(), app)
+				if err != nil {
+					loadErr = err
 				}
+				recorded = append(recorded, active.Services["web"].BackendBinds[8080])
 			}
-		}
+		})
 		return 200
 	})
 	require.NoError(t, svc.ReconcileBoot(t.Context()))
-	require.True(t, checked)
+	require.NoError(t, loadErr)
+	require.Len(t, recorded, len(apps), "a readiness probe ran")
+	for i, port := range recorded {
+		if port != 0 {
+			require.Equal(t, 42000+(i+1)%len(apps), port, "%s is recorded on the port of another container", apps[i])
+		}
+	}
 	for i, app := range apps {
 		require.Equal(t, 42000+(i+1)%len(apps), activePort(t, store, app), app)
 	}
@@ -127,16 +136,25 @@ func TestReconcileBoot_SlowAppDoesNotBlockOthers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		runtime := outmocks.NewMockContainerRuntime(t)
 		runtime.EXPECT().IsContainerRunning(mock.Anything, "c-aaa").Return(false, nil)
+		var aaaGaveUp, zzzProbedMeanwhile atomic.Bool
 		runtime.EXPECT().StartContainer(mock.Anything, "c-aaa").RunAndReturn(func(ctx context.Context, _ string) error {
 			<-ctx.Done()
+			aaaGaveUp.Store(true)
 			return fmt.Errorf("engine: %w", ctx.Err())
 		})
 		expectLivePort(runtime, "zzz", 42001)
-		svc := bootService(store, runtime, func(string) int { return 200 })
+		// PrepareBoot already records the port of zzz; only its recovery probes it.
+		svc := bootService(store, runtime, func(url string) int {
+			if strings.Contains(url, ":42001/") && !aaaGaveUp.Load() {
+				zzzProbedMeanwhile.Store(true)
+			}
+			return 200
+		})
 
 		start := time.Now()
 		require.NoError(t, svc.ReconcileBoot(context.Background()))
 		require.LessOrEqual(t, time.Since(start), time.Minute)
+		require.True(t, zzzProbedMeanwhile.Load(), "zzz is recovered while aaa is still blocked")
 		require.Equal(t, 42001, activePort(t, store, "zzz"))
 		require.Zero(t, activePort(t, store, "aaa"))
 
