@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode"
 
 	"bnema.dev/zerowrap"
 
@@ -213,6 +214,11 @@ func normalizeRequestHost(host string) string {
 	}
 	host = strings.ToLower(host)
 	host = strings.TrimSuffix(host, ".")
+	// The lookups trim spaces, so a host that kept one would be served like
+	// the plain name while counting in a share of its own.
+	if strings.ContainsFunc(host, unicode.IsSpace) {
+		return ""
+	}
 	return host
 }
 

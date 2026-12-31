@@ -49,8 +49,10 @@ func (p *sharesProxy) reload(global, client, host int) {
 	p.cfg = in.ProxyServiceConfig{MaxConcurrentConns: global, MaxRequestsPerClient: client, MaxRequestsPerHost: host}
 }
 
+// IsKnownHost accepts the spellings the real service accepts.
 func (p *sharesProxy) IsKnownHost(_ context.Context, host string) bool {
-	return host == appHost || host == otherHost || host == ciHost || host == registryHost
+	host, ok := domain.CanonicalRouteDomain(host)
+	return ok && (host == appHost || host == otherHost || host == ciHost || host == registryHost)
 }
 
 func (p *sharesProxy) IsCIDomain(host string) bool       { return host == ciHost }
@@ -162,6 +164,17 @@ func TestShares_HostOverItsShare(t *testing.T) {
 	w := f.serve(shareRequest("203.0.113.3:1", appHost, ""))
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 	assert.Equal(t, "5", w.Header().Get("Retry-After"))
+	// Every accepted spelling counts in the same share; the others are refused.
+	for _, spelling := range []string{"App.Example.Com", appHost + ".", " " + appHost, appHost + ".:443", "[" + appHost + "]:443"} {
+		assert.Equal(t, http.StatusServiceUnavailable, f.status(clientA, spelling), "%q", spelling)
+	}
+	for _, spelling := range []string{appHost + " .", appHost + "  .", appHost + "\t.", appHost + "\u00a0.", appHost + " .:443", appHost + " :443", "app .example.com"} {
+		assert.Equal(t, http.StatusBadRequest, f.status(clientA, spelling), "%q", spelling)
+	}
+	// Names that no lookup accepts share the key of unknown hosts.
+	for _, spelling := range []string{appHost + "..", "." + appHost} {
+		assert.Equal(t, http.StatusOK, f.status(clientA, spelling), "%q", spelling)
+	}
 	for _, host := range []string{otherHost, ciHost, registryHost} {
 		assert.Equal(t, http.StatusOK, f.status(clientA, host), host)
 	}
