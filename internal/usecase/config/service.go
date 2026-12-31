@@ -97,25 +97,6 @@ func (s *Service) Publish(cfg Config) {
 	s.config = cfg
 }
 
-// Reload re-reads the configuration file from disk and loads it into memory.
-// This should be used when you want to pick up external changes to the config file.
-// It differs from Load() which only loads from cached viper values.
-func (s *Service) Reload(ctx context.Context) error {
-	ctx = zerowrap.CtxWithFields(ctx, map[string]any{
-		zerowrap.FieldLayer:   "usecase",
-		zerowrap.FieldUseCase: "Reload",
-	})
-	log := zerowrap.FromCtx(ctx)
-
-	// Re-read the config file from disk
-	if err := s.viper.ReadInConfig(); err != nil {
-		return log.WrapErr(err, "failed to read config file")
-	}
-
-	// Load the values into memory
-	return s.Load(ctx)
-}
-
 // loadConfigValues loads installation config values from viper.
 // Retired application keys (routes, attachments, network_groups, auto,
 // preview) are NOT loaded here: presence fails startup/reload closed
