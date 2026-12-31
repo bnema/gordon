@@ -74,7 +74,7 @@ Gordon now serves the registry domain itself and sees the real client address. B
 - Gordon no longer searches the current directory for `gordon.toml`. Pass `--config <path>` if your service relied on its working directory.
 - `server.data_dir` must be absolute, `~`, or start with `~/`, which now expands to the home directory. Earlier versions created a directory literally named `~` in the working directory. If Gordon finds one at startup, it stops and prints its path: stop the old process, move the data to the expected directory, then start Gordon again.
 - Every path in `gordon.toml` that starts with `~/` now points to the home directory, including log and backup paths. Earlier versions wrote logs and backups under a directory literally named `~` in the working directory of the service. Before you start Gordon, move `./~/.gordon/backups` (or your configured path) from that working directory to the same path under the home directory. Gordon refuses to start while a literal backup directory is there. Old logs are not checked: move or delete them.
-- An error saying `./gordon.toml is not read` means that `/etc/gordon` and `~/.config/gordon` hold no config, but the current directory does. Pass `--config <path>`, or move the file to one of those directories.
+- An error containing `is not read: the current directory is not searched` means that `/etc/gordon` and `~/.config/gordon` hold no config, but the current directory does. Pass `--config <path>`, or move the file to one of those directories.
 - `gordon auth token` commands apply the same `GORDON_*` variables and token secret source as the server. With the `unsafe` backend, `auth.token_secret` is a file name under `{data_dir}/secrets/`, never the secret itself.
 
 ## Entrypoints and connection limits
@@ -96,7 +96,7 @@ Gordon now serves the registry domain itself and sees the real client address. B
 - `gordon auth token revoke <id>` fails if the store has no token with that ID.
 - `gordon auth token list` and `gordon auth token revoke --all` fail when a token cannot be read or revoked. Some tokens may still be valid.
 - `gordon auth token` commands now need `auth.secrets_backend` to be set, and use the same token secret as the server. See [Config file and data directory resolution](#config-file-and-data-directory-resolution).
-- CI OIDC: an issuer key that is older than one hour is checked with the issuer again before use. A withdrawn key is refused.
+- CI OIDC: an issuer key that is older than one hour is checked with the issuer again before use. After a successful refresh, a withdrawn key is refused. When the issuer cannot be reached, cached keys stay usable for up to 24 hours after their last successful fetch.
 
 ## Local-only registry credentials
 
@@ -118,7 +118,7 @@ With `auth.enabled = false`, the registry requires the internal credentials of t
 
 ## Registry limits
 
-- At most 100 unfinished uploads per repository and 1000 in total are kept. More uploads get `429` until one finishes, is canceled or is 24 hours old.
+- At most 100 unfinished uploads per repository and 1000 in total are kept. More uploads get `429` until one finishes or is canceled. An unfinished upload becomes eligible for cleanup after 24 hours without activity. Capacity returns once cleanup removes it.
 - Finishing an upload that another request is still writing gets `409`.
 - Only these manifest types are accepted: Docker manifest v2 and manifest list v2, OCI image manifest and image index. Others get `400 MANIFEST_INVALID`. One manifest can refer to at most 10000 blobs and 10000 child manifests.
 - Some names are reserved: a repository path part `manifests` or `tags.json` after the first part (`400 NAME_INVALID`), and tags ending in `.contenttype`.
