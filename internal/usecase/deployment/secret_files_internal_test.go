@@ -191,7 +191,7 @@ func TestEnvCurrent_ComparesSecretFiles(t *testing.T) {
 func TestRedactDiagnostics_RedactsFileSecrets(t *testing.T) {
 	svc, p := fileSecretService(t, Deps{})
 
-	got := svc.redactDiagnostics(context.Background(), "blog", p, []string{"loaded " + testFileSecretValue, "ok"})
+	got := svc.redactDiagnostics(context.Background(), "blog", p, logLines("loaded "+testFileSecretValue, "ok"))
 	assert.Equal(t, []string{"loaded [redacted]", "ok"}, got)
 }
 

@@ -424,7 +424,7 @@ func TestDeploy_Mockery_HTTPReadinessFailureKeepsOldGenerationServing(t *testing
 	// The failed candidate's claims are released: a candidate that never
 	// became effective must not keep a loopback reservation.
 	state.EXPECT().ReleaseBackendBinds(mock.Anything, "blog", "c-new").Return(nil).Once()
-	runtime.EXPECT().GetContainerLogs(mock.Anything, "c-new", false).Return(io.NopCloser(strings.NewReader("boom\n")), nil).Once()
+	runtime.EXPECT().GetContainerLogs(mock.Anything, "c-new", mock.Anything, false).Return(io.NopCloser(strings.NewReader("boom\n")), nil).Once()
 
 	svc := deployment.NewService(
 		deployment.Deps{State: state, Runtime: runtime, Images: images, Secrets: secrets},

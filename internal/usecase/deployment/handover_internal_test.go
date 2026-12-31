@@ -86,7 +86,7 @@ func TestDeployHandover(t *testing.T) {
 								}).Once()
 								runtime.EXPECT().InspectContainer(mock.Anything, "new").Return(&domain.Container{ID: "new", StartedAt: time.Now()}, nil).Once()
 								if failure == "ready" {
-									runtime.EXPECT().GetContainerLogs(mock.Anything, "new", false).Return(io.NopCloser(strings.NewReader("diagnostic\n")), nil).Once()
+									runtime.EXPECT().GetContainerLogs(mock.Anything, "new", failLogTailLines, false).Return(io.NopCloser(strings.NewReader("diagnostic\n")), nil).Once()
 								}
 							}
 						}

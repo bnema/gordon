@@ -1,12 +1,15 @@
 package middleware
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"bnema.dev/zerowrap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -250,4 +253,53 @@ func TestAccessLogger_PanicRecoveryChain_Captures500(t *testing.T) {
 	// AccessLogger must have captured the 500.
 	require.Len(t, mock.entries, 1)
 	assert.Equal(t, http.StatusInternalServerError, mock.entries[0].Status)
+}
+
+// The reverse proxy aborts the connection by panicking when a client or a
+// backend stops mid-response; such requests must still be logged.
+func TestLoggersRecordAbortedResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		write bool
+		want  int
+	}{{"after a partial response", true, http.StatusOK}, {"before any response", false, statusNoResponse}} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockAccessLogWriter{}
+			var buf bytes.Buffer
+			appLog := zerowrap.New(zerowrap.Config{Level: "info", Format: "json", Output: &buf})
+			chain := Chain(AccessLogger(mock, false, appLog, nil), PanicRecovery(appLog), RequestLogger(appLog))(
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if tc.write {
+						_, _ = w.Write([]byte("partial"))
+					}
+					panic(http.ErrAbortHandler)
+				}))
+			require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+				chain.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/download", nil))
+			})
+			require.Len(t, mock.entries, 1)
+			assert.Equal(t, tc.want, mock.entries[0].Status)
+			assert.Contains(t, buf.String(), `"path":"/download"`)
+		})
+	}
+}
+
+func TestLoggersBoundClientFields(t *testing.T) {
+	mock := &mockAccessLogWriter{}
+	huge := strings.Repeat("a", 100<<10)
+	handler := AccessLogger(mock, false, testLogger(), nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	req := httptest.NewRequest(http.MethodGet, "/"+huge+"?q="+huge, nil)
+	req.Host = huge
+	for _, header := range []string{"User-Agent", "Referer", "X-Request-ID"} {
+		req.Header.Set(header, huge)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Len(t, mock.entries, 1)
+	entry := mock.entries[0]
+	for _, field := range []string{entry.Host, entry.Path, entry.Query, entry.UserAgent, entry.Referer} {
+		assert.LessOrEqual(t, len(field), maxLoggedFieldBytes+len("[truncated]"))
+	}
+	assert.Len(t, entry.RequestID, 32, "an oversized client ID is replaced")
+	assert.Equal(t, entry.RequestID, rec.Header().Get("X-Request-ID"))
 }

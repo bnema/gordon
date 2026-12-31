@@ -17,6 +17,13 @@ import (
 // failLogTailLines bounds the log tail attached to service failures.
 const failLogTailLines = 50
 
+// Diagnostics are stored in the operation journal, in the state database all
+// apps share.
+const (
+	maxDiagnosticLineBytes = 4 << 10
+	maxDiagnosticBytes     = 64 << 10
+)
+
 // failLogTailTimeout bounds the diagnostics read of a failing container.
 const failLogTailTimeout = 10 * time.Second
 

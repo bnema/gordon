@@ -397,7 +397,7 @@ func TestRestart_FailedRebuildClearsTheInhibitionOfTheMissingContainer(t *testin
 	runtime.EXPECT().InspectContainer(mock.Anything, "c-rebuild").Return(&domain.Container{ID: "c-rebuild", Status: "running", StartedAt: executionStartedAt}, nil).Maybe()
 	runtime.EXPECT().GetContainerBackendBinds(mock.Anything, "c-rebuild", mock.Anything).Return(
 		[]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 18081, Protocol: domain.NetworkProtocolTCP}}, nil).Once()
-	runtime.EXPECT().GetContainerLogs(mock.Anything, "c-rebuild", false).Return(nil, assert.AnError).Once()
+	runtime.EXPECT().GetContainerLogs(mock.Anything, "c-rebuild", mock.Anything, false).Return(nil, assert.AnError).Once()
 	runtime.EXPECT().RemoveContainer(mock.Anything, "c-rebuild", true).Return(nil).Once()
 
 	svc := deployment.NewService(deployment.Deps{

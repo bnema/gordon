@@ -1,7 +1,6 @@
 package docker
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -14,11 +13,8 @@ import (
 
 	"github.com/bnema/gordon/internal/boundaries/out"
 	"github.com/bnema/gordon/internal/domain"
+	"github.com/bnema/gordon/pkg/loglines"
 )
-
-// maxLogLineBytes bounds one exported line; longer lines are truncated
-// so one runaway writer cannot exhaust memory.
-const maxLogLineBytes = 64 * 1024
 
 var _ out.ContainerLogStreamer = (*Runtime)(nil)
 
@@ -84,36 +80,13 @@ func (r *Runtime) StreamContainerLogs(ctx context.Context, containerID string, s
 // The reader is always drained so the demux copy never blocks.
 func scanLogLines(r *io.PipeReader, stream string, lines chan<- domain.ContainerLogLine, done chan<- struct{}) {
 	defer func() { done <- struct{}{} }()
-	reader := bufio.NewReaderSize(r, 4096)
-	for {
-		raw, err := readBoundedLine(reader)
-		if raw != "" {
-			lines <- parseTimestampedLine(raw, stream)
+	err := loglines.ReadAll(r, func(line loglines.Line) bool {
+		if line.Text != "" {
+			lines <- parseTimestampedLine(line.Text, stream)
 		}
-		if err != nil {
-			_ = r.CloseWithError(err)
-			return
-		}
-	}
-}
-
-// readBoundedLine returns one line without its newline, truncated to
-// maxLogLineBytes; the rest of an oversized line is discarded.
-func readBoundedLine(reader *bufio.Reader) (string, error) {
-	var b strings.Builder
-	for {
-		chunk, err := reader.ReadSlice('\n')
-		if room := maxLogLineBytes - b.Len(); room > 0 {
-			if len(chunk) > room {
-				chunk = chunk[:room]
-			}
-			b.Write(chunk)
-		}
-		if err == bufio.ErrBufferFull {
-			continue
-		}
-		return strings.TrimRight(b.String(), "\r\n"), err
-	}
+		return true
+	})
+	_ = r.CloseWithError(err)
 }
 
 // parseTimestampedLine splits the RFC3339Nano prefix Docker adds when

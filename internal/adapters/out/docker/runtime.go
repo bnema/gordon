@@ -878,8 +878,8 @@ func (r *Runtime) GetContainerLogsSince(ctx context.Context, containerID string,
 	return logs, nil
 }
 
-// GetContainerLogs gets container logs.
-func (r *Runtime) GetContainerLogs(ctx context.Context, containerID string, follow bool) (io.ReadCloser, error) {
+// GetContainerLogs returns the last tail log entries, then new ones with follow.
+func (r *Runtime) GetContainerLogs(ctx context.Context, containerID string, tail int, follow bool) (io.ReadCloser, error) {
 	ctx = zerowrap.CtxWithFields(ctx, map[string]any{
 		zerowrap.FieldLayer:    "adapter",
 		zerowrap.FieldAdapter:  "docker",
@@ -893,7 +893,7 @@ func (r *Runtime) GetContainerLogs(ctx context.Context, containerID string, foll
 		ShowStderr: true,
 		Follow:     follow,
 		Timestamps: true,
-		Tail:       "10000",
+		Tail:       strconv.Itoa(max(tail, 0)),
 	})
 	if err != nil {
 		if cerrdefs.IsNotFound(err) {

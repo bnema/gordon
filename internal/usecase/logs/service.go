@@ -2,10 +2,8 @@
 package logs
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +17,7 @@ import (
 	"github.com/bnema/gordon/internal/boundaries/out"
 	"github.com/bnema/gordon/internal/domain"
 	"github.com/bnema/gordon/pkg/childenv"
+	"github.com/bnema/gordon/pkg/loglines"
 )
 
 // appStateProvider resolves app services from the durable ACTIVE record.
@@ -87,12 +86,12 @@ func (s *Service) containerForService(ctx context.Context, ref string) (string, 
 // the ACTIVE container is gone and a replacement-pending inhibition names
 // it, the stop-before-start replacement has not published its successor
 // yet, so it reports ErrServiceReplacementInProgress instead of not-found.
-func (s *Service) openContainerLogs(ctx context.Context, ref string, follow bool) (io.ReadCloser, error) {
+func (s *Service) openContainerLogs(ctx context.Context, ref string, tail int, follow bool) (io.ReadCloser, error) {
 	containerID, err := s.containerForService(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
-	reader, err := s.runtime.GetContainerLogs(ctx, containerID, follow)
+	reader, err := s.runtime.GetContainerLogs(ctx, containerID, clampLines(tail), follow)
 	if err == nil {
 		return reader, nil
 	}
@@ -281,14 +280,14 @@ func (s *Service) seekToEndForFileFollow(file *os.File) error {
 
 func (s *Service) streamFileFollowLogs(ctx context.Context, file *os.File, ch chan<- string) {
 	log := zerowrap.FromCtx(ctx)
-	reader := bufio.NewReader(file)
+	reader := loglines.NewReader(file)
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
-		line, err := reader.ReadString('\n')
+		line, err := reader.Next()
 		if err != nil {
 			if err == io.EOF {
 				time.Sleep(100 * time.Millisecond)
@@ -298,8 +297,7 @@ func (s *Service) streamFileFollowLogs(ctx context.Context, file *os.File, ch ch
 			return
 		}
 
-		line = strings.TrimRight(line, "\n\r")
-		if !sendLogLineWithChannel(ctx, ch, line) {
+		if !sendLogLineWithChannel(ctx, ch, line.Text) {
 			return
 		}
 	}
@@ -320,17 +318,25 @@ func (s *Service) getProcessLogsFromJournal(ctx context.Context, lines int) ([]s
 		return nil, err
 	}
 
-	args := []string{"-u", "gordon", "-n", strconv.Itoa(lines), "--no-pager", "-o", "cat"}
+	args := []string{"-u", "gordon", "-n", strconv.Itoa(clampLines(lines)), "--no-pager", "-o", "cat"}
 	if userScope {
 		args = append([]string{"--user"}, args...)
 	}
 
-	out, err := execCommandContext(ctx, "journalctl", args...).Output()
+	cmd := execCommandContext(ctx, "journalctl", args...) // #nosec G204 -- internal args only
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		return nil, fmt.Errorf("failed to open journalctl stdout: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("failed to start journalctl: %w", err)
+	}
+	// Wait closes the pipe, so a failed read cannot leave journalctl blocked.
+	result, readErr := tailLines(stdout, lines)
+	if err := errors.Join(readErr, cmd.Wait()); err != nil {
 		return nil, fmt.Errorf("failed to read journalctl logs: %w", err)
 	}
-
-	return outputLines(out), nil
+	return result, nil
 }
 
 func (s *Service) followProcessLogsFromJournal(ctx context.Context, initialLines int) (<-chan string, error) {
@@ -341,7 +347,7 @@ func (s *Service) followProcessLogsFromJournal(ctx context.Context, initialLines
 
 	args := []string{
 		"-u", "gordon",
-		"-n", strconv.Itoa(initialLines),
+		"-n", strconv.Itoa(clampLines(initialLines)),
 		"--no-pager",
 		"-o", "cat",
 		"-f",
@@ -368,16 +374,9 @@ func (s *Service) followProcessLogsFromJournal(ctx context.Context, initialLines
 		defer stdout.Close()
 		defer cmd.Wait() //nolint:errcheck // best-effort cleanup
 
-		scanner := bufio.NewScanner(stdout)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-
-		for scanner.Scan() {
-			select {
-			case ch <- scanner.Text():
-			case <-ctx.Done():
-				return
-			}
-		}
+		_ = loglines.ReadAll(stdout, func(line loglines.Line) bool {
+			return sendLogLineWithChannel(ctx, ch, line.Text)
+		})
 	}()
 
 	return ch, nil
@@ -416,14 +415,6 @@ func hasJournalctlLogs(ctx context.Context, userService bool) (bool, error) {
 	return len(bytes.TrimSpace(out)) > 0, nil
 }
 
-func outputLines(out []byte) []string {
-	trimmed := strings.TrimRight(string(out), "\n\r")
-	if trimmed == "" {
-		return []string{}
-	}
-	return strings.Split(trimmed, "\n")
-}
-
 // validateDomain checks that domain is safe for use in logs and error messages.
 func validateDomain(domain string) error {
 	if domain == "" {
@@ -455,24 +446,20 @@ func (s *Service) GetContainerLogs(ctx context.Context, domain string, lines int
 	})
 	log := zerowrap.FromCtx(ctx)
 
-	reader, err := s.openContainerLogs(ctx, domain, false)
+	reader, err := s.openContainerLogs(ctx, domain, lines, false)
 	if err != nil {
 		return nil, err
 	}
 	defer reader.Close()
 
-	// Parse Docker log stream and get lines
-	logLines, err := parseDockerLogs(reader)
-	if err != nil {
+	tail := loglines.NewTail(clampLines(lines), maxTailBytes)
+	if err := loglines.DecodeContainer(reader, func(line loglines.Line) bool {
+		tail.Add(line)
+		return true
+	}); err != nil {
 		return nil, log.WrapErr(err, "failed to parse container logs")
 	}
-
-	// Return last N lines
-	if len(logLines) > lines {
-		logLines = logLines[len(logLines)-lines:]
-	}
-
-	return logLines, nil
+	return tail.Strings(), nil
 }
 
 // FollowContainerLogs returns a channel that streams container log lines.
@@ -489,7 +476,7 @@ func (s *Service) FollowContainerLogs(ctx context.Context, domain string, initia
 	})
 	log := zerowrap.FromCtx(ctx)
 
-	reader, err := s.openContainerLogs(ctx, domain, true)
+	reader, err := s.openContainerLogs(ctx, domain, initialLines, true)
 	if err != nil {
 		return nil, err
 	}
@@ -500,8 +487,9 @@ func (s *Service) FollowContainerLogs(ctx context.Context, domain string, initia
 		defer close(ch)
 		defer reader.Close()
 
-		// Stream Docker logs
-		err := streamDockerLogs(ctx, reader, ch)
+		err := loglines.DecodeContainer(reader, func(line loglines.Line) bool {
+			return sendLogLineWithChannel(ctx, ch, line.Text)
+		})
 		if err != nil && ctx.Err() == nil {
 			log.Warn().Err(err).Msg("error streaming container logs")
 		}
@@ -510,149 +498,27 @@ func (s *Service) FollowContainerLogs(ctx context.Context, domain string, initia
 	return ch, nil
 }
 
-// maxTailLines bounds the ring buffer allocated by tailLines.
-const maxTailLines = 10000
+// Limits of one log read. The byte limit bounds the memory a reader holds,
+// whatever the size of the lines a workload or an HTTP client produced.
+const (
+	maxTailLines = 10000
+	maxTailBytes = 8 << 20
+)
 
-// tailLines reads the last N lines from a file using a ring buffer.
-func tailLines(file *os.File, n int) ([]string, error) {
-	if n <= 0 {
+func clampLines(n int) int { return min(max(n, 0), maxTailLines) }
+
+// tailLines reads the last n lines from r.
+func tailLines(r io.Reader, n int) ([]string, error) {
+	n = clampLines(n)
+	if n == 0 {
 		return []string{}, nil
 	}
-	if n > maxTailLines {
-		n = maxTailLines
-	}
-
-	// Seek to beginning
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
+	tail := loglines.NewTail(n, maxTailBytes)
+	if err := loglines.ReadAll(r, func(line loglines.Line) bool {
+		tail.Add(line)
+		return true
+	}); err != nil {
 		return nil, err
 	}
-
-	scanner := bufio.NewScanner(file)
-	buffer := make([]string, n)
-	index := 0
-	total := 0
-
-	for scanner.Scan() {
-		buffer[index] = scanner.Text()
-		index = (index + 1) % n
-		total++
-	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-
-	if total == 0 {
-		return []string{}, nil
-	}
-
-	// Build result in correct order
-	var result []string
-	if total <= n {
-		result = make([]string, total)
-		for i := 0; i < total; i++ {
-			result[i] = buffer[i]
-		}
-	} else {
-		result = make([]string, n)
-		for i := 0; i < n; i++ {
-			result[i] = buffer[(index+i)%n]
-		}
-	}
-
-	return result, nil
-}
-
-// parseDockerLogs parses Docker multiplexed log stream and returns lines.
-// Docker logs have an 8-byte header: [stream type (1), padding (3), size (4)]
-func parseDockerLogs(reader io.Reader) ([]string, error) {
-	var lines []string
-	header := make([]byte, 8)
-
-	for {
-		// Read header
-		_, err := io.ReadFull(reader, header)
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return lines, nil // Return what we have
-		}
-
-		// Get payload size from header (big endian)
-		size := binary.BigEndian.Uint32(header[4:8])
-		if size == 0 {
-			continue
-		}
-
-		// Read payload
-		payload := make([]byte, size)
-		_, err = io.ReadFull(reader, payload)
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return lines, nil
-		}
-
-		// Split by newlines and add to result
-		content := strings.TrimRight(string(payload), "\n\r")
-		for _, line := range strings.Split(content, "\n") {
-			if line != "" {
-				lines = append(lines, line)
-			}
-		}
-	}
-
-	return lines, nil
-}
-
-// streamDockerLogs streams Docker multiplexed log stream to a channel.
-func streamDockerLogs(ctx context.Context, reader io.Reader, ch chan<- string) error {
-	header := make([]byte, 8)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		// Read header
-		_, err := io.ReadFull(reader, header)
-		if err != nil {
-			if err == io.EOF {
-				return nil
-			}
-			return err
-		}
-
-		// Get payload size
-		size := binary.BigEndian.Uint32(header[4:8])
-		if size == 0 {
-			continue
-		}
-
-		// Read payload
-		payload := make([]byte, size)
-		_, err = io.ReadFull(reader, payload)
-		if err != nil {
-			if err == io.EOF {
-				return nil
-			}
-			return err
-		}
-
-		// Split by newlines and send to channel
-		content := strings.TrimRight(string(payload), "\n\r")
-		for _, line := range strings.Split(content, "\n") {
-			if line != "" {
-				select {
-				case ch <- line:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-		}
-	}
+	return tail.Strings(), nil
 }

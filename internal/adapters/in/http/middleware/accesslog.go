@@ -39,52 +39,57 @@ func AccessLogger(writer out.AccessLogWriter, excludeHealthChecks bool, log zero
 			// original remote address before any mutation.
 			clientIP := GetClientIP(r, trustedNets)
 
+			// Deferred without recover: a handler that aborts the connection
+			// panics, and that request must be logged too.
+			returned := false
+			defer func() {
+				// The User-Agent alone is client-controlled, and a loopback peer can
+				// be a local tunnel carrying public traffic: both must match, on the
+				// direct peer, or clients could stay out of the log.
+				if excludeHealthChecks && httphelper.IsLocalhostRequest(r) &&
+					strings.HasPrefix(r.UserAgent(), out.HealthCheckUserAgentPrefix) {
+					return
+				}
+				writeAccessLog(writer, log, newAccessLogEntry(r, rw, start, clientIP, requestID, rw.loggedStatus(returned)))
+			}()
 			next.ServeHTTP(rw, r)
-
-			// Apply health-check exclusion after the response so the request
-			// always completes — we just skip writing the log entry.
-			// The User-Agent alone is client-controlled, and a loopback peer can
-			// be a local tunnel carrying public traffic: both must match, on the
-			// direct peer, or clients could stay out of the log.
-			if excludeHealthChecks && httphelper.IsLocalhostRequest(r) &&
-				strings.HasPrefix(r.UserAgent(), out.HealthCheckUserAgentPrefix) {
-				return
-			}
-
-			// Capture end time once; use it for both duration and entry timestamp
-			// so the two values are derived from the same instant.
-			end := time.Now()
-			durationMS := float64(end.Sub(start).Microseconds()) / 1000.0
-
-			entry := out.AccessLogEntry{
-				Time:       end.UTC(),
-				ClientIP:   clientIP,
-				Method:     r.Method,
-				Host:       r.Host,
-				Path:       r.URL.Path,
-				Query:      sanitizeLoggedQuery(r.URL.RawQuery),
-				Status:     rw.StatusCode(),
-				BytesSent:  rw.BytesWritten(),
-				DurationMS: durationMS,
-				UserAgent:  r.UserAgent(),
-				Referer:    sanitizeLoggedReferer(r.Referer()),
-				RequestID:  requestID,
-				Proto:      r.Proto,
-			}
-
-			if err := writer.Write(entry); err != nil {
-				log.Warn().
-					Str(zerowrap.FieldLayer, "adapter").
-					Str(zerowrap.FieldAdapter, "http").
-					Str(zerowrap.FieldRequestID, requestID).
-					Str(zerowrap.FieldMethod, r.Method).
-					Str(zerowrap.FieldPath, r.URL.Path).
-					Int(zerowrap.FieldStatus, rw.StatusCode()).
-					Str(zerowrap.FieldClientIP, clientIP).
-					Err(err).
-					Msg("access log write failed")
-			}
+			returned = true
 		})
+	}
+}
+
+func newAccessLogEntry(r *http.Request, rw *ResponseWriter, start time.Time, clientIP, requestID string, status int) out.AccessLogEntry {
+	// One end time for both the duration and the timestamp of the entry.
+	end := time.Now()
+	return out.AccessLogEntry{
+		Time:       end.UTC(),
+		ClientIP:   clientIP,
+		Method:     r.Method,
+		Host:       truncateLogged(r.Host),
+		Path:       truncateLogged(r.URL.Path),
+		Query:      truncateLogged(sanitizeLoggedQuery(r.URL.RawQuery)),
+		Status:     status,
+		BytesSent:  rw.BytesWritten(),
+		DurationMS: float64(end.Sub(start).Microseconds()) / 1000.0,
+		UserAgent:  truncateLogged(r.UserAgent()),
+		Referer:    truncateLogged(sanitizeLoggedReferer(r.Referer())),
+		RequestID:  requestID,
+		Proto:      r.Proto,
+	}
+}
+
+func writeAccessLog(writer out.AccessLogWriter, log zerowrap.Logger, entry out.AccessLogEntry) {
+	if err := writer.Write(entry); err != nil {
+		log.Warn().
+			Str(zerowrap.FieldLayer, "adapter").
+			Str(zerowrap.FieldAdapter, "http").
+			Str(zerowrap.FieldRequestID, entry.RequestID).
+			Str(zerowrap.FieldMethod, entry.Method).
+			Str(zerowrap.FieldPath, entry.Path).
+			Int(zerowrap.FieldStatus, entry.Status).
+			Str(zerowrap.FieldClientIP, entry.ClientIP).
+			Err(err).
+			Msg("access log write failed")
 	}
 }
 

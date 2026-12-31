@@ -2,7 +2,9 @@ package deployment
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 
 	outmocks "github.com/bnema/gordon/internal/boundaries/out/mocks"
 	"github.com/bnema/gordon/internal/domain"
+	"github.com/bnema/gordon/pkg/loglines"
 )
 
 // readySpec is an HTTP service whose readiness fails fast.
@@ -109,7 +112,7 @@ func TestRedactDiagnostics_RemovesSecretValues(t *testing.T) {
 		Name: "web", Secrets: map[string]string{"DATABASE_URL": "database-url"},
 	}}
 
-	got := svc.redactDiagnostics(context.Background(), "blog", p, []string{"connect failed for supersecret", "still running"})
+	got := svc.redactDiagnostics(context.Background(), "blog", p, logLines("connect failed for supersecret", "still running"))
 
 	assert.Equal(t, []string{"connect failed for [redacted]", "still running"}, got)
 }
@@ -127,7 +130,7 @@ func TestRedactDiagnostics_DropsWhenSecretUnreadable(t *testing.T) {
 		Name: "web", Secrets: map[string]string{"DATABASE_URL": "database-url"},
 	}}
 
-	assert.Nil(t, svc.redactDiagnostics(context.Background(), "blog", p, []string{"supersecret leaked"}))
+	assert.Nil(t, svc.redactDiagnostics(context.Background(), "blog", p, logLines("supersecret leaked")))
 }
 
 // TestStopService_StopFailureSurfaces proves a runtime stop failure is
@@ -179,5 +182,34 @@ func TestRedactDiagnostics_MatchesMultilineValuesPerLine(t *testing.T) {
 	svc := NewService(Deps{State: state, Secrets: secrets}, zerowrap.Default())
 	p := pinnedService{name: "web", spec: domain.AppService{Name: "web", Secrets: map[string]string{"KEY": "key"}}}
 	assert.Equal(t, []string{"a [redacted]", "[redacted] b"},
-		svc.redactDiagnostics(t.Context(), "blog", p, []string{"a KEY-LINE-1", "KEY-LINE-2 b"}))
+		svc.redactDiagnostics(t.Context(), "blog", p, logLines("a KEY-LINE-1", "KEY-LINE-2 b")))
+}
+
+func logLines(texts ...string) []loglines.Line {
+	lines := make([]loglines.Line, len(texts))
+	for i, text := range texts {
+		lines[i] = loglines.Line{Text: text}
+	}
+	return lines
+}
+
+func TestBoundDiagnostics(t *testing.T) {
+	lines := make([]string, failLogTailLines)
+	for i := range lines {
+		lines[i] = strings.Repeat("\x01", 1000) + strings.Repeat("x", 64<<10)
+	}
+	lines[len(lines)-1] = "\x1b[31mlast\tline\x00"
+	got := boundDiagnostics(lines)
+	require.Equal(t, "[31mlast\tline", got[len(got)-1])
+	encoded, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.Less(t, len(encoded), 2*maxDiagnosticBytes)
+	require.Greater(t, len(got), 10)
+	require.NotContains(t, got[0], "\x01")
+}
+
+func TestRedactCutSecret(t *testing.T) {
+	values := []string{"supersecret", "short"}
+	require.Equal(t, "token=[redacted]", redactCutSecret("token=supersec", values))
+	require.Equal(t, "nothing here", redactCutSecret("nothing here", values))
 }

@@ -733,8 +733,8 @@ func (_c *MockContainerRuntime_GetContainerHealthStatus_Call) RunAndReturn(run f
 }
 
 // GetContainerLogs provides a mock function for the type MockContainerRuntime
-func (_mock *MockContainerRuntime) GetContainerLogs(ctx context.Context, containerID string, follow bool) (io.ReadCloser, error) {
-	ret := _mock.Called(ctx, containerID, follow)
+func (_mock *MockContainerRuntime) GetContainerLogs(ctx context.Context, containerID string, tail int, follow bool) (io.ReadCloser, error) {
+	ret := _mock.Called(ctx, containerID, tail, follow)
 
 	if len(ret) == 0 {
 		panic("no return value specified for GetContainerLogs")
@@ -742,18 +742,18 @@ func (_mock *MockContainerRuntime) GetContainerLogs(ctx context.Context, contain
 
 	var r0 io.ReadCloser
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, bool) (io.ReadCloser, error)); ok {
-		return returnFunc(ctx, containerID, follow)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, bool) (io.ReadCloser, error)); ok {
+		return returnFunc(ctx, containerID, tail, follow)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, bool) io.ReadCloser); ok {
-		r0 = returnFunc(ctx, containerID, follow)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, bool) io.ReadCloser); ok {
+		r0 = returnFunc(ctx, containerID, tail, follow)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(io.ReadCloser)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, bool) error); ok {
-		r1 = returnFunc(ctx, containerID, follow)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, int, bool) error); ok {
+		r1 = returnFunc(ctx, containerID, tail, follow)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -768,12 +768,13 @@ type MockContainerRuntime_GetContainerLogs_Call struct {
 // GetContainerLogs is a helper method to define mock.On call
 //   - ctx context.Context
 //   - containerID string
+//   - tail int
 //   - follow bool
-func (_e *MockContainerRuntime_Expecter) GetContainerLogs(ctx any, containerID any, follow any) *MockContainerRuntime_GetContainerLogs_Call {
-	return &MockContainerRuntime_GetContainerLogs_Call{Call: _e.mock.On("GetContainerLogs", ctx, containerID, follow)}
+func (_e *MockContainerRuntime_Expecter) GetContainerLogs(ctx any, containerID any, tail any, follow any) *MockContainerRuntime_GetContainerLogs_Call {
+	return &MockContainerRuntime_GetContainerLogs_Call{Call: _e.mock.On("GetContainerLogs", ctx, containerID, tail, follow)}
 }
 
-func (_c *MockContainerRuntime_GetContainerLogs_Call) Run(run func(ctx context.Context, containerID string, follow bool)) *MockContainerRuntime_GetContainerLogs_Call {
+func (_c *MockContainerRuntime_GetContainerLogs_Call) Run(run func(ctx context.Context, containerID string, tail int, follow bool)) *MockContainerRuntime_GetContainerLogs_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -783,14 +784,19 @@ func (_c *MockContainerRuntime_GetContainerLogs_Call) Run(run func(ctx context.C
 		if args[1] != nil {
 			arg1 = args[1].(string)
 		}
-		var arg2 bool
+		var arg2 int
 		if args[2] != nil {
-			arg2 = args[2].(bool)
+			arg2 = args[2].(int)
+		}
+		var arg3 bool
+		if args[3] != nil {
+			arg3 = args[3].(bool)
 		}
 		run(
 			arg0,
 			arg1,
 			arg2,
+			arg3,
 		)
 	})
 	return _c
@@ -801,7 +807,7 @@ func (_c *MockContainerRuntime_GetContainerLogs_Call) Return(readCloser io.ReadC
 	return _c
 }
 
-func (_c *MockContainerRuntime_GetContainerLogs_Call) RunAndReturn(run func(ctx context.Context, containerID string, follow bool) (io.ReadCloser, error)) *MockContainerRuntime_GetContainerLogs_Call {
+func (_c *MockContainerRuntime_GetContainerLogs_Call) RunAndReturn(run func(ctx context.Context, containerID string, tail int, follow bool) (io.ReadCloser, error)) *MockContainerRuntime_GetContainerLogs_Call {
 	_c.Call.Return(run)
 	return _c
 }

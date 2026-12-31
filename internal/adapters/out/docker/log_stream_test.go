@@ -1,12 +1,10 @@
 package docker
 
 import (
-	"bufio"
 	"context"
 	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -65,19 +63,6 @@ func TestRuntime_StreamContainerLogs_NotFound(t *testing.T) {
 	err := runtime.StreamContainerLogs(context.Background(), "gone", time.Time{}, func(domain.ContainerLogLine) {})
 
 	assert.ErrorIs(t, err, domain.ErrContainerNotFound)
-}
-
-func TestReadBoundedLine_TruncatesOversizedLines(t *testing.T) {
-	long := strings.Repeat("x", maxLogLineBytes+100)
-	reader := bufio.NewReaderSize(strings.NewReader(long+"\nnext\n"), 16)
-
-	first, err := readBoundedLine(reader)
-	require.NoError(t, err)
-	second, err := readBoundedLine(reader)
-	require.NoError(t, err)
-
-	assert.Len(t, first, maxLogLineBytes)
-	assert.Equal(t, "next", second)
 }
 
 func TestParseTimestampedLine_KeepsBodyWithoutTimestamp(t *testing.T) {

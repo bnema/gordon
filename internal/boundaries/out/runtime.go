@@ -34,7 +34,7 @@ type ContainerRuntime interface {
 	// Container inspection
 	ListContainers(ctx context.Context, all bool) ([]*domain.Container, error)
 	InspectContainer(ctx context.Context, containerID string) (*domain.Container, error)
-	GetContainerLogs(ctx context.Context, containerID string, follow bool) (io.ReadCloser, error)
+	GetContainerLogs(ctx context.Context, containerID string, tail int, follow bool) (io.ReadCloser, error)
 	// GetContainerLogsSince returns logs emitted at or after since, so
 	// readiness can scope a probe to the current execution of one
 	// exact container ID. A missing container reports the

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +24,7 @@ type ResponseWriter struct {
 	http.ResponseWriter
 	statusCode int
 	bytes      int
+	responded  bool
 }
 
 // NewResponseWriter creates a new wrapped response writer.
@@ -36,11 +38,13 @@ func NewResponseWriter(w http.ResponseWriter) *ResponseWriter {
 // WriteHeader captures the status code.
 func (rw *ResponseWriter) WriteHeader(code int) {
 	rw.statusCode = code
+	rw.responded = rw.responded || code >= http.StatusOK || code == http.StatusSwitchingProtocols
 	rw.ResponseWriter.WriteHeader(code)
 }
 
 // Write captures bytes written.
 func (rw *ResponseWriter) Write(b []byte) (int, error) {
+	rw.responded = true
 	n, err := rw.ResponseWriter.Write(b)
 	rw.bytes += n
 	return n, err
@@ -48,6 +52,19 @@ func (rw *ResponseWriter) Write(b []byte) (int, error) {
 
 // StatusCode returns the captured status code.
 func (rw *ResponseWriter) StatusCode() int {
+	return rw.statusCode
+}
+
+// statusNoResponse is logged when a handler aborted the connection before it
+// sent any response. It is never sent to a client.
+const statusNoResponse = 499
+
+// loggedStatus returns the status to log for a handler that did or did not
+// return normally.
+func (rw *ResponseWriter) loggedStatus(returned bool) int {
+	if !returned && !rw.responded {
+		return statusNoResponse
+	}
 	return rw.statusCode
 }
 
@@ -68,12 +85,38 @@ func (rw *ResponseWriter) Unwrap() http.ResponseWriter {
 	return rw.ResponseWriter
 }
 
-// ensureRequestID returns the X-Request-ID from the request if present, or generates
-// a new one. It sets X-Request-ID on both the request and response headers and returns
+const (
+	maxRequestIDBytes   = 128
+	maxLoggedFieldBytes = 2 << 10
+)
+
+// truncateLogged bounds a client-controlled value: headers may hold up to
+// 1 MiB, and one request must not write that much to the logs.
+func truncateLogged(value string) string {
+	if len(value) <= maxLoggedFieldBytes {
+		return value
+	}
+	return strings.ToValidUTF8(value[:maxLoggedFieldBytes], "") + "[truncated]"
+}
+
+func validRequestID(id string) bool {
+	if id == "" || len(id) > maxRequestIDBytes {
+		return false
+	}
+	for i := range len(id) {
+		if id[i] <= ' ' || id[i] > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+// ensureRequestID returns the X-Request-ID from the request if it is short
+// printable text, or generates a new one. It sets X-Request-ID on both the request and response headers and returns
 // the ID along with the (potentially updated) request.
 func ensureRequestID(w http.ResponseWriter, r *http.Request) (string, *http.Request) {
 	requestID := r.Header.Get("X-Request-ID")
-	if requestID == "" {
+	if !validRequestID(requestID) {
 		requestID = generateRequestID()
 		r.Header.Set("X-Request-ID", requestID)
 	}
@@ -118,31 +161,35 @@ func RequestLogger(log zerowrap.Logger, trustedNets ...[]*net.IPNet) func(http.H
 			ctx := zerowrap.WithCtx(r.Context(), reqLog)
 			r = r.WithContext(ctx)
 
-			// Call the next handler
+			// Deferred without recover: a handler that aborts the connection
+			// panics, and that request must be logged too.
+			returned := false
+			defer func() {
+				logRequest(reqLog, r, rw, requestID, clientIP, rw.loggedStatus(returned), time.Since(start))
+			}()
 			next.ServeHTTP(rw, r)
-
-			// Calculate duration
-			duration := time.Since(start)
-
-			// Log the request (use reqLog to include trace_id/span_id)
-			reqLog.Info().
-				Str(zerowrap.FieldLayer, "adapter").
-				Str(zerowrap.FieldAdapter, "http").
-				Str("request_id", requestID).
-				Str(zerowrap.FieldMethod, r.Method).
-				Str(zerowrap.FieldPath, r.URL.Path).
-				Str("query", sanitizeLoggedQuery(r.URL.RawQuery)).
-				Str(zerowrap.FieldHost, r.Host).
-				Str("user_agent", r.UserAgent()).
-				Str("referer", sanitizeLoggedReferer(r.Referer())).
-				Str(zerowrap.FieldClientIP, clientIP).
-				Int(zerowrap.FieldStatus, rw.StatusCode()).
-				Int("bytes", rw.BytesWritten()).
-				Dur(zerowrap.FieldDuration, duration).
-				Str("proto", r.Proto).
-				Msg("HTTP request")
+			returned = true
 		})
 	}
+}
+
+func logRequest(log zerowrap.Logger, r *http.Request, rw *ResponseWriter, requestID, clientIP string, status int, duration time.Duration) {
+	log.Info().
+		Str(zerowrap.FieldLayer, "adapter").
+		Str(zerowrap.FieldAdapter, "http").
+		Str("request_id", requestID).
+		Str(zerowrap.FieldMethod, r.Method).
+		Str(zerowrap.FieldPath, truncateLogged(r.URL.Path)).
+		Str("query", truncateLogged(sanitizeLoggedQuery(r.URL.RawQuery))).
+		Str(zerowrap.FieldHost, truncateLogged(r.Host)).
+		Str("user_agent", truncateLogged(r.UserAgent())).
+		Str("referer", truncateLogged(sanitizeLoggedReferer(r.Referer()))).
+		Str(zerowrap.FieldClientIP, clientIP).
+		Int(zerowrap.FieldStatus, status).
+		Int("bytes", rw.BytesWritten()).
+		Dur(zerowrap.FieldDuration, duration).
+		Str("proto", r.Proto).
+		Msg("HTTP request")
 }
 
 // fallbackCounter ensures uniqueness when crypto/rand is unavailable.
@@ -173,8 +220,8 @@ func PanicRecovery(log zerowrap.Logger) func(http.Handler) http.Handler {
 						Str(zerowrap.FieldAdapter, "http").
 						Interface("panic", err).
 						Str(zerowrap.FieldMethod, r.Method).
-						Str(zerowrap.FieldPath, r.URL.Path).
-						Str(zerowrap.FieldHost, r.Host).
+						Str(zerowrap.FieldPath, truncateLogged(r.URL.Path)).
+						Str(zerowrap.FieldHost, truncateLogged(r.Host)).
 						Msg("panic recovered")
 
 					w.Header().Set("Content-Type", "application/json")
