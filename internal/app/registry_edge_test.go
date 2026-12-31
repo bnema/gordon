@@ -67,6 +67,44 @@ func TestRegistryEdge_AllowlistSeesRealClient(t *testing.T) {
 	}
 }
 
+// A loopback peer of the public edge is a local proxy or tunnel: it must not
+// open the allowlist to the clients it carries.
+func TestRegistryEdge_AllowlistLoopbackPeers(t *testing.T) {
+	paths := []string{"/v2/", "/auth/token"}
+	allow := func(ips ...string) func(*Config) {
+		return func(cfg *Config) { cfg.Server.RegistryAllowedIPs = ips }
+	}
+
+	listener, httpEdge, edge := registryEdge(t, allow("100.64.0.0/10"))
+	for _, path := range paths {
+		for _, peer := range []string{"127.0.0.1", "::1"} {
+			assert.Equal(t, http.StatusForbidden, edgeGet(edge, peer, path).Code, "%s %s: unlisted loopback peer", peer, path)
+			assert.Equal(t, http.StatusUnauthorized, edgeGet(listener, peer, path).Code, "%s %s: direct listener", peer, path)
+		}
+	}
+	plain := func(r *http.Request) { r.TLS = nil }
+	assert.Equal(t, http.StatusForbidden, edgeGet(httpEdge, "127.0.0.1", "/v2/", plain).Code, "cleartext edge")
+
+	_, _, edge = registryEdge(t, allow("127.0.0.1"))
+	for _, path := range paths {
+		assert.Equal(t, http.StatusUnauthorized, edgeGet(edge, "127.0.0.1", path).Code, "%s: listed loopback peer", path)
+	}
+
+	listener, _, edge = registryEdge(t, func(cfg *Config) {
+		cfg.Server.RegistryAllowedIPs = []string{"100.64.0.0/10"}
+		cfg.API.RateLimit.TrustedProxies = []string{"127.0.0.1"}
+	})
+	via := func(ip string) func(*http.Request) {
+		return func(r *http.Request) { r.Header.Set("X-Forwarded-For", ip) }
+	}
+	for name, h := range map[string]http.Handler{"listener": listener, "edge": edge} {
+		for _, path := range paths {
+			assert.Equal(t, http.StatusUnauthorized, edgeGet(h, "127.0.0.1", path, via("100.64.0.9")).Code, "%s %s: listed client", name, path)
+			assert.Equal(t, http.StatusForbidden, edgeGet(h, "127.0.0.1", path, via("203.0.113.10")).Code, "%s %s: unlisted client", name, path)
+		}
+	}
+}
+
 func TestRegistryEdge_ClientsHaveSeparateRateLimits(t *testing.T) {
 	for _, path := range []string{"/v2/", "/auth/token", "/admin/status"} {
 		synctest.Test(t, func(t *testing.T) {
