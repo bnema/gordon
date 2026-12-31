@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -67,44 +68,50 @@ type addrConn struct {
 
 func (c addrConn) RemoteAddr() net.Addr { return c.remote }
 
+// The connections stay open in the smart TCP sniffer, which waits for their
+// first bytes: no listener or backend is needed, so the test runs in a bubble.
 func TestEntryPointLimitsConnectionsPerSource(t *testing.T) {
-	backend := startTCPEchoServer(t, 0)
-	graph := tcpGraph(t, freeTCPAddress(t), backend.address)
-	graph.Options.TCP.MaxConnectionsPerSource = 2
-	graph.Options.SourceLimitExempt = []netip.Prefix{netip.MustParsePrefix("198.51.100.1/32")}
-	manager := NewManager()
-	require.NoError(t, manager.Apply(t.Context(), &graph))
-	defer shutdownManager(t, manager)
-	runtime := tcpRuntimeForTest(t, manager, graph.EntryPoints[0].Name)
+	synctest.Test(t, func(t *testing.T) {
+		graph := tcpGraph(t, "127.0.0.1:443", "127.0.0.1:8080")
+		graph.EntryPoints[0].Protocol = domain.EntryPointProtocolSmartTCP
+		graph.Options.TCP.MaxConnectionsPerSource = 2
+		graph.Options.SourceLimitExempt = []netip.Prefix{netip.MustParsePrefix("198.51.100.1/32")}
+		manager := NewManager()
+		manager.snapshot.Store(&graph)
+		runtime := newEntryPointRuntime(t.Context(), manager, graph.EntryPoints[0], nil, nil, nil)
+		manager.listeners[graph.EntryPoints[0].Name] = runtime
 
-	connect := func(ip string) net.Conn {
-		client, server := net.Pipe()
-		t.Cleanup(func() { _ = client.Close() })
-		runtime.activeWG.Add(1)
-		go runtime.handleTCPConn(addrConn{Conn: server, remote: &net.TCPAddr{IP: net.ParseIP(ip), Port: 1234}})
-		return client
-	}
-	active := func(want int64) {
-		t.Helper()
-		require.Eventually(t, func() bool { return manager.Status().Counters.ActiveTCPConnections == want }, 2*time.Second, 5*time.Millisecond)
-	}
-	first := connect("203.0.113.1")
-	active(1)
-	connect("203.0.113.1")
-	active(2)
-	connect("203.0.113.1")
-	require.Eventually(t, func() bool { return manager.Status().Counters.TotalRefused == 1 }, 2*time.Second, 5*time.Millisecond)
-	connect("203.0.113.2")
-	active(3)
-	for range 3 {
-		connect("198.51.100.1")
-	}
-	active(6)
-	require.NoError(t, first.Close())
-	active(5)
-	connect("203.0.113.1")
-	active(6)
-	require.EqualValues(t, 1, manager.Status().Counters.TotalRefused)
+		connect := func(ip string) net.Conn {
+			client, server := net.Pipe()
+			t.Cleanup(func() { _ = client.Close() })
+			runtime.activeWG.Add(1)
+			go runtime.handleTCPConn(addrConn{Conn: server, remote: &net.TCPAddr{IP: net.ParseIP(ip), Port: 1234}})
+			return client
+		}
+		active := func(want int64) {
+			t.Helper()
+			synctest.Wait()
+			require.Equal(t, want, manager.Status().Counters.ActiveTCPConnections)
+		}
+		first := connect("203.0.113.1")
+		active(1)
+		connect("203.0.113.1")
+		active(2)
+		connect("203.0.113.1")
+		active(2)
+		require.EqualValues(t, 1, manager.Status().Counters.TotalRefused)
+		connect("203.0.113.2")
+		active(3)
+		for range 3 {
+			connect("198.51.100.1")
+		}
+		active(6)
+		require.NoError(t, first.Close())
+		active(5)
+		connect("203.0.113.1")
+		active(6)
+		require.EqualValues(t, 1, manager.Status().Counters.TotalRefused)
+	})
 }
 
 func TestUDPLimitsSessionsPerSource(t *testing.T) {
