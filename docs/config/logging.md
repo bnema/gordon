@@ -62,8 +62,10 @@ The accepted `logging.container_logs` configuration fields are currently not con
 | `access_log.max_size` | int | `100` | Max file size in MB for file output |
 | `access_log.max_backups` | int | `3` | Old files to keep for file output |
 | `access_log.max_age` | int | `28` | Days to keep file output |
-| `access_log.exclude_health_checks` | bool | `true` | Skip requests from the local Gordon health prober |
+| `access_log.exclude_health_checks` | bool | `true` | Skip health checks made on the Gordon host: requests from a loopback peer with a `Gordon-HealthCheck/` User-Agent |
 | `access_log.syslog_identifier` | string | `"gordon-access"` | Journald identifier |
+
+`exclude_health_checks` never skips a request that carries a forwarding header (`X-Forwarded-For`, `Forwarded`, `X-Real-Ip`, `Cf-Connecting-Ip`, `Via`) or comes from a peer listed in `api.rate_limit.trusted_proxies`, so clients behind a local proxy or tunnel stay in the log. Gordon's own health probes go directly to app backends and never appear in the access log.
 
 Use the access log for reverse-proxy traffic analysis, CrowdSec/fail2ban ingestion, or request auditing without mixing entries into the main process log.
 
