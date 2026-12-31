@@ -109,10 +109,11 @@ func (s *Service) Load(ctx context.Context) error {
 		state.ObtainCursor = 0
 	}
 
-	appHosts, external := s.currentRoutes()
-
+	// Routes are read under mu, so hosts set later by a reload are never
+	// overwritten with older ones.
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	appHosts, external := s.currentRoutes()
 	required := canonicalHostSet(routeHosts(appHosts, external, s.additionalHosts))
 
 	s.certs = make(map[string]*out.StoredCertificate, len(stored))

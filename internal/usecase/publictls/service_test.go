@@ -1165,10 +1165,12 @@ func TestServiceReconcileLockWaitHonorsContext(t *testing.T) {
 type lockProbeRoutes struct {
 	stubAppRoutes
 	svc      *Service
+	read     bool
 	unlocked bool
 }
 
 func (r *lockProbeRoutes) GetExternalRoutes() map[string]string {
+	r.read = true
 	if r.svc.mu.TryLock() {
 		r.unlocked = true
 		r.svc.mu.Unlock()
@@ -1179,19 +1181,34 @@ func (r *lockProbeRoutes) GetExternalRoutes() map[string]string {
 // A snapshot taken outside the lock could restore a host that a concurrent
 // reload just removed.
 func TestServiceRequiredHostsReadRoutesUnderLock(t *testing.T) {
-	routes := &lockProbeRoutes{}
-	issuer, _ := newMockPublicCertificateIssuer(t, nil, nil)
-	store, _ := newMockCertificateStore(t)
-	svc := NewService(Config{Enabled: true, Challenge: "http-01"}, ServiceDeps{
-		Routes:    routes,
-		Issuer:    issuer,
-		Store:     store,
-		Effective: EffectiveChallenge{Mode: domain.ACMEChallengeHTTP01},
-	})
-	routes.svc = svc
+	tests := []struct {
+		name string
+		run  func(context.Context, *Service) error
+	}{
+		{name: "Load", run: func(ctx context.Context, svc *Service) error { return svc.Load(ctx) }},
+		{name: "Reconcile", run: func(ctx context.Context, svc *Service) error { return svc.Reconcile(ctx) }},
+		{name: "SetAdditionalHosts", run: func(ctx context.Context, svc *Service) error {
+			svc.SetAdditionalHosts(ctx, nil)
+			return nil
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			routes := &lockProbeRoutes{}
+			issuer, _ := newMockPublicCertificateIssuer(t, nil, nil)
+			store, _ := newMockCertificateStore(t)
+			svc := NewService(Config{Enabled: true, Challenge: "http-01"}, ServiceDeps{
+				Routes:    routes,
+				Issuer:    issuer,
+				Store:     store,
+				Effective: EffectiveChallenge{Mode: domain.ACMEChallengeHTTP01},
+			})
+			routes.svc = svc
 
-	svc.SetAdditionalHosts(t.Context(), nil)
-	require.NoError(t, svc.Reconcile(t.Context()))
+			require.NoError(t, tt.run(t.Context(), svc))
 
-	assert.False(t, routes.unlocked)
+			assert.True(t, routes.read)
+			assert.False(t, routes.unlocked)
+		})
+	}
 }
