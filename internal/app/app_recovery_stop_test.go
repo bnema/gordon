@@ -17,17 +17,6 @@ import (
 	"github.com/bnema/gordon/internal/usecase/deployment"
 )
 
-// blockingReplaceStore holds the boot preparation in its bind replacement.
-type blockingReplaceStore struct {
-	*appstate.Store
-	release chan struct{}
-}
-
-func (s *blockingReplaceStore) ReplaceBackendBinds(ctx context.Context, live []domain.AppBackendBinds) error {
-	<-s.release
-	return s.Store.ReplaceBackendBinds(context.WithoutCancel(ctx), live)
-}
-
 // A pass that has not reached its boot recovery yet must not start it once the
 // recovery is stopped.
 func TestStopAppRecoveryBeforeLateRecoveryStarts(t *testing.T) {
@@ -39,7 +28,20 @@ func TestStopAppRecoveryBeforeLateRecoveryStarts(t *testing.T) {
 		"web": {Container: "c-a", EffectiveRevision: "rev-1", Spec: httpAppSpec()},
 	}}))
 	synctest.Test(t, func(t *testing.T) {
-		store := &blockingReplaceStore{Store: real, release: make(chan struct{})}
+		// The bind replacement holds the boot preparation, whatever happens to
+		// its context.
+		release := make(chan struct{})
+		store := outmocks.NewMockAppState(t)
+		store.EXPECT().Recover(mock.Anything).RunAndReturn(real.Recover)
+		store.EXPECT().ListApps(mock.Anything).RunAndReturn(real.ListApps)
+		store.EXPECT().LoadIntent(mock.Anything, "a").RunAndReturn(real.LoadIntent)
+		store.EXPECT().LoadActive(mock.Anything, "a").RunAndReturn(real.LoadActive)
+		store.EXPECT().LoadRecoveryInhibitions(mock.Anything, "a").RunAndReturn(real.LoadRecoveryInhibitions)
+		store.EXPECT().ReplaceBackendBinds(mock.Anything, mock.Anything).RunAndReturn(
+			func(ctx context.Context, live []domain.AppBackendBinds) error {
+				<-release
+				return real.ReplaceBackendBinds(context.WithoutCancel(ctx), live)
+			}).Once()
 		// The inventory reads the runtime; a recovery would start c-a.
 		runtime := outmocks.NewMockContainerRuntime(t)
 		runtime.EXPECT().IsContainerRunning(mock.Anything, "c-a").Return(false, nil).Once()
@@ -59,7 +61,7 @@ func TestStopAppRecoveryBeforeLateRecoveryStarts(t *testing.T) {
 			close(stopped)
 		}()
 		synctest.Wait()
-		close(store.release)
+		close(release)
 		<-stopped
 		synctest.Wait()
 		svc.appMonitor.Stop()

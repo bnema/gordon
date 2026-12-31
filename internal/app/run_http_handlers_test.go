@@ -286,48 +286,42 @@ func (s stubAppTargets) LookupRoute(host string) (domain.AppBackend, time.Time, 
 
 func (s stubAppTargets) Changed() <-chan struct{} { return nil }
 
-// countingAppTargets records every target resolution. Only a resolution asks
-// for Changed: the host share also looks hosts up, on every request.
-type countingAppTargets struct {
-	stubAppTargets
-	lookups *atomic.Int32
-}
-
-func (c countingAppTargets) Changed() <-chan struct{} {
-	c.lookups.Add(1)
-	return c.stubAppTargets.Changed()
-}
-
 func TestCreateHTTPHandlers_HTTPSProxyAllowlist(t *testing.T) {
 	t.Parallel()
 
 	listed := []string{"173.245.48.0/20"}
 	invalid := []string{"not-a-cidr"}
+	// A target resolution reads the external routes first. The host share reads
+	// them too, on every request, for a host that is not an app's.
 	tests := []struct {
-		name       string
-		allowed    []string
-		peer       string
-		host       string
-		noRoutes   bool
-		wantCode   int
-		wantLookup bool
+		name            string
+		allowed         []string
+		peer            string
+		host            string
+		noRoutes        bool
+		wantCode        int
+		wantRouteReads  int32
+		wantBackendHits int32
 	}{
 		{name: "unlisted peer, app host", allowed: listed, peer: directAddr, host: "app.example.com", wantCode: http.StatusForbidden},
-		{name: "unlisted peer, external route", allowed: listed, peer: directAddr, host: "external.example.com", wantCode: http.StatusForbidden},
-		{name: "unlisted peer, unknown host", allowed: listed, peer: directAddr, host: "unknown.example.com", wantCode: http.StatusForbidden},
-		{name: "listed peer", allowed: listed, peer: trustedProxyAddr, host: "app.example.com", wantCode: http.StatusTeapot, wantLookup: true},
-		{name: "IPv4 localhost", allowed: listed, peer: "127.0.0.1:12345", host: "app.example.com", wantCode: http.StatusTeapot, wantLookup: true},
-		{name: "IPv6 localhost", allowed: listed, peer: "[::1]:12345", host: "app.example.com", wantCode: http.StatusTeapot, wantLookup: true},
+		{name: "unlisted peer, external route", allowed: listed, peer: directAddr, host: "external.example.com", wantCode: http.StatusForbidden, wantRouteReads: 1},
+		// The host is also an app's: the external route wins, and its loopback
+		// target is refused. Without the route the app backend would answer.
+		{name: "listed peer, external route", allowed: listed, peer: trustedProxyAddr, host: "shadowed.example.com", wantCode: http.StatusNotFound, wantRouteReads: 1},
+		{name: "unlisted peer, unknown host", allowed: listed, peer: directAddr, host: "unknown.example.com", wantCode: http.StatusForbidden, wantRouteReads: 1},
+		{name: "listed peer", allowed: listed, peer: trustedProxyAddr, host: "app.example.com", wantCode: http.StatusTeapot, wantRouteReads: 1, wantBackendHits: 1},
+		{name: "IPv4 localhost", allowed: listed, peer: "127.0.0.1:12345", host: "app.example.com", wantCode: http.StatusTeapot, wantRouteReads: 1, wantBackendHits: 1},
+		{name: "IPv6 localhost", allowed: listed, peer: "[::1]:12345", host: "app.example.com", wantCode: http.StatusTeapot, wantRouteReads: 1, wantBackendHits: 1},
 		{name: "all entries invalid", allowed: invalid, peer: directAddr, host: "app.example.com", wantCode: http.StatusForbidden},
 		{name: "all entries invalid, localhost", allowed: invalid, peer: "127.0.0.1:12345", host: "app.example.com", wantCode: http.StatusForbidden},
-		{name: "empty list", peer: directAddr, host: "app.example.com", wantCode: http.StatusTeapot, wantLookup: true},
+		{name: "empty list", peer: directAddr, host: "app.example.com", wantCode: http.StatusTeapot, wantRouteReads: 1, wantBackendHits: 1},
 		{name: "entrypoint without routes", allowed: listed, peer: directAddr, host: "app.example.com", noRoutes: true, wantCode: http.StatusNotFound},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var reached, lookups atomic.Int32
+			var reached, routeReads atomic.Int32
 			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				reached.Add(1)
 				w.WriteHeader(http.StatusTeapot)
@@ -337,13 +331,16 @@ func TestCreateHTTPHandlers_HTTPSProxyAllowlist(t *testing.T) {
 			require.True(t, ok)
 
 			configSvc := inmocks.NewMockConfigService(t)
-			configSvc.EXPECT().LookupExternalRoute("external.example.com").Return("192.0.2.1:80", true).Maybe()
-			configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false).Maybe()
+			configSvc.EXPECT().LookupExternalRoute(mock.Anything).RunAndReturn(func(host string) (string, bool) {
+				routeReads.Add(1)
+				if host == "external.example.com" || host == "shadowed.example.com" {
+					return backend.Listener.Addr().String(), true
+				}
+				return "", false
+			}).Maybe()
 			proxySvc := proxyusecase.NewService(configSvc, proxyusecase.Config{})
-			proxySvc.WithAppTargets(countingAppTargets{
-				stubAppTargets: stubAppTargets{"app.example.com": {Host: "127.0.0.1", Port: backendAddr.Port, ContainerPort: 8080, ContainerID: "c-app"}},
-				lookups:        &lookups,
-			})
+			app := domain.AppBackend{Host: "127.0.0.1", Port: backendAddr.Port, ContainerPort: 8080, ContainerID: "c-app"}
+			proxySvc.WithAppTargets(stubAppTargets{"app.example.com": app, "shadowed.example.com": app})
 			cfg := newOnboardingConfig()
 			cfg.Server.ProxyAllowedIPs = tc.allowed
 
@@ -360,8 +357,8 @@ func TestCreateHTTPHandlers_HTTPSProxyAllowlist(t *testing.T) {
 			handler.ServeHTTP(rec, req)
 
 			assert.Equal(t, tc.wantCode, rec.Code)
-			assert.Equal(t, tc.wantLookup, lookups.Load() > 0, "target lookup")
-			assert.Equal(t, tc.wantLookup, reached.Load() > 0, "backend reached")
+			assert.Equal(t, tc.wantRouteReads, routeReads.Load(), "external route reads")
+			assert.Equal(t, tc.wantBackendHits, reached.Load(), "backend hits")
 		})
 	}
 }

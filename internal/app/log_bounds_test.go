@@ -10,18 +10,12 @@ import (
 
 	"bnema.dev/zerowrap"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 
 	adminhttp "github.com/bnema/gordon/internal/adapters/in/http/admin"
 	"github.com/bnema/gordon/internal/boundaries/out"
+	outmocks "github.com/bnema/gordon/internal/boundaries/out/mocks"
 )
-
-type sizingAccessWriter struct{ bytes int }
-
-func (w *sizingAccessWriter) Write(e out.AccessLogEntry) error {
-	line, err := json.Marshal(e)
-	w.bytes += len(line)
-	return err
-}
 
 // Headers may hold up to 1 MiB: no request may write that much to the logs.
 func TestEdge_OversizedClientValuesAreBoundedInLogs(t *testing.T) {
@@ -37,7 +31,13 @@ func TestEdge_OversizedClientValuesAreBoundedInLogs(t *testing.T) {
 	log := zerowrap.New(zerowrap.Config{Level: "debug", Format: "json", Output: &logs})
 	svc := ciEdgeServices(t, cfg)
 	svc.adminHandler = &adminhttp.Handler{}
-	access := &sizingAccessWriter{}
+	accessBytes := 0
+	access := outmocks.NewMockAccessLogWriter(t)
+	access.EXPECT().Write(mock.Anything).RunAndReturn(func(e out.AccessLogEntry) error {
+		line, err := json.Marshal(e)
+		accessBytes += len(line)
+		return err
+	})
 	listener, httpEdge, httpsEdge := createHTTPHandlers(svc, cfg, log, access)
 
 	for name, tc := range map[string]struct {
@@ -52,7 +52,7 @@ func TestEdge_OversizedClientValuesAreBoundedInLogs(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			logs.Reset()
-			access.bytes = 0
+			accessBytes = 0
 			req := httptest.NewRequest(http.MethodGet, "https://gordon.example/", nil)
 			req.Method, req.Host, req.URL.Path = strings.ToUpper(huge), tc.host, tc.path
 			req.RemoteAddr = "203.0.113.10:4242"
@@ -62,8 +62,8 @@ func TestEdge_OversizedClientValuesAreBoundedInLogs(t *testing.T) {
 
 			assert.NotZero(t, logs.Len())
 			assert.Less(t, logs.Len(), bound)
-			assert.NotZero(t, access.bytes)
-			assert.Less(t, access.bytes, bound)
+			assert.NotZero(t, accessBytes)
+			assert.Less(t, accessBytes, bound)
 		})
 	}
 }

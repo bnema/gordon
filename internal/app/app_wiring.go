@@ -257,17 +257,6 @@ func (s *appRouteSource) GetExternalRoutes() map[string]string {
 	return s.external()
 }
 
-// GetRoutes implements the public-TLS RouteSource as a consumer-local
-// adapter: host-only entries, Image explicitly unused (no app meaning).
-func (s *appRouteSource) GetRoutes(context.Context) []domain.Route {
-	hosts := s.AppHosts()
-	routes := make([]domain.Route, 0, len(hosts))
-	for _, h := range hosts {
-		routes = append(routes, domain.Route{Domain: h.Host})
-	}
-	return routes
-}
-
 // appRoutes returns the shared ACTIVE-derived route source, late-bound
 // to the host index built in initApps.
 func (si *serviceInit) appRoutes() *appRouteSource {

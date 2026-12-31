@@ -38,6 +38,7 @@ packages:
       CloudflareZoneResolver:
       CertificateAuthority:
       AppTrafficRefresher:
+      AccessLogWriter:
       PruneProtectionStore:
       PruneRuntime:
       GCBarrier:

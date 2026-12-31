@@ -61,8 +61,7 @@ func TestPublicationWithoutAppHostEntryPointKeepsL4Routes(t *testing.T) {
 			configSvc.EXPECT().GetExternalRoutes().Return(nil)
 			manager := trafficadapter.NewManager()
 			defer func() { require.NoError(t, manager.Shutdown(context.Background())) }()
-			publisher := newAppTrafficPublisher(svc, cfg)
-			publisher.appsReady = func() bool { return true }
+			publisher := newReadyTrafficPublisher(svc, cfg)
 			publisher.applyGraph = func(ctx context.Context, cfg Config, hosts appHostRoutes) error {
 				return applyTrafficRuntimeConfig(ctx, manager, cfg, configSvc, hosts)
 			}
