@@ -134,12 +134,19 @@ func ActiveReservations(active AppActive) []AppListenerReservation {
 // running service according to the revision that created its container. ACTIVE
 // records shared networks only once the whole app converged, so a partly
 // deployed app publishes names that ActiveReservations does not see.
-func RunningNameReservations(active AppActive, service string, revision AppSpec) []AppListenerReservation {
+//
+// shortNamed collects the networks whose short names an earlier call already
+// returned: they are the same for every service, so they are left out.
+func RunningNameReservations(active AppActive, service string, revision AppSpec, shortNamed map[string]struct{}) []AppListenerReservation {
 	var reservations []AppListenerReservation
 	for _, membership := range AppServiceSharedNetworks(revision, service) {
 		for _, name := range SharedNetworkNames(active.App, service, membership) {
 			reservations = append(reservations, nameReservation(reservationProtoDNS, active.App, membership.Network, name, service))
 		}
+		if _, ok := shortNamed[membership.Network]; ok {
+			continue
+		}
+		shortNamed[membership.Network] = struct{}{}
 		// Short names of running services only: the revision may still
 		// declare removed ones, and the desired spec claims the others.
 		for name := range active.Services {
@@ -167,33 +174,180 @@ func reservationIP(host string) string {
 // in existing are retained until withdrawal, so the candidate's own app
 // entries never self-conflict. Intra-candidate claims overlap like
 // cross-app claims: a wildcard L4 bind collides with a specific bind on
-// the same proto and port.
+// the same proto and port. The error names the first candidate claim with a
+// conflict and the first claim it conflicts with.
 func CheckReservations(existing []AppListenerReservation, candidate []AppListenerReservation, app string) error {
 	// Duplicate and overlapping claims within the candidate itself.
+	own := newClaimIndex(candidate)
 	for i, res := range candidate {
-		for _, other := range candidate[:i] {
-			if ReservationsOverlap(res, other) {
-				return fmt.Errorf(
-					"%w: %s claims %s twice (service %s vs %s)",
-					ErrAppReservationConflict,
-					app, describeReservation(res), other.Service, res.Service,
-				)
-			}
+		if j, ok := own.firstOverlap(res); ok {
+			return fmt.Errorf(
+				"%w: %s claims %s twice (service %s vs %s)",
+				ErrAppReservationConflict,
+				app, describeReservation(res), candidate[j].Service, res.Service,
+			)
+		}
+		own.add(i)
+	}
+	others := newClaimIndex(existing)
+	for i, other := range existing {
+		if other.App != app {
+			others.add(i)
 		}
 	}
 	for _, res := range candidate {
-		for _, other := range existing {
-			if other.App == app {
-				continue
-			}
-			if ReservationsOverlap(res, other) {
-				return fmt.Errorf(
-					"%w: %s/%s conflicts with %s/%s on %s",
-					ErrAppReservationConflict,
-					app, res.Service, other.App, other.Service, describeReservation(res),
-				)
+		if j, ok := others.firstOverlap(res); ok {
+			return fmt.Errorf(
+				"%w: %s/%s conflicts with %s/%s on %s",
+				ErrAppReservationConflict,
+				app, res.Service, existing[j].App, existing[j].Service, describeReservation(res),
+			)
+		}
+	}
+	return nil
+}
+
+// claimKey groups the claims that can overlap one another.
+type claimKey struct {
+	proto string
+	host  string
+	port  int
+	// ip is empty for the wildcard binds of a port.
+	ip string
+	// every covers all binds of a port, which a wildcard bind overlaps.
+	every bool
+}
+
+// claimIndex finds the claims that ReservationsOverlap would match without
+// comparing every pair. For each key it keeps the first claim added, and the
+// first one of another app, which is all the name rules need.
+type claimIndex struct {
+	claims   []AppListenerReservation
+	first    map[claimKey]int
+	otherApp map[claimKey]int
+}
+
+func newClaimIndex(claims []AppListenerReservation) *claimIndex {
+	return &claimIndex{claims: claims, first: map[claimKey]int{}, otherApp: map[claimKey]int{}}
+}
+
+// add indexes claims[i]. Claims must be added in increasing order.
+func (x *claimIndex) add(i int) {
+	res := x.claims[i]
+	if isNameReservation(res) || res.Proto == "http" {
+		x.put(claimKey{proto: res.Proto, host: res.Host}, i)
+		return
+	}
+	x.put(claimKey{proto: res.Proto, port: res.Port, every: true}, i)
+	x.put(bindKey(res), i)
+}
+
+func (x *claimIndex) put(key claimKey, i int) {
+	first, ok := x.first[key]
+	if !ok {
+		x.first[key] = i
+		return
+	}
+	if _, ok := x.otherApp[key]; !ok && x.claims[first].App != x.claims[i].App {
+		x.otherApp[key] = i
+	}
+}
+
+// firstOverlap returns the lowest indexed claim that overlaps res.
+func (x *claimIndex) firstOverlap(res AppListenerReservation) (int, bool) {
+	switch {
+	case res.Proto == reservationProtoDNS:
+		published := x.lowest(claimKey{proto: reservationProtoDNS, host: res.Host})
+		short := x.ofAnotherApp(claimKey{proto: reservationProtoDNSPrivate, host: res.Host}, res.App)
+		return earliest(published, short)
+	case res.Proto == reservationProtoDNSPrivate:
+		return earliest(x.ofAnotherApp(claimKey{proto: reservationProtoDNS, host: res.Host}, res.App), -1)
+	case res.Proto == "http":
+		return earliest(x.lowest(claimKey{proto: res.Proto, host: res.Host}), -1)
+	case IsReservationWildcard(res.IP):
+		return earliest(x.lowest(claimKey{proto: res.Proto, port: res.Port, every: true}), -1)
+	default:
+		wildcard := x.lowest(claimKey{proto: res.Proto, port: res.Port})
+		return earliest(wildcard, x.lowest(bindKey(res)))
+	}
+}
+
+// lowest returns the first claim of a key, or -1.
+func (x *claimIndex) lowest(key claimKey) int {
+	if i, ok := x.first[key]; ok {
+		return i
+	}
+	return -1
+}
+
+// ofAnotherApp returns the first claim of a key held by another app, or -1.
+func (x *claimIndex) ofAnotherApp(key claimKey, app string) int {
+	i := x.lowest(key)
+	if i < 0 || x.claims[i].App != app {
+		return i
+	}
+	if other, ok := x.otherApp[key]; ok {
+		return other
+	}
+	return -1
+}
+
+// earliest returns the lower of two claim positions, ignoring -1.
+func earliest(a, b int) (int, bool) {
+	if a < 0 || (b >= 0 && b < a) {
+		a = b
+	}
+	return a, a >= 0
+}
+
+func bindKey(res AppListenerReservation) claimKey {
+	key := claimKey{proto: res.Proto, port: res.Port}
+	if !IsReservationWildcard(res.IP) {
+		key.ip = res.IP
+	}
+	return key
+}
+
+// AppMaxReservations bounds the claims one manifest may expand to.
+const AppMaxReservations = 10000
+
+// CheckReservationLimit refuses a spec whose claims ReservationsFor would
+// expand beyond AppMaxReservations, counting them without building them. It
+// guards new manifests only: a stored app above the limit keeps running.
+func CheckReservationLimit(spec AppSpec) error {
+	count := 0
+	for _, svc := range spec.Services {
+		for _, h := range svc.HTTP {
+			if h.IsPublic() {
+				count++
 			}
 		}
+		count += len(svc.TCP) + len(svc.UDP)
+	}
+	networks := map[string]struct{}{}
+	joined := map[[2]string]struct{}{}
+	for _, membership := range spec.Networks {
+		if _, ok := networks[membership.Network]; !ok {
+			networks[membership.Network] = struct{}{}
+			// Every service's short name is claimed on every joined network.
+			count += len(spec.Services)
+		}
+		for _, service := range membership.Services {
+			key := [2]string{membership.Network, service}
+			if _, ok := joined[key]; !ok {
+				joined[key] = struct{}{}
+				// The names of SharedNetworkNames, without building them:
+				// validation refuses duplicate and generated aliases.
+				count++
+				if len(membership.Services) == 1 {
+					count += len(membership.Aliases)
+				}
+			}
+		}
+	}
+	if count > AppMaxReservations {
+		return fmt.Errorf("%w: app %q needs %d reservations for its hosts, ports and shared-network names, the limit is %d",
+			ErrInvalidAppSpec, spec.Name, count, AppMaxReservations)
 	}
 	return nil
 }

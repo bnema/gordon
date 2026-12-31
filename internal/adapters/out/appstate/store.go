@@ -6,6 +6,7 @@
 package appstate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -228,8 +229,14 @@ func marshal(v any) ([]byte, error) {
 // checkpointRecord names the global checkpoint in corrupt-record errors.
 const checkpointRecord = "checkpoint"
 
-// unmarshal decodes JSON; broken payloads map to ErrAppStateCorrupt.
+// unmarshal decodes JSON; broken payloads map to ErrAppStateCorrupt. So does
+// null for a record that must be an object: it would decode into a zero value
+// that reads as real state. Only the list of recovery inhibitions may be null.
 func unmarshal(raw []byte, v any, what string) error {
+	_, list := v.(*[]domain.AppRecoveryInhibition)
+	if !list && string(bytes.TrimSpace(raw)) == "null" {
+		return &corruptRecord{record: what}
+	}
 	if err := json.Unmarshal(raw, v); err != nil {
 		return &corruptRecord{record: what}
 	}
@@ -813,18 +820,23 @@ func (s *Store) SaveOwnership(ctx context.Context, ownership domain.AppOwnership
 	})
 }
 
-// AcceptApply implements out.AppState: stage, commit, materialize, then
-// best-effort garbage collection. Each step is its own transaction so a
-// crash leaves a state Recover or GC can finish.
+// AcceptApply implements out.AppState: commit and materialize in one
+// transaction, then best-effort garbage collection. The reservations are
+// checked against the checkpoint that transaction reads, so two apps applied
+// at once can never both reserve one host, port or network name.
 func (s *Store) AcceptApply(ctx context.Context, intent domain.AppApplyIntent) error {
-	if err := s.StageApply(ctx, intent); err != nil {
-		return fmt.Errorf("appstate: stage apply: %w", err)
+	if err := checkCtx(ctx); err != nil {
+		return err
 	}
-	if err := s.CommitApply(ctx, intent.App, intent.Intent); err != nil {
-		return fmt.Errorf("appstate: commit apply: %w", err)
+	err := s.updateApp(intent.App, func(tx *bolt.Tx) error {
+		return acceptApplyLocked(tx, intent)
+	})
+	// A conflict is the caller's to fix and keeps the message of the domain check.
+	if errors.Is(err, domain.ErrAppReservationConflict) {
+		return err
 	}
-	if err := s.MaterializeApply(ctx, intent.App, intent.Intent); err != nil {
-		return fmt.Errorf("appstate: materialize apply (re-query by intent): %w", err)
+	if err != nil {
+		return fmt.Errorf("appstate: accept apply: %w", err)
 	}
 	if err := s.CollectGarbage(ctx, intent.App, []string{intent.Intent}); err != nil {
 		s.log.Warn().Err(err).Str("app", intent.App).Msg("appstate: garbage collection failed, continuing")
@@ -832,9 +844,43 @@ func (s *Store) AcceptApply(ctx context.Context, intent domain.AppApplyIntent) e
 	return nil
 }
 
+// acceptApplyLocked writes one apply as already materialized. A refusal rolls
+// the whole transaction back and leaves no trace of the intent.
+func acceptApplyLocked(tx *bolt.Tx, intent domain.AppApplyIntent) error {
+	bucket, err := appBucket(tx, intent.App, true)
+	if err != nil {
+		return err
+	}
+	if _, err := ensureAppRecordLocked(bucket, intent.App, true); err != nil {
+		return err
+	}
+	intents, err := subBucket(bucket, subIntents, true)
+	if err != nil {
+		return err
+	}
+	if err := requireReadableLocked(bucket); err != nil {
+		return err
+	}
+	if err := verifySupersedesLocked(bucket, intent); err != nil {
+		return err
+	}
+	checkpoint, _, err := loadCheckpointLocked(tx)
+	if err != nil {
+		return err
+	}
+	if err := domain.CheckReservations(checkpoint.Reservations, domain.ReservationsFor(intent.Spec), intent.App); err != nil {
+		return err
+	}
+	if err := materializeIntentLocked(tx, bucket, intent); err != nil {
+		return err
+	}
+	intent.State = domain.AppIntentApplied
+	return putRecord(intents, []byte(intent.Intent), intent)
+}
+
 // StageApply writes a staged intent. No reservation or revision is
-// visible until CommitApply. It is one step of AcceptApply, exposed for
-// crash-recovery tests.
+// visible until CommitApply. AcceptApply does not use it: it stays, with
+// CommitApply and MaterializeApply, for intents older versions left behind.
 func (s *Store) StageApply(ctx context.Context, intent domain.AppApplyIntent) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
@@ -859,8 +905,8 @@ func (s *Store) StageApply(ctx context.Context, intent domain.AppApplyIntent) er
 	})
 }
 
-// CommitApply is the single atomic commit point: staged→committed. It is
-// one step of AcceptApply, exposed for crash-recovery tests.
+// CommitApply moves an intent from staged to committed, the state Recover
+// finishes. It is exposed for crash-recovery tests.
 func (s *Store) CommitApply(ctx context.Context, app, intentID string) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
@@ -890,7 +936,7 @@ func (s *Store) CommitApply(ctx context.Context, app, intentID string) error {
 }
 
 // MaterializeApply finishes a committed intent. Idempotent: safe to
-// replay. It is one step of AcceptApply, exposed for crash-recovery tests.
+// replay. It is exposed for crash-recovery tests.
 func (s *Store) MaterializeApply(ctx context.Context, app, intentID string) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
@@ -998,8 +1044,13 @@ func publicReservationsLocked(bucket *bolt.Bucket, app string) ([]domain.AppList
 	if err != nil {
 		return nil, err
 	}
+	seen := make(map[domain.AppListenerReservation]struct{}, len(claims))
+	for _, claim := range claims {
+		seen[claim] = struct{}{}
+	}
 	for _, claim := range append(domain.ActiveReservations(active), running...) {
-		if !slices.Contains(claims, claim) {
+		if _, ok := seen[claim]; !ok {
+			seen[claim] = struct{}{}
 			claims = append(claims, claim)
 		}
 	}
@@ -1014,15 +1065,25 @@ func runningNameClaimsLocked(bucket *bolt.Bucket, active domain.AppActive) ([]do
 		return nil, err
 	}
 	var claims []domain.AppListenerReservation
+	// Services mostly share a revision: each one is decoded once.
+	specs := map[string]*domain.AppSpec{}
+	shortNamed := map[string]struct{}{}
 	for _, service := range slices.Sorted(maps.Keys(active.Services)) {
-		var rev domain.AppDesiredRevision
 		id := active.Services[service].EffectiveRevision
-		found, err := getRecord(revisions, []byte(id), &rev, "revision "+id)
-		if err != nil {
-			return nil, err
+		spec, ok := specs[id]
+		if !ok {
+			var rev domain.AppDesiredRevision
+			found, err := getRecord(revisions, []byte(id), &rev, "revision "+id)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				spec = &rev.Spec
+			}
+			specs[id] = spec
 		}
-		if found {
-			claims = append(claims, domain.RunningNameReservations(active, service, rev.Spec)...)
+		if spec != nil {
+			claims = append(claims, domain.RunningNameReservations(active, service, *spec, shortNamed)...)
 		}
 	}
 	return claims, nil
@@ -1346,7 +1407,12 @@ func putOperationLocked(bucket *bolt.Bucket, op domain.AppOperation) error {
 		return err
 	}
 	if ops.Get([]byte(op.Op)) == nil {
-		if err := sweepOperationsLocked(bucket, ops, domain.AppOperationRetention-1); err != nil {
+		// An unfinished journal is not one of the finished ones being kept.
+		keep := domain.AppOperationRetention
+		if op.Outcome != "" {
+			keep--
+		}
+		if err := sweepOperationsLocked(bucket, ops, keep); err != nil {
 			return err
 		}
 	}

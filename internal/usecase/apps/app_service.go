@@ -27,6 +27,8 @@ type AppServiceImpl struct {
 	// core is the single configured apps service. It is built once and
 	// reconfigured in place, never reconstructed per request.
 	core *Service
+	// ready admits app changes. Nil admits everything.
+	ready func() bool
 
 	// lifecycleMu guards the daemon lifecycle. daemonCtx is the
 	// daemon-owned parent for background executions: it is never a request
@@ -176,6 +178,21 @@ func (s *AppServiceImpl) WithInstallation(current func() *domain.InstallationInt
 	return s
 }
 
+// WithReadiness supplies the predicate that admits app changes, the one the
+// deployment engine applies to its own. Apply, SetSecrets and DeleteSecret do
+// not go through the engine, so they ask it here. Dry runs are not changes.
+func (s *AppServiceImpl) WithReadiness(ready func() bool) *AppServiceImpl {
+	s.ready = ready
+	return s
+}
+
+func (s *AppServiceImpl) admitChange() error {
+	if s.ready != nil && !s.ready() {
+		return domain.ErrAppsNotPrepared
+	}
+	return nil
+}
+
 // WithGCBarrier supplies the process-wide GC barrier used to serialize an
 // apply against destructive prune.
 func (s *AppServiceImpl) WithGCBarrier(barrier out.GCBarrier) *AppServiceImpl {
@@ -230,6 +247,11 @@ var _ in.AppService = (*AppServiceImpl)(nil)
 
 // Apply implements in.AppService.
 func (s *AppServiceImpl) Apply(ctx context.Context, input in.AppApplyInput) (*in.AppApplyResult, *in.AppDryRunResult, error) {
+	if !input.DryRun {
+		if err := s.admitChange(); err != nil {
+			return nil, nil, err
+		}
+	}
 	applyResult, dryResult, err := s.core.Apply(ctx, input.Spec, input.Source, ApplyOptions{
 		DryRun:              input.DryRun,
 		AllowSetImageRevert: input.AllowSetImageRevert,
@@ -743,6 +765,9 @@ func appendSecretMetadata(entries []in.AppSecretMetadata, filter, service string
 
 // SetSecrets implements in.AppService.
 func (s *AppServiceImpl) SetSecrets(ctx context.Context, app, service string, values map[string]string) error {
+	if err := s.admitChange(); err != nil {
+		return err
+	}
 	if service == "" {
 		return fmt.Errorf("apps: service is required: %w", domain.ErrInvalidAppSpec)
 	}
@@ -768,6 +793,9 @@ func (s *AppServiceImpl) SetSecrets(ctx context.Context, app, service string, va
 
 // DeleteSecret implements in.AppService.
 func (s *AppServiceImpl) DeleteSecret(ctx context.Context, app, service, key string) error {
+	if err := s.admitChange(); err != nil {
+		return err
+	}
 	if service == "" || key == "" {
 		return fmt.Errorf("apps: service and key are required: %w", domain.ErrInvalidAppSpec)
 	}

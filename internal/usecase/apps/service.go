@@ -261,6 +261,10 @@ func (s *Service) Apply(ctx context.Context, spec domain.AppSpec, source []byte,
 	if err := s.ValidateSpec(spec); err != nil {
 		return nil, nil, err
 	}
+	// Apply only: a stored app above the limit can still be deployed.
+	if err := domain.CheckReservationLimit(spec); err != nil {
+		return nil, nil, fmt.Errorf("apps: %w", err)
+	}
 	// Hold the shared GC lease from validation through publication: prune
 	// must never observe a staged-but-unmaterialized apply.
 	lease, err := s.acquireSharedLease(ctx)
@@ -492,6 +496,11 @@ func (s *Service) persistApply(ctx context.Context, spec domain.AppSpec, source 
 		CreatedAt:    time.Now().UTC(),
 	}
 	if err := s.store.AcceptApply(ctx, intent); err != nil {
+		// Another app took a claim since prepareApply read the checkpoint:
+		// answer as the early check does.
+		if errors.Is(err, domain.ErrAppReservationConflict) {
+			return nil, nil, err
+		}
 		return nil, nil, fmt.Errorf("apps: %w", err)
 	}
 	log.Info().Str("revision", intent.Revision).Str("intent", intent.Intent).Msg("apps: apply accepted")
