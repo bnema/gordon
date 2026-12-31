@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"testing"
@@ -11,54 +12,6 @@ import (
 
 	"github.com/bnema/gordon/internal/domain"
 )
-
-func TestSourceOf(t *testing.T) {
-	exempt := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("2001:db8:ffff::/48")}
-	for addr, want := range map[string]string{
-		"203.0.113.7":          "203.0.113.7/32",
-		"::ffff:203.0.113.7":   "203.0.113.7/32",
-		"2001:db8:1:2:3:4:5:6": "2001:db8:1:2::/64",
-		"2001:db8:1:2::1%eth0": "2001:db8:1:2::/64",
-		"100.64.1.1":           "100.64.1.1/32",
-		"198.51.100.9":         "",
-		"2001:db8:ffff:1::1":   "",
-		"127.0.0.1":            "",
-		"::1":                  "",
-		"172.17.0.1":           "",
-		"::ffff:192.168.1.1":   "",
-	} {
-		source, limited := sourceOf(netip.MustParseAddr(addr), exempt)
-		require.Equal(t, want != "", limited, addr)
-		if limited {
-			require.Equal(t, want, source.String(), addr)
-		}
-	}
-	_, limited := sourceOf(netip.Addr{}, nil)
-	require.False(t, limited)
-}
-
-func TestSourceLimiter(t *testing.T) {
-	var limiter sourceLimiter
-	a, b := netip.MustParsePrefix("203.0.113.1/32"), netip.MustParsePrefix("203.0.113.2/32")
-	first, ok := limiter.acquire(a, 2)
-	require.True(t, ok)
-	_, ok = limiter.acquire(a, 2)
-	require.True(t, ok)
-	_, ok = limiter.acquire(a, 2)
-	require.False(t, ok)
-	releaseB, ok := limiter.acquire(b, 2)
-	require.True(t, ok, "another source is still admitted")
-	first()
-	first()
-	require.False(t, limiter.full(a, 2))
-	require.True(t, limiter.full(a, 1), "a release counts once")
-	releaseB()
-	require.Equal(t, 1, limiter.sources.Len(), "a source without slots is forgotten")
-
-	now := time.Now()
-	require.True(t, limiter.shouldWarn(now))
-	require.False(t, limiter.shouldWarn(now.Add(time.Second)))
-}
 
 // addrConn is a connection from a chosen address.
 type addrConn struct {
@@ -114,27 +67,88 @@ func TestEntryPointLimitsConnectionsPerSource(t *testing.T) {
 	})
 }
 
+// The limit comes from the applied graph, as for a datagram read from the
+// socket. The backend never answers, so no session ends on its own.
 func TestUDPLimitsSessionsPerSource(t *testing.T) {
-	backend := startUDPEchoServer(t)
-	graph := udpGraph(t, freeUDPAddress(t), backend.address)
+	backend := newLiveUDPConn(t).RemoteAddr().String()
+	graph := udpGraph(t, freeUDPAddress(t), backend)
 	graph.Options.UDP.MaxSessionsPerSource = 1
 	manager := NewManager()
 	require.NoError(t, manager.Apply(t.Context(), &graph))
 	defer shutdownManager(t, manager)
-	runtime := manager.udpListeners[graph.EntryPoints[0].Name]
-	if runtime == nil {
-		for _, candidate := range manager.udpListeners {
-			runtime = candidate
+	manager.mu.Lock()
+	runtime := manager.udpListeners["udp"]
+	manager.mu.Unlock()
+	require.NotNil(t, runtime)
+	send := func(client string) *udpSession {
+		t.Helper()
+		addr := netip.MustParseAddrPort(client)
+		runtime.handleDatagram(addr, []byte("hello"))
+		runtime.mu.Lock()
+		defer runtime.mu.Unlock()
+		return runtime.sessions[addr]
+	}
+
+	first := send("203.0.113.1:1000")
+	require.NotNil(t, first)
+	require.Nil(t, send("203.0.113.1:1001"))
+	require.NotNil(t, send("203.0.113.2:1000"))
+	runtime.removeSession(first)
+	require.NotNil(t, send("203.0.113.1:1001"), "a closed session returns its slot")
+}
+
+// Both datagrams pass the check made before the dial, so only the one made at
+// publication can hold the limit.
+func TestUDPLimitsSessionsPerSourceAtPublication(t *testing.T) {
+	const wait = 5 * time.Second
+	runtime, manager := newTestUDPRuntime(t, "127.0.0.1:15353")
+	graph := *manager.snapshot.Load()
+	graph.Options.UDP.MaxSessionsPerSource = 1
+	manager.snapshot.Store(&graph)
+
+	backends := []net.Conn{newLiveUDPConn(t), newLiveUDPConn(t)}
+	dials := make(chan net.Conn, len(backends))
+	for _, backend := range backends {
+		dials <- backend
+	}
+	entered := make(chan struct{}, len(backends))
+	release := make(chan struct{})
+	runtime.dialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return <-dials, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
-	options := domain.UDPOptions{IdleTimeout: time.Minute, MaxSessions: 10, MaxSessionsPerSource: 1}
-	first, ok := runtime.session(netip.MustParseAddrPort("203.0.113.1:1000"), options)
-	require.True(t, ok)
-	_, ok = runtime.session(netip.MustParseAddrPort("203.0.113.1:1001"), options)
-	require.False(t, ok)
-	_, ok = runtime.session(netip.MustParseAddrPort("203.0.113.2:1000"), options)
-	require.True(t, ok)
-	runtime.removeSession(first)
-	_, ok = runtime.session(netip.MustParseAddrPort("203.0.113.1:1001"), options)
-	require.True(t, ok, "a closed session returns its slot")
+
+	done := make(chan struct{}, len(backends))
+	for _, client := range []string{"203.0.113.1:1000", "203.0.113.1:1001"} {
+		go func() {
+			runtime.handleDatagram(netip.MustParseAddrPort(client), []byte("hello"))
+			done <- struct{}{}
+		}()
+	}
+	receive := func(ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(wait):
+			require.Fail(t, what)
+		}
+	}
+	for range backends {
+		receive(entered, "a datagram did not reach the dial")
+	}
+	close(release)
+	for range backends {
+		receive(done, "a datagram was not handled")
+	}
+
+	runtime.mu.Lock()
+	sessions := len(runtime.sessions)
+	runtime.mu.Unlock()
+	require.Equal(t, 1, sessions)
+	require.EqualValues(t, 1, runtime.counters.totalRefused.Load())
 }

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bnema/gordon/internal/adapters/in/sourcelimit"
 	"github.com/bnema/gordon/internal/domain"
 )
 
@@ -50,7 +51,9 @@ type udpEntryPointRuntime struct {
 	accepting bool
 	sessions  map[netip.AddrPort]*udpSession
 
-	sources sourceLimiter
+	// sources counts what each client address holds on this entrypoint, so a
+	// single source cannot use up the entrypoint total.
+	sources sourcelimit.Limiter[netip.Prefix]
 }
 
 type udpDatagram struct {
@@ -202,8 +205,8 @@ func (r *udpEntryPointRuntime) session(clientAddr netip.AddrPort, options domain
 		return nil, false
 	}
 
-	source, limited := sourceOf(clientAddr.Addr(), r.manager.sourceLimitExempt())
-	if limited && r.sources.full(source, options.MaxSessionsPerSource) {
+	source, limited := sourcelimit.SourceOf(clientAddr.Addr(), r.manager.sourceLimitExempt())
+	if limited && r.sources.Full(source, options.MaxSessionsPerSource) {
 		r.refuseSource(source, options.MaxSessionsPerSource)
 		return nil, false
 	}
@@ -262,8 +265,8 @@ func (r *udpEntryPointRuntime) publishSession(session *udpSession, options domai
 		r.counters.totalRefused.Add(1)
 		return nil, false
 	}
-	if source, limited := sourceOf(session.clientAddr.Addr(), r.manager.sourceLimitExempt()); limited {
-		release, ok := r.sources.acquire(source, options.MaxSessionsPerSource)
+	if source, limited := sourcelimit.SourceOf(session.clientAddr.Addr(), r.manager.sourceLimitExempt()); limited {
+		release, ok := r.sources.Acquire(source, options.MaxSessionsPerSource)
 		if !ok {
 			r.mu.Unlock()
 			_ = session.backend.Close()
@@ -279,12 +282,23 @@ func (r *udpEntryPointRuntime) publishSession(session *udpSession, options domai
 	r.mu.Unlock()
 
 	go r.backendLoop(session)
+	r.drainIfStale(session)
 	return session, true
+}
+
+// drainIfStale covers a session whose dial was in flight during a reload: it
+// was not published yet when that reload looked for stale sessions. The graph is
+// stored before that look, which takes mu, so one of the two sees the session.
+func (r *udpEntryPointRuntime) drainIfStale(session *udpSession) {
+	if backend, ok := r.resolveUDPBackend(); ok && trafficBackendEqual(session.backendRef, backend) {
+		return
+	}
+	r.removeSessionsAfter([]*udpSession{session}, effectiveUDPOptions(snapshotUDPOptions(r.manager.snapshot.Load())).DrainTimeout)
 }
 
 func (r *udpEntryPointRuntime) refuseSource(source netip.Prefix, limit int) {
 	r.counters.totalRefused.Add(1)
-	if r.sources.shouldWarn(time.Now()) {
+	if r.sources.ShouldWarn(time.Now()) {
 		trafficWarn(r.ctx).Str("entrypoint", r.entryPointSnapshot().Name).Stringer("source", source).Int("limit", limit).
 			Msg("source reached traffic.udp.max_sessions_per_source")
 	}
@@ -445,14 +459,27 @@ func (r *udpEntryPointRuntime) drainSessionsNotMatchingAfter(backend domain.Traf
 	r.drainSessionsMatchingAfter(func(session *udpSession) bool { return !trafficBackendEqual(session.backendRef, backend) }, drainTimeout)
 }
 
+// drainSessionsMatchingAfter closes, once drainTimeout has passed, the sessions
+// that match now. Later sessions and later graphs do not change that set.
 func (r *udpEntryPointRuntime) drainSessionsMatchingAfter(match func(*udpSession) bool, drainTimeout time.Duration) {
+	r.removeSessionsAfter(r.sessionsMatching(match), drainTimeout)
+}
+
+// removeSessionsAfter removes those of sessions that are still published once
+// drainTimeout has passed.
+func (r *udpEntryPointRuntime) removeSessionsAfter(sessions []*udpSession, drainTimeout time.Duration) {
+	if len(sessions) == 0 {
+		return
+	}
 	go func() {
 		if drainTimeout <= 0 {
 			drainTimeout = defaultUDPOptions().DrainTimeout
 		}
 		select {
 		case <-time.After(drainTimeout):
-			r.closeSessionsMatching(match)
+			for _, session := range sessions {
+				r.removeSession(session)
+			}
 		case <-r.ctx.Done():
 		}
 	}()
@@ -478,21 +505,21 @@ func (r *udpEntryPointRuntime) waitRuntime(ctx context.Context, drainTimeout tim
 }
 
 func (r *udpEntryPointRuntime) closeSessions() {
-	r.closeSessionsMatching(func(*udpSession) bool { return true })
+	for _, session := range r.sessionsMatching(func(*udpSession) bool { return true }) {
+		r.removeSession(session)
+	}
 }
 
-func (r *udpEntryPointRuntime) closeSessionsMatching(match func(*udpSession) bool) {
+func (r *udpEntryPointRuntime) sessionsMatching(match func(*udpSession) bool) []*udpSession {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	sessions := make([]*udpSession, 0, len(r.sessions))
 	for _, session := range r.sessions {
 		if match(session) {
 			sessions = append(sessions, session)
 		}
 	}
-	r.mu.Unlock()
-	for _, session := range sessions {
-		r.removeSession(session)
-	}
+	return sessions
 }
 
 func (r *udpEntryPointRuntime) matches(entryPoint domain.EntryPoint) bool {

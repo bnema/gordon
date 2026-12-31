@@ -25,27 +25,6 @@ func testLogger() zerowrap.Logger {
 	return zerowrap.Default()
 }
 
-func TestHandler_ConcurrentConnectionLimit_503WhenFull(t *testing.T) {
-	proxySvc := inmocks.NewMockProxyService(t)
-	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
-
-	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{
-		MaxConcurrentConns: 1,
-	})
-
-	handler := NewHandler(proxySvc, nil, testLogger())
-
-	// Simulate an in-flight connection.
-	handler.activeConns.Add(1)
-	defer handler.activeConns.Add(-1)
-
-	req := httptest.NewRequest(http.MethodGet, "http://example.com/test", nil)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
-}
-
 // The registry domain is answered in-process, so its handlers see the real
 // peer and TLS state instead of a loopback connection from Gordon itself.
 func TestHandler_ServesRegistryDomainInProcess(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -441,6 +442,7 @@ func TestSmartTCPLifecycleHardening(t *testing.T) {
 
 		conn := dialTCP(t, graph.EntryPoints[0].Address)
 		defer conn.Close()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
 		reader := bufio.NewReader(conn)
 		_, err := conn.Write([]byte("GET /ws HTTP/1.1\r\nHost: app.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"))
 		require.NoError(t, err)
@@ -455,6 +457,7 @@ func TestSmartTCPLifecycleHardening(t *testing.T) {
 		require.NoError(t, manager.Apply(context.Background(), &domain.TrafficGraph{Options: graph.Options}))
 		_, err = reader.ReadByte()
 		require.Error(t, err)
+		require.NotErrorIs(t, err, os.ErrDeadlineExceeded, "the drain closes the connection")
 		assert.GreaterOrEqual(t, time.Since(started), 40*time.Millisecond, "the connection keeps its drain budget")
 	})
 
@@ -1019,6 +1022,7 @@ func TestTCPPassthroughDrainWaitsForActiveConnectionThenTimesOut(t *testing.T) {
 
 	conn := dialTCP(t, graph.EntryPoints[0].Address)
 	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
 	assertRoundTrip(t, conn, "held")
 	require.Eventually(t, func() bool { return manager.Status().Counters.ActiveTCPConnections == 1 }, time.Second, 10*time.Millisecond)
 
@@ -1027,6 +1031,7 @@ func TestTCPPassthroughDrainWaitsForActiveConnectionThenTimesOut(t *testing.T) {
 	require.NoError(t, manager.Apply(context.Background(), &empty))
 	_, err := bufio.NewReader(conn).ReadByte()
 	require.Error(t, err)
+	require.NotErrorIs(t, err, os.ErrDeadlineExceeded, "the drain closes the connection")
 	assert.GreaterOrEqual(t, time.Since(started), 40*time.Millisecond, "the connection keeps its drain budget")
 }
 

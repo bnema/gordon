@@ -292,15 +292,12 @@ type limitedReadCloser struct {
 	io.ReadCloser
 	remaining int64
 	closed    bool
+	overflow  error
 }
 
 func (l *limitedReadCloser) Read(p []byte) (int, error) {
 	if l.remaining <= 0 {
-		if !l.closed {
-			l.closed = true
-			l.ReadCloser.Close()
-		}
-		return 0, fmt.Errorf("response body exceeded maximum size limit (remaining: %d bytes)", l.remaining)
+		return l.readPastLimit(len(p))
 	}
 	toRead := len(p)
 	if int64(toRead) > l.remaining {
@@ -317,6 +314,26 @@ func (l *limitedReadCloser) Read(p []byte) (int, error) {
 		l.remaining = 0
 	}
 	return n, err
+}
+
+// readPastLimit reads for a caller that used up the limit. The body may end
+// exactly there, so one more byte is asked from the backend: only receiving it
+// means the response is too large.
+func (l *limitedReadCloser) readPastLimit(size int) (int, error) {
+	if l.overflow != nil {
+		return 0, l.overflow
+	}
+	if size == 0 {
+		return 0, nil
+	}
+	var probe [1]byte
+	n, err := l.ReadCloser.Read(probe[:])
+	if n <= 0 {
+		return 0, err
+	}
+	l.overflow = fmt.Errorf("response body exceeded maximum size limit (remaining: %d bytes)", l.remaining)
+	_ = l.Close()
+	return 0, l.overflow
 }
 
 func (l *limitedReadCloser) Close() error {
