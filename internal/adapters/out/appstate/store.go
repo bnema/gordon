@@ -1407,7 +1407,12 @@ func putOperationLocked(bucket *bolt.Bucket, op domain.AppOperation) error {
 		return err
 	}
 	if ops.Get([]byte(op.Op)) == nil {
-		if err := sweepOperationsLocked(bucket, ops, domain.AppOperationRetention-1); err != nil {
+		// An unfinished journal is not one of the finished ones being kept.
+		keep := domain.AppOperationRetention
+		if op.Outcome != "" {
+			keep--
+		}
+		if err := sweepOperationsLocked(bucket, ops, keep); err != nil {
 			return err
 		}
 	}
