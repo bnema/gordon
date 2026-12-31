@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
+	"github.com/bnema/gordon/internal/adapters/in/sourcelimit"
 	"github.com/bnema/gordon/internal/domain"
 )
 
@@ -53,7 +55,9 @@ type entryPointRuntime struct {
 
 	rawFallbackTrusted []*net.IPNet
 
-	sources sourceLimiter
+	// sources counts what each client address holds on this entrypoint, so a
+	// single source cannot use up the entrypoint total.
+	sources sourcelimit.Limiter[netip.Prefix]
 }
 
 type trackedTCPConn struct {
@@ -729,13 +733,13 @@ func isExpectedCopyError(err error) bool {
 // reserveSource takes a slot of the peer's own limit. The release function is
 // never nil.
 func (r *entryPointRuntime) reserveSource(peer net.Addr, limit int) (release func(), ok bool) {
-	source, limited := sourceOf(peerAddr(peer), r.manager.sourceLimitExempt())
+	source, limited := sourcelimit.SourceOf(peerAddr(peer), r.manager.sourceLimitExempt())
 	if !limited {
 		return func() {}, true
 	}
-	release, ok = r.sources.acquire(source, limit)
+	release, ok = r.sources.Acquire(source, limit)
 	if !ok {
-		if r.sources.shouldWarn(time.Now()) {
+		if r.sources.ShouldWarn(time.Now()) {
 			trafficWarn(r.ctx).Str("entrypoint", r.entryPointSnapshot().Name).Stringer("source", source).Int("limit", limit).
 				Msg("source reached traffic.tcp.max_connections_per_source; add known proxies to traffic.source_limit_exempt")
 		}
