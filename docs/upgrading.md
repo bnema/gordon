@@ -122,10 +122,12 @@ With `auth.enabled = false`, the registry requires the internal credentials of t
 - Finishing an upload that another request is still writing gets `409`.
 - Only these manifest types are accepted: Docker manifest v2 and manifest list v2, OCI image manifest and image index. Others get `400 MANIFEST_INVALID`. One manifest can refer to at most 10000 blobs and 10000 child manifests.
 - Some names are reserved: a repository path part `manifests` or `tags.json` after the first part (`400 NAME_INVALID`), and tags ending in `.contenttype`.
+- A repository with an unreadable inventory does not stop the cleanup of tags in other repositories.
+- An image index child that does not exist is treated as absent. Run `gordon images prune --dry-run` before the first prune after the upgrade.
 
 ## Backup errors
 
-A failed backup job now has a short, fixed `error`. The command output is in a new `diagnostics` field. The admin API returns it only to tokens with `admin:logs:read`. Add that scope if a job or a script needs the output.
+A backup job whose command fails has a short, fixed `error`, and the command output is in a new `diagnostics` field. Other failures return their own message in `error`. The admin API returns `diagnostics` only to tokens with `admin:logs:read`. Add that scope if a job or a script needs the output.
 
 ## Logs and smaller changes
 
