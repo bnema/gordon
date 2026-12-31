@@ -83,6 +83,10 @@ type AppState interface {
 	// still be withdrawn. A service without binds is not an error.
 	ClearServiceBinds(ctx context.Context, app, service string) error
 
+	// CheckReadable fails with ErrAppStateCorrupt when a record that new
+	// work on the app depends on cannot be decoded. An unknown app passes.
+	CheckReadable(ctx context.Context, app string) error
+
 	// ListApps returns normalized names of apps with any state.
 	ListApps(ctx context.Context) ([]string, error)
 
@@ -178,6 +182,9 @@ type AppCatalogReader interface {
 // before mutation, conflict inputs, and one durable accept.
 type AppApplyStore interface {
 	Recover(ctx context.Context) error
+	// CheckReadable fails with ErrAppStateCorrupt when a record that new
+	// work on the app depends on cannot be decoded.
+	CheckReadable(ctx context.Context, app string) error
 	LoadCheckpoint(ctx context.Context) (domain.AppStoreCheckpoint, error)
 	LoadDesired(ctx context.Context, app string) (domain.AppDesiredRevision, bool, error)
 	LoadActive(ctx context.Context, app string) (domain.AppActive, bool, error)

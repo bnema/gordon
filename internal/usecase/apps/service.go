@@ -437,6 +437,11 @@ func (s *Service) prepareApply(ctx context.Context, spec domain.AppSpec) (*apply
 	if err := s.store.Recover(ctx); err != nil {
 		return nil, fmt.Errorf("apps: recover before mutation: %w", err)
 	}
+	// Recovery skips an app it cannot read: nothing read below is then
+	// known to be current.
+	if err := s.store.CheckReadable(ctx, spec.Name); err != nil {
+		return nil, fmt.Errorf("apps: %w", err)
+	}
 	checkpoint, err := s.store.LoadCheckpoint(ctx)
 	if err != nil {
 		return nil, err

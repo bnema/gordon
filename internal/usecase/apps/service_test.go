@@ -33,6 +33,7 @@ func testSpec(name string) domain.AppSpec {
 // applySuccess wires a full accept path on the store mock.
 func applySuccess(store *outmocks.MockAppState, spec domain.AppSpec) {
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, spec.Name).Return(domain.AppDesiredRevision{}, false, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, spec.Name).Return(domain.AppActive{}, false, nil).Once()
@@ -98,6 +99,7 @@ func TestApply_DryRunFollowsPublishedImagePolicy(t *testing.T) {
 	digest := "@sha256:" + strings.Repeat("a", 64)
 	store := outmocks.NewMockAppState(t)
 	store.EXPECT().Recover(mock.Anything).Return(nil)
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil)
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil)
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(domain.AppDesiredRevision{}, false, nil)
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{}, false, nil)
@@ -185,6 +187,7 @@ func TestApply_NoopIsIdempotent(t *testing.T) {
 	// Second apply with identical content is a no-op: no writes.
 	desired := domain.AppDesiredRevision{Revision: first.ResultingRevision, App: "blog", Spec: spec}
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(desired, true, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{}, false, nil).Once()
@@ -201,6 +204,7 @@ func TestApply_DryRunWritesNothing(t *testing.T) {
 	spec := testSpec("blog")
 
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(domain.AppDesiredRevision{}, false, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{}, false, nil).Once()
@@ -223,6 +227,7 @@ func TestApply_ImageOnlyDiffPreservesActiveNetworks(t *testing.T) {
 	spec.Services[0].Image = "img:2"
 
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	previousDesired := spec
 	previousDesired.Services = append([]domain.AppService(nil), spec.Services...)
@@ -252,6 +257,7 @@ func TestApply_RejectsCrossAppConflict(t *testing.T) {
 	other := testSpec("shop")
 	other.Services[0].HTTP[0].Host = "blog.example.com"
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{
 		Reservations: []domain.AppListenerReservation{{Proto: "http", Host: "blog.example.com", Service: "web", App: "blog"}},
 	}, nil).Once()
@@ -275,6 +281,7 @@ func TestApply_RejectsDuplicateClaimInCandidate(t *testing.T) {
 	spec.Services = append(spec.Services, dup)
 
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(domain.AppDesiredRevision{}, false, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{}, false, nil).Once()
@@ -304,6 +311,7 @@ func TestApply_RejectsOverlappingWildcardClaimInCandidate(t *testing.T) {
 	}
 
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, spec.Name).Return(domain.AppDesiredRevision{}, false, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, spec.Name).Return(domain.AppActive{}, false, nil).Once()
@@ -441,6 +449,7 @@ func TestApply_ImageOnlyDiffWithAppEnv(t *testing.T) {
 	spec.Services[0].Image = "img:2"
 
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(domain.AppDesiredRevision{Revision: "rev-1", App: "blog", Spec: previous}, true, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{
