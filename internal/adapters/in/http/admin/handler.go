@@ -30,6 +30,8 @@ const maxLogLines = 10000
 
 type reloadTrigger interface {
 	Trigger(ctx context.Context) error
+	// RestartRequired returns the changed config keys that need a restart.
+	RestartRequired() []string
 }
 
 // BuildInfo contains build metadata injected by the application.
@@ -693,7 +695,7 @@ func (h *Handler) handleReload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Info().Msg("config reloaded via admin API")
-	h.sendJSON(w, http.StatusOK, dto.ReloadResponse{Status: "reloaded"})
+	h.sendJSON(w, http.StatusOK, dto.ReloadResponse{Status: "reloaded", RestartRequired: h.reloadTrigger.RestartRequired()})
 }
 
 // handleConfig handles /admin/config endpoint.

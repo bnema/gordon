@@ -102,7 +102,8 @@ func deriveDNS01Targets(ctx context.Context, hosts []string, resolver out.Cloudf
 	if resolver == nil {
 		return nil, nil, fmt.Errorf("dns-01 resolver is nil: cannot resolve DNS zones")
 	}
-	ctx, cancel := context.WithTimeout(ctx, zoneLookupTimeout)
+	parent := ctx
+	ctx, cancel := context.WithTimeout(parent, zoneLookupTimeout)
 	defer cancel()
 
 	baseSeen := make(map[string]struct{})
@@ -118,6 +119,9 @@ func deriveDNS01Targets(ctx context.Context, hosts []string, resolver out.Cloudf
 
 	for _, host := range hosts {
 		zone, err := resolver.FindZone(ctx, host)
+		if parent.Err() != nil {
+			return nil, nil, parent.Err()
+		}
 		if err != nil {
 			skip(host, fmt.Errorf("find zone for %s: %w", host, err))
 			continue

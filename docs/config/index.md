@@ -212,30 +212,40 @@ Gordon watches the configuration file and reloads automatically when changes are
 gordon daemon reload
 ```
 
+A reload takes effect without waiting for open requests: they finish on the previous configuration within `traffic.tcp.drain_timeout`.
+
 ### Hot-reloaded (no restart needed)
 
 | Setting |
 |---------|
-| `server.gordon_domain` (registry domain) |
-| `server.max_proxy_body_size` |
-| `server.max_proxy_response_size` |
-| `server.max_concurrent_conns` |
+| `server.gordon_domain`, `server.legacy_registry_domains` |
 | `server.ci_domain` (adding or removing it enables or disables the CI router) |
-| `images.allowed_registries` |
-| `images.require_digest` |
-| `traffic.http.*` (new connections after the traffic graph is applied) |
-
+| `server.max_proxy_body_size`, `server.max_proxy_response_size` |
+| `server.max_concurrent_connections` |
+| `server.max_blob_size`, `server.max_blob_chunk_size` |
+| `images.allowed_registries`, `images.require_digest` |
+| `app_mounts`, `app_devices`, `app_capabilities` |
+| `set_image_policies`, `trusted_issuers` |
+| `external_routes` |
+| `entrypoints.*` and `traffic.*`, except `traffic.handover` |
 
 ### Requires restart
 
+`gordon daemon reload` and the Gordon log name these settings when their value changed. The previous value stays in force until Gordon restarts.
+
 | Setting |
 |---------|
-| `entrypoints.edge.address` |
-| `server.data_dir` |
-| `server.max_blob_chunk_size` |
-| `server.max_blob_size` |
-| `server.http.*` |
+| `server.data_dir`, `server.runtime` (not reported by reload) |
+| `server.registry_port`, `server.registry_listen_address` |
+| `server.registry_allowed_ips`, `server.proxy_allowed_ips` |
+| `server.force_https_redirect`, `server.http.*`, `server.shutdown_drain_timeout` |
+| `api.rate_limit.*` (including `trusted_proxies`) |
 | `auth.*` |
+| `containers.*`, `network_isolation.*`, `apps.*` |
+| `images.prune.*`, `backups.*` |
+| `tls.acme.*`, `dns.*` |
+| `traffic.handover.*` |
+| `logging.*`, `telemetry.*` |
 
 ## Environment Variable Override
 

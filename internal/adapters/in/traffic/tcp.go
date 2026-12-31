@@ -157,7 +157,7 @@ func (r *entryPointRuntime) refreshTLSHTTPServer(entryPointName string) {
 	}
 	config, ok := r.manager.tlsHTTPServer(entryPointName)
 	if !ok || config.Handler == nil || config.TLSConfig == nil {
-		r.stopTLSHTTPServer(r.ctx, 0)
+		r.retireTLSHTTPServer()
 		return
 	}
 	r.replaceTLSHTTPServer(entryPoint, config)
@@ -195,7 +195,7 @@ func (r *entryPointRuntime) replaceTLSHTTPServer(entryPoint domain.EntryPoint, c
 			trafficWarn(r.ctx).Err(err).Str("entrypoint", entryPoint.Name).Msg("tls mux https server stopped with error")
 		}
 	}()
-	stopTLSHTTPServer(r.ctx, entryPoint.Name, oldListener, oldServer, oldDone, 0)
+	r.retireHTTPServer(oldListener, oldServer, oldDone, "tls_mux HTTPS: "+entryPoint.Name)
 }
 
 func (r *entryPointRuntime) routeToHTTPS(tracked *trackedTCPConn, conn net.Conn) bool {
@@ -793,39 +793,26 @@ func (r *entryPointRuntime) stop(ctx context.Context, drainTimeout time.Duration
 }
 
 func (r *entryPointRuntime) stopTLSHTTPServer(ctx context.Context, drainTimeout time.Duration) {
+	// Not held while draining: a second stop must reach its own deadline.
+	r.tlsHTTPReplaceMu.Lock()
+	listener, server, done := r.takeTLSHTTPServer()
+	r.tlsHTTPReplaceMu.Unlock()
+	stopHTTPServer(ctx, listener, server, done, drainTimeout, "tls_mux HTTPS: "+r.entryPointSnapshot().Name)
+}
+
+func (r *entryPointRuntime) retireTLSHTTPServer() {
 	r.tlsHTTPReplaceMu.Lock()
 	defer r.tlsHTTPReplaceMu.Unlock()
-	r.stopTLSHTTPServerLocked(ctx, drainTimeout)
+	listener, server, done := r.takeTLSHTTPServer()
+	r.retireHTTPServer(listener, server, done, "tls_mux HTTPS: "+r.entryPointSnapshot().Name)
 }
 
-func (r *entryPointRuntime) stopTLSHTTPServerLocked(ctx context.Context, drainTimeout time.Duration) {
+func (r *entryPointRuntime) takeTLSHTTPServer() (*tlsHTTPListener, *http.Server, chan struct{}) {
 	r.mu.Lock()
-	listener := r.tlsHTTPListener
-	server := r.tlsHTTPServer
-	done := r.tlsHTTPDone
-	r.tlsHTTPListener = nil
-	r.tlsHTTPServer = nil
-	r.tlsHTTPDone = nil
-	r.mu.Unlock()
-
-	stopTLSHTTPServer(ctx, r.entryPointSnapshot().Name, listener, server, done, drainTimeout)
-}
-
-func stopTLSHTTPServer(ctx context.Context, entryPointName string, listener *tlsHTTPListener, server *http.Server, done chan struct{}, drainTimeout time.Duration) {
-	if listener == nil || server == nil || done == nil {
-		return
-	}
-	_ = listener.Close()
-	if drainTimeout <= 0 {
-		drainTimeout = defaultTCPOptions().DrainTimeout
-	}
-	shutdownCtx, cancel := context.WithTimeout(ctx, drainTimeout)
-	defer cancel()
-	listener.drain.Shutdown(shutdownCtx, server, "tls_mux HTTPS: "+entryPointName)
-	select {
-	case <-done:
-	case <-ctx.Done():
-	}
+	defer r.mu.Unlock()
+	listener, server, done := r.tlsHTTPListener, r.tlsHTTPServer, r.tlsHTTPDone
+	r.tlsHTTPListener, r.tlsHTTPServer, r.tlsHTTPDone = nil, nil, nil
+	return listener, server, done
 }
 
 func (r *entryPointRuntime) waitActive(ctx context.Context, drainTimeout time.Duration) bool {
@@ -890,11 +877,11 @@ func (r *entryPointRuntime) updateEntryPoint(entryPoint domain.EntryPoint, trust
 		conn.close()
 	}
 	if previousProtocol == domain.EntryPointProtocolTLSMux && entryPoint.Protocol != domain.EntryPointProtocolTLSMux {
-		r.stopTLSHTTPServer(r.ctx, 0)
+		r.retireTLSHTTPServer()
 	}
 	if previousProtocol == domain.EntryPointProtocolSmartTCP && entryPoint.Protocol != domain.EntryPointProtocolSmartTCP {
-		r.stopSmartTCPHTTPServer(r.ctx, 0)
-		r.stopSmartTCPTLSServer(r.ctx, 0)
+		r.retireSmartTCPHTTPServer()
+		r.retireSmartTCPTLSServer()
 	}
 	if entryPoint.Protocol == domain.EntryPointProtocolSmartTCP {
 		r.refreshSmartTCPHTTPServer(entryPoint.Name)

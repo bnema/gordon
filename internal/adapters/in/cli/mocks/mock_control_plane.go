@@ -1523,20 +1523,31 @@ func (_c *MockControlPlane_PruneVolumes_Call) RunAndReturn(run func(ctx context.
 }
 
 // Reload provides a mock function for the type MockControlPlane
-func (_mock *MockControlPlane) Reload(ctx context.Context) error {
+func (_mock *MockControlPlane) Reload(ctx context.Context) ([]string, error) {
 	ret := _mock.Called(ctx)
 
 	if len(ret) == 0 {
 		panic("no return value specified for Reload")
 	}
 
-	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context) error); ok {
+	var r0 []string
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context) ([]string, error)); ok {
+		return returnFunc(ctx)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context) []string); ok {
 		r0 = returnFunc(ctx)
 	} else {
-		r0 = ret.Error(0)
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]string)
+		}
 	}
-	return r0
+	if returnFunc, ok := ret.Get(1).(func(context.Context) error); ok {
+		r1 = returnFunc(ctx)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
 }
 
 // MockControlPlane_Reload_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Reload'
@@ -1563,12 +1574,12 @@ func (_c *MockControlPlane_Reload_Call) Run(run func(ctx context.Context)) *Mock
 	return _c
 }
 
-func (_c *MockControlPlane_Reload_Call) Return(err error) *MockControlPlane_Reload_Call {
-	_c.Call.Return(err)
+func (_c *MockControlPlane_Reload_Call) Return(strings []string, err error) *MockControlPlane_Reload_Call {
+	_c.Call.Return(strings, err)
 	return _c
 }
 
-func (_c *MockControlPlane_Reload_Call) RunAndReturn(run func(ctx context.Context) error) *MockControlPlane_Reload_Call {
+func (_c *MockControlPlane_Reload_Call) RunAndReturn(run func(ctx context.Context) ([]string, error)) *MockControlPlane_Reload_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -57,6 +58,9 @@ type Manager struct {
 	snapshot     atomic.Pointer[domain.TrafficGraph]
 	listeners    map[string]*entryPointRuntime
 	udpListeners map[string]*udpEntryPointRuntime
+	// retiring holds removed entrypoints that still drain, so that Shutdown
+	// applies its own deadline to them. Guarded by mu.
+	retiring map[stoppableRuntime]struct{}
 
 	lastReloadStatus string
 	lastReloadError  string
@@ -71,6 +75,7 @@ func NewManager() *Manager {
 		changed:          make(chan struct{}),
 		listeners:        map[string]*entryPointRuntime{},
 		udpListeners:     map[string]*udpEntryPointRuntime{},
+		retiring:         map[stoppableRuntime]struct{}{},
 		lastReloadStatus: reloadStatusOK,
 	}
 	manager.tlsHTTPServers.Store(tlsHTTPServers{})
@@ -135,7 +140,8 @@ func (m *Manager) Apply(ctx context.Context, graph *domain.TrafficGraph) error {
 			continue
 		}
 		stoppedTCP++
-		runtime.stop(ctx, tcpDrainTimeout)
+		_ = runtime.listener.Close()
+		m.retire(ctx, runtime, tcpDrainTimeout)
 	}
 	udpDrainTimeout := effectiveUDPOptions(snapshotUDPOptions(&nextGraph)).DrainTimeout
 	stoppedUDP := 0
@@ -149,10 +155,29 @@ func (m *Manager) Apply(ctx context.Context, graph *domain.TrafficGraph) error {
 			continue
 		}
 		stoppedUDP++
-		runtime.stop(ctx, udpDrainTimeout)
+		_ = runtime.packetConn.Close()
+		m.retire(ctx, runtime, udpDrainTimeout)
 	}
 	logAppliedTrafficGraph(ctx, newListeners, newUDPListeners, createdListeners, createdUDPListeners, stoppedTCP, stoppedUDP)
 	return nil
+}
+
+type stoppableRuntime interface {
+	stop(ctx context.Context, drainTimeout time.Duration)
+}
+
+// retire drains a removed entrypoint in the background: its clients must not
+// delay the reload that removed it. The caller has closed its socket.
+func (m *Manager) retire(ctx context.Context, runtime stoppableRuntime, drainTimeout time.Duration) {
+	m.mu.Lock()
+	m.retiring[runtime] = struct{}{}
+	m.mu.Unlock()
+	go func() {
+		runtime.stop(context.WithoutCancel(ctx), drainTimeout)
+		m.mu.Lock()
+		delete(m.retiring, runtime)
+		m.mu.Unlock()
+	}()
 }
 
 func tcpRuntimeRetained(listeners map[string]*entryPointRuntime, runtime *entryPointRuntime) bool {
@@ -208,6 +233,7 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	udpListeners := m.udpListeners
 	m.listeners = map[string]*entryPointRuntime{}
 	m.udpListeners = map[string]*udpEntryPointRuntime{}
+	retiring := slices.Collect(maps.Keys(m.retiring))
 	graph := m.snapshot.Load()
 	m.snapshot.Store(nil)
 	m.mu.Unlock()
@@ -232,6 +258,9 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	for _, runtime := range udpListeners {
 		_ = runtime.packetConn.Close()
 		wg.Go(func() { runtime.stop(ctx, udpDrainTimeout) })
+	}
+	for _, runtime := range retiring {
+		wg.Go(func() { runtime.stop(ctx, tcpDrainTimeout) })
 	}
 	wg.Wait()
 	trafficInfo(ctx).Int("tcp_listeners", len(listeners)).Int("udp_listeners", len(udpListeners)).Msg("traffic manager shut down")

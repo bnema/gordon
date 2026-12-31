@@ -818,13 +818,18 @@ func (c *Client) GetHealth(ctx context.Context) (map[string]*RouteHealth, error)
 	return result.Health, nil
 }
 
-// Reload triggers a configuration reload.
-func (c *Client) Reload(ctx context.Context) error {
+// Reload triggers a configuration reload. It returns the changed config keys
+// that stay at their previous value until the server restarts.
+func (c *Client) Reload(ctx context.Context) ([]string, error) {
 	resp, err := c.requestWithRetry(ctx, http.MethodPost, "/reload", nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return parseResponse(resp, nil)
+	var result dto.ReloadResponse
+	if err := parseResponse(resp, &result); err != nil {
+		return nil, err
+	}
+	return result.RestartRequired, nil
 }
 
 // Config API

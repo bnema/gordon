@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,7 +74,40 @@ type reloadCoordinator struct {
 	// handover holds the startup-only handover limits. Reloads re-unmarshal
 	// config without them, so every reloaded config inherits these values.
 	handover HandoverConfig
-	log      zerowrap.Logger
+	// startup is the config the daemon started with; nil in tests. Settings
+	// read only at startup are compared with it, and the changed keys are kept
+	// in restartRequired for the caller of a reload.
+	startup         *Config
+	restartRequired atomic.Pointer[[]string]
+	log             zerowrap.Logger
+}
+
+// SetStartupConfig records the config whose startup-only settings stay in
+// force until restart.
+func (c *reloadCoordinator) SetStartupConfig(cfg Config) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.startup = &cfg
+}
+
+// RestartRequired returns the config keys whose current value in the file is
+// not in force, because the daemon reads them only at startup.
+func (c *reloadCoordinator) RestartRequired() []string {
+	if keys := c.restartRequired.Load(); keys != nil {
+		return slices.Clone(*keys)
+	}
+	return nil
+}
+
+func (c *reloadCoordinator) reportRestartRequired(cfg Config) {
+	if c.startup == nil {
+		return
+	}
+	keys := restartRequiredChanges(*c.startup, cfg)
+	c.restartRequired.Store(&keys)
+	if len(keys) > 0 {
+		c.log.Warn().Strs("keys", keys).Msg("changed settings are not in force until Gordon restarts")
+	}
 }
 
 func newReloadCoordinator(v *viper.Viper, configSvc configReloader, proxySvc proxyConfigUpdater, registryLimits interface {
@@ -247,9 +281,12 @@ func (c *reloadCoordinator) applyLoadedConfig(ctx context.Context, now time.Time
 			return fmt.Errorf("failed to apply runtime config on reload: %w", err)
 		}
 	}
-	if err := c.checkReload(ctx); err != nil {
-		return err
+	// The runtime already uses the new config: a caller whose deadline expired
+	// meanwhile must not leave the proxy at the previous version.
+	if c.stopped.Load() {
+		return context.Canceled
 	}
+	c.reportRestartRequired(reloadCfg)
 	c.proxySvc.UpdateConfig(reloadedProxy.proxyConfig)
 	if c.registryLimits != nil {
 		c.registryLimits.UpdateBlobLimits(reloadedProxy.maxBlobChunkSize, reloadedProxy.maxBlobSize)
@@ -281,8 +318,9 @@ func (c *reloadCoordinator) applyLoadedConfig(ctx context.Context, now time.Time
 // prepares every derived value before the first side effect, so a config
 // that cannot be converted leaves the whole runtime at the previous
 // version. Side effects then run in one fixed order: traffic graph (the
-// only fallible step), management hosts, HTTP entrypoints, container
-// config, app policies.
+// only fallible step), app and image policies, management hosts, container
+// config, HTTP entrypoints. Once the graph is accepted the rest always runs,
+// so the graph and the policies never stay at different versions.
 type reloadRuntime struct {
 	v   *viper.Viper
 	svc *services
@@ -310,15 +348,15 @@ func (r *reloadRuntime) Apply(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("prepare reload: %w", err)
 	}
 	if r.svc.containerSvc != nil {
-		if err := r.applyServing(ctx, cfg, plan); err != nil {
+		if err := r.svc.appTrafficPublisher.RebuildWithConfig(ctx, cfg); err != nil {
 			return fmt.Errorf("apply serving config: %w", err)
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	r.applyAppPolicies(plan)
 	r.svc.publishSetImage(plan.setImage, plan.imagePolicy, cfg)
+	if r.svc.containerSvc != nil {
+		r.applyServing(ctx, cfg, plan)
+	}
 	return nil
 }
 
@@ -358,18 +396,10 @@ func (r *reloadRuntime) prepare(ctx context.Context, cfg Config) (reloadPlan, er
 	return plan, nil
 }
 
-// applyServing updates everything that serves traffic. The serialized
-// traffic graph rebuild is the only fallible step and runs first, so a
-// rejected graph leaves management hosts, entrypoints, and container
-// config at the previous version.
-func (r *reloadRuntime) applyServing(ctx context.Context, cfg Config, plan reloadPlan) error {
+// applyServing updates what serves traffic beside the graph. It runs after the
+// graph was accepted and cannot fail.
+func (r *reloadRuntime) applyServing(ctx context.Context, cfg Config, plan reloadPlan) {
 	svc := r.svc
-	if err := svc.appTrafficPublisher.RebuildWithConfig(ctx, cfg); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	hosts := managementHosts(cfg)
 	if svc.pkiSvc != nil {
 		svc.pkiSvc.SetAdditionalDomains(hosts)
@@ -377,10 +407,9 @@ func (r *reloadRuntime) applyServing(ctx context.Context, cfg Config, plan reloa
 	if svc.publicTLSSvc != nil {
 		svc.publicTLSSvc.SetAdditionalHosts(ctx, hosts)
 	}
+	svc.containerSvc.UpdateConfig(plan.containerCfg)
 	svc.tlsHTTPEntryPoints = registerTLSMuxHTTPServers(svc.trafficManager, cfg, svc.httpsProxyHandler, plan.tlsConfig, svc.tlsHTTPEntryPoints)
 	svc.smartHTTPEntryPoints = registerSmartTCPHTTPServers(svc.trafficManager, cfg, svc.httpProxyHandler, svc.httpsProxyHandler, plan.tlsConfig, svc.smartHTTPEntryPoints)
-	svc.containerSvc.UpdateConfig(plan.containerCfg)
-	return nil
 }
 
 // applyAppPolicies publishes the reloaded bind, device, and capability policies to both

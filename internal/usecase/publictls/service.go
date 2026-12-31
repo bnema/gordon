@@ -103,14 +103,11 @@ func (s *Service) Load(ctx context.Context) error {
 		state.ObtainCursor = 0
 	}
 
-	required := make(map[string]struct{})
-	if s.deps.Routes != nil {
-		external := s.deps.Routes.GetExternalRoutes()
-		required = canonicalHostSet(routeHosts(s.deps.Routes.AppHosts(), external, s.additionalHosts))
-	}
+	appHosts, external := s.currentRoutes()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	required := canonicalHostSet(routeHosts(appHosts, external, s.additionalHosts))
 
 	s.certs = make(map[string]*out.StoredCertificate, len(stored))
 	s.lastErr = make(map[string]string)
@@ -136,21 +133,24 @@ func (s *Service) Load(ctx context.Context) error {
 
 // SetAdditionalHosts atomically replaces non-route hosts that require public
 // certificate coverage and immediately revokes hosts that are no longer required.
-func (s *Service) SetAdditionalHosts(ctx context.Context, hosts []string) {
-	s.reconcileMu.Lock()
-	defer s.reconcileMu.Unlock()
-
-	s.additionalHosts = append([]string(nil), hosts...)
-	required := canonicalHostSet(s.additionalHosts)
-	if s.deps.Routes != nil {
-		external := s.deps.Routes.GetExternalRoutes()
-		required = canonicalHostSet(routeHosts(s.deps.Routes.AppHosts(), external, s.additionalHosts))
-	}
+//
+// It does not wait for a running Reconcile, whose certificate orders can take
+// minutes: a config reload must not depend on them.
+func (s *Service) SetAdditionalHosts(_ context.Context, hosts []string) {
+	appHosts, external := s.currentRoutes()
 
 	s.mu.Lock()
-	s.requiredHosts = required
-	clearRouteErrorsLocked(s.routeErr, required)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	s.additionalHosts = append([]string(nil), hosts...)
+	s.requiredHosts = canonicalHostSet(routeHosts(appHosts, external, s.additionalHosts))
+	clearRouteErrorsLocked(s.routeErr, s.requiredHosts)
+}
+
+func (s *Service) currentRoutes() ([]out.AppHost, map[string]string) {
+	if s.deps.Routes == nil {
+		return nil, nil
+	}
+	return s.deps.Routes.AppHosts(), s.deps.Routes.GetExternalRoutes()
 }
 
 // Reconcile ensures all desired certificates are obtained and cached.
@@ -198,23 +198,23 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	// Get route hosts early to build required hosts set before target derivation.
 	// This ensures GetCertificate returns ErrTLSRouteNotCovered even if
 	// DeriveCertificateTargets fails (e.g. broken DNS-01 zone resolver).
-	external := s.deps.Routes.GetExternalRoutes()
-	hosts := routeHosts(s.deps.Routes.AppHosts(), external, s.additionalHosts)
-
-	// Build required hosts set from route hosts (before target derivation).
-	required := canonicalHostSet(hosts)
+	appHosts, external := s.currentRoutes()
 
 	// Set requiredHosts before DeriveCertificateTargets so GetCertificate
-	// returns ErrTLSRouteNotCovered if target derivation/issuer fails.
+	// returns ErrTLSRouteNotCovered if target derivation/issuer fails. The
+	// additional hosts are read in the same critical section, so hosts set
+	// later by a reload are never overwritten with older ones.
 	s.mu.Lock()
+	additionalHosts := s.additionalHosts
+	required := canonicalHostSet(routeHosts(appHosts, external, additionalHosts))
 	s.requiredHosts = required
 	clearRouteErrorsLocked(s.routeErr, required)
 	s.mu.Unlock()
 
 	// Derive desired targets.
 	targets, hostErrs, err := DeriveCertificateTargets(ctx, effective.Mode,
-		s.deps.Routes.AppHosts(), external,
-		s.additionalHosts,
+		appHosts, external,
+		additionalHosts,
 		s.deps.ZoneResolver,
 	)
 	if err != nil {
@@ -231,9 +231,8 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	// Keep authorization limited to exact configured hosts. Wildcard names on
 	// certificates provide coverage but must not authorize unknown sibling SNI.
 
-	// Under mu: update requiredHosts and compute missing targets.
+	// Under mu: record skipped hosts and compute missing targets.
 	s.mu.Lock()
-	s.requiredHosts = required
 	for host, hostErr := range hostErrs {
 		s.routeErr[host] = fmt.Sprintf("derive certificate targets: %v", hostErr)
 	}

@@ -624,10 +624,18 @@ func TestUDPRemovedRouterDrainsThenClosesSessions(t *testing.T) {
 	require.Eventually(t, func() bool { return manager.Status().Counters.ActiveUDPSessions == 1 }, time.Second, 10*time.Millisecond)
 
 	empty := domain.TrafficGraph{Options: graph.Options}
-	started := time.Now()
+	runtime := manager.udpListeners["udp"]
+	if runtime == nil {
+		for _, candidate := range manager.udpListeners {
+			runtime = candidate
+		}
+	}
 	require.NoError(t, manager.Apply(context.Background(), &empty))
-	assert.GreaterOrEqual(t, time.Since(started), 40*time.Millisecond)
-	assert.Equal(t, int64(0), manager.Status().Counters.ActiveUDPSessions)
+	require.Eventually(t, func() bool {
+		runtime.mu.Lock()
+		defer runtime.mu.Unlock()
+		return len(runtime.sessions) == 0
+	}, time.Second, 5*time.Millisecond)
 }
 
 func TestUDPShutdownClosesSocket(t *testing.T) {

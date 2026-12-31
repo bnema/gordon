@@ -126,7 +126,7 @@ func (r *entryPointRuntime) refreshSmartTCPHTTPServer(entryPointName string) {
 	}
 	config, ok := r.manager.smartHTTPServer(entryPointName)
 	if !ok || config.Handler == nil {
-		r.stopSmartTCPHTTPServer(r.ctx, 0)
+		r.retireSmartTCPHTTPServer()
 		return
 	}
 	r.replaceSmartTCPHTTPServer(entryPoint, config)
@@ -139,7 +139,7 @@ func (r *entryPointRuntime) refreshSmartTCPTLSServer(entryPointName string) {
 	}
 	config, ok := r.manager.smartTLSServer(entryPointName)
 	if !ok || config.Handler == nil || config.TLSConfig == nil {
-		r.stopSmartTCPTLSServer(r.ctx, 0)
+		r.retireSmartTCPTLSServer()
 		return
 	}
 	r.replaceSmartTCPTLSServer(entryPoint, config)
@@ -175,7 +175,7 @@ func (r *entryPointRuntime) replaceSmartTCPHTTPServer(entryPoint domain.EntryPoi
 			trafficWarn(r.ctx).Err(err).Str("entrypoint", entryPoint.Name).Msg("smart tcp http server stopped with error")
 		}
 	}()
-	stopInternalHTTPServer(r.ctx, oldListener, oldServer, oldDone, 0)
+	r.retireHTTPServer(oldListener, oldServer, oldDone, "smart_tcp HTTP")
 }
 
 func (r *entryPointRuntime) replaceSmartTCPTLSServer(entryPoint domain.EntryPoint, config SmartTCPTLSServerConfig) {
@@ -208,46 +208,70 @@ func (r *entryPointRuntime) replaceSmartTCPTLSServer(entryPoint domain.EntryPoin
 			trafficWarn(r.ctx).Err(err).Str("entrypoint", entryPoint.Name).Msg("smart tcp https server stopped with error")
 		}
 	}()
-	stopInternalHTTPServer(r.ctx, oldListener, oldServer, oldDone, 0)
+	r.retireHTTPServer(oldListener, oldServer, oldDone, "smart_tcp HTTP")
 }
 
 func (r *entryPointRuntime) stopSmartTCPHTTPServer(ctx context.Context, drainTimeout time.Duration) {
+	// Not held while draining: a second stop must reach its own deadline.
 	r.smartHTTPReplaceMu.Lock()
-	defer r.smartHTTPReplaceMu.Unlock()
-	r.stopSmartTCPHTTPServerLocked(ctx, drainTimeout)
+	listener, server, done := r.takeSmartTCPHTTPServer()
+	r.smartHTTPReplaceMu.Unlock()
+	stopHTTPServer(ctx, listener, server, done, drainTimeout, "smart_tcp HTTP")
 }
 
-func (r *entryPointRuntime) stopSmartTCPHTTPServerLocked(ctx context.Context, drainTimeout time.Duration) {
+func (r *entryPointRuntime) retireSmartTCPHTTPServer() {
+	r.smartHTTPReplaceMu.Lock()
+	defer r.smartHTTPReplaceMu.Unlock()
+	listener, server, done := r.takeSmartTCPHTTPServer()
+	r.retireHTTPServer(listener, server, done, "smart_tcp HTTP")
+}
+
+func (r *entryPointRuntime) takeSmartTCPHTTPServer() (*tlsHTTPListener, *http.Server, chan struct{}) {
 	r.mu.Lock()
-	listener := r.smartHTTPListener
-	server := r.smartHTTPServer
-	done := r.smartHTTPDone
-	r.smartHTTPListener = nil
-	r.smartHTTPServer = nil
-	r.smartHTTPDone = nil
-	r.mu.Unlock()
-	stopInternalHTTPServer(ctx, listener, server, done, drainTimeout)
+	defer r.mu.Unlock()
+	listener, server, done := r.smartHTTPListener, r.smartHTTPServer, r.smartHTTPDone
+	r.smartHTTPListener, r.smartHTTPServer, r.smartHTTPDone = nil, nil, nil
+	return listener, server, done
 }
 
 func (r *entryPointRuntime) stopSmartTCPTLSServer(ctx context.Context, drainTimeout time.Duration) {
+	// Not held while draining: a second stop must reach its own deadline.
+	r.smartTLSReplaceMu.Lock()
+	listener, server, done := r.takeSmartTCPTLSServer()
+	r.smartTLSReplaceMu.Unlock()
+	stopHTTPServer(ctx, listener, server, done, drainTimeout, "smart_tcp HTTPS")
+}
+
+func (r *entryPointRuntime) retireSmartTCPTLSServer() {
 	r.smartTLSReplaceMu.Lock()
 	defer r.smartTLSReplaceMu.Unlock()
-	r.stopSmartTCPTLSServerLocked(ctx, drainTimeout)
+	listener, server, done := r.takeSmartTCPTLSServer()
+	r.retireHTTPServer(listener, server, done, "smart_tcp HTTPS")
 }
 
-func (r *entryPointRuntime) stopSmartTCPTLSServerLocked(ctx context.Context, drainTimeout time.Duration) {
+func (r *entryPointRuntime) takeSmartTCPTLSServer() (*tlsHTTPListener, *http.Server, chan struct{}) {
 	r.mu.Lock()
-	listener := r.smartTLSListener
-	server := r.smartTLSServer
-	done := r.smartTLSDone
-	r.smartTLSListener = nil
-	r.smartTLSServer = nil
-	r.smartTLSDone = nil
-	r.mu.Unlock()
-	stopInternalHTTPServer(ctx, listener, server, done, drainTimeout)
+	defer r.mu.Unlock()
+	listener, server, done := r.smartTLSListener, r.smartTLSServer, r.smartTLSDone
+	r.smartTLSListener, r.smartTLSServer, r.smartTLSDone = nil, nil, nil
+	return listener, server, done
 }
 
-func stopInternalHTTPServer(ctx context.Context, listener *tlsHTTPListener, server *http.Server, done chan struct{}, drainTimeout time.Duration) {
+// retireHTTPServer stops a replaced or removed HTTP server. New connections
+// already go elsewhere, so the drain runs in the background: a client that
+// holds a request open must not delay a reload, nor run it under the manager
+// locks. The drain outlives r.ctx; when the entrypoint itself stops, stop()
+// closes the remaining connections at its own deadline, which ends the drain.
+func (r *entryPointRuntime) retireHTTPServer(listener *tlsHTTPListener, server *http.Server, done chan struct{}, component string) {
+	if listener == nil || server == nil || done == nil {
+		return
+	}
+	_ = listener.Close()
+	drainTimeout := effectiveTCPOptions(snapshotTCPOptions(r.manager.snapshot.Load())).DrainTimeout
+	go stopHTTPServer(context.WithoutCancel(r.ctx), listener, server, done, drainTimeout, component)
+}
+
+func stopHTTPServer(ctx context.Context, listener *tlsHTTPListener, server *http.Server, done chan struct{}, drainTimeout time.Duration, component string) {
 	if listener == nil || server == nil || done == nil {
 		return
 	}
@@ -257,7 +281,7 @@ func stopInternalHTTPServer(ctx context.Context, listener *tlsHTTPListener, serv
 	}
 	shutdownCtx, cancel := context.WithTimeout(ctx, drainTimeout)
 	defer cancel()
-	listener.drain.Shutdown(shutdownCtx, server, "smart_tcp HTTP")
+	listener.drain.Shutdown(shutdownCtx, server, component)
 	select {
 	case <-done:
 	case <-shutdownCtx.Done():

@@ -45,7 +45,7 @@ func TestClientReloadDoesNotRetryGatewayResponse(t *testing.T) {
 	defer srv.Close()
 
 	client := NewClient(srv.URL)
-	err := client.Reload(context.Background())
+	_, err := client.Reload(context.Background())
 
 	var outcomeErr *OutcomeUnknownError
 	require.ErrorAs(t, err, &outcomeErr)

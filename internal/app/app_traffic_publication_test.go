@@ -200,9 +200,7 @@ func TestSetImageCIDomainCollisionKeepsPublishedState(t *testing.T) {
 	before := svc.setImageSnapshot.Load()
 	// Runtime reload rejects the colliding detached host view before publishing policies.
 	svc.appTrafficPublisher = publisher
-	plan, err := (&reloadRuntime{svc: svc}).prepare(ctx, cfg)
-	require.NoError(t, err)
-	require.ErrorContains(t, (&reloadRuntime{svc: svc}).applyServing(ctx, cfg, plan), "collides with an app host")
+	require.ErrorContains(t, publisher.RebuildWithConfig(ctx, cfg), "collides with an app host")
 	require.Same(t, before, svc.setImageSnapshot.Load())
 	_, _, ok := index.LookupRoute("blog.example.com")
 	require.True(t, ok)

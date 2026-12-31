@@ -34,7 +34,8 @@ type ControlPlane interface {
 	GetTLSStatus(ctx context.Context) (*dto.TLSStatusResponse, error)
 	GetTrafficStatus(ctx context.Context) (*dto.TrafficStatusResponse, error)
 	GetCA(ctx context.Context) (*dto.CAResponse, error)
-	Reload(ctx context.Context) error
+	// Reload returns the changed config keys that need a restart.
+	Reload(ctx context.Context) ([]string, error)
 	ListNetworks(ctx context.Context) ([]*domain.NetworkInfo, error)
 	GetConfig(ctx context.Context) (*remote.Config, error)
 	ListTags(ctx context.Context, repository string) ([]string, error)

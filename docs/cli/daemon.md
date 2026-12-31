@@ -198,7 +198,7 @@ gordon daemon reload
 
 Sends `SIGUSR1` to the running Gordon process, triggering:
 
-- Installation settings reload (live keys apply, restart-required keys are reported)
+- Installation settings reload. Live keys apply; changed keys that need a restart are named in the output and in the Gordon log ([list](../config/index.md#requires-restart))
 - Traffic/proxy state refresh from ACTIVE app projection
 
 Reload never activates pending desired app state, re-resolves images, or flips intent. Obsolete application keys (`routes`, `attachments`, `services`, `auto`, previews, …) are rejected with a `config-retired` diagnostic before any mutation.

@@ -180,7 +180,7 @@ Secret values stay in pass under `gordon/apps/<uuid>/<service>/<name>`, keyed by
 
 ## Installation Reload
 
-Gordon watches `gordon.toml` and reloads installation-only settings (entrypoints, TLS, limits, external routes). Reload never activates pending app desired state, never re-resolves image tags, and never starts app workloads.
+Gordon watches `gordon.toml` and reloads installation-only settings (entrypoints, external routes, image and grant policies). Settings read only at startup, such as IP allowlists and container limits, need a restart, and the reload names them ([list](./config/index.md#requires-restart)). Reload never activates pending app desired state, never re-resolves image tags, and never starts app workloads.
 
 ```bash
 gordon daemon reload

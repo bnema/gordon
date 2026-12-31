@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -163,8 +164,9 @@ func newReloadCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "reload",
 		Short: "Reload installation configuration (never activates app state)",
-		Long: `Reloads installation-only settings (entrypoints, TLS, limits,
-external routes) after editing gordon.toml.
+		Long: `Reloads installation-only settings (entrypoints, external routes,
+image and grant policies) after editing gordon.toml. Changed settings that
+need a restart are listed.
 
 Reload never activates pending app desired state, never re-resolves
 image tags, and never starts app workloads. Apps are managed with
@@ -175,10 +177,17 @@ gordon apps (apply, deploy, lifecycle).`,
 				return err
 			}
 			defer handle.close()
-			if err := handle.plane.Reload(cmd.Context()); err != nil {
+			restartRequired, err := handle.plane.Reload(cmd.Context())
+			if err != nil {
 				return fmt.Errorf("failed to reload: %w", err)
 			}
-			return cliWriteLine(cmd.OutOrStdout(), cliRenderSuccess("Configuration reloaded successfully"))
+			if err := cliWriteLine(cmd.OutOrStdout(), cliRenderSuccess("Configuration reloaded successfully")); err != nil {
+				return err
+			}
+			if len(restartRequired) == 0 {
+				return nil
+			}
+			return cliWriteLine(cmd.OutOrStdout(), cliRenderWarning("Not in force until Gordon restarts: "+strings.Join(restartRequired, ", ")))
 		},
 	}
 }

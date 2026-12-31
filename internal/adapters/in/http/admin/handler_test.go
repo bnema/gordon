@@ -32,12 +32,16 @@ type stubImageService struct {
 type noopReloadTrigger struct{}
 
 func (noopReloadTrigger) Trigger(context.Context) error { return nil }
+func (noopReloadTrigger) RestartRequired() []string     { return nil }
+
+func (r *reloadTriggerRecorder) RestartRequired() []string { return r.restartRequired }
 
 type reloadTriggerRecorder struct {
-	calls        int
-	err          error
-	ctxErrAtCall error
-	hasDeadline  bool
+	restartRequired []string
+	calls           int
+	err             error
+	ctxErrAtCall    error
+	hasDeadline     bool
 }
 
 func (r *reloadTriggerRecorder) Trigger(ctx context.Context) error {
@@ -349,7 +353,7 @@ func TestHandler_Reload_RequiresWriteScope(t *testing.T) {
 	configSvc := inmocks.NewMockConfigService(t)
 	authSvc := inmocks.NewMockAuthService(t)
 	containerSvc := inmocks.NewMockContainerService(t)
-	reloadTrigger := &reloadTriggerRecorder{}
+	reloadTrigger := &reloadTriggerRecorder{restartRequired: []string{"server.proxy_allowed_ips"}}
 
 	handler := newTestHandler(t, func(d *HandlerDeps) {
 		d.ConfigSvc = configSvc
@@ -398,6 +402,7 @@ func TestHandler_Reload_RequiresWriteScope(t *testing.T) {
 			assert.Equal(t, tt.wantStatus, rec.Code)
 			if tt.wantStatus == http.StatusOK {
 				assert.Equal(t, 1, reloadTrigger.calls)
+				assert.JSONEq(t, `{"status":"reloaded","restart_required":["server.proxy_allowed_ips"]}`, rec.Body.String())
 			} else {
 				assert.Zero(t, reloadTrigger.calls)
 			}
