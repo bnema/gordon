@@ -470,7 +470,7 @@ func runCAInfo(out io.Writer, details *caDetails, jsonOut bool) error {
 	}
 
 	for _, line := range []string{
-		cliRenderMeta("Root CA:", details.rootCN),
+		cliRenderMeta("Root CA:", sanitizeErrorText(details.rootCN)),
 		cliRenderMeta("Key algorithm:", details.keyAlgorithm),
 		cliRenderMeta("Fingerprint:", "SHA256:"+details.fingerprint),
 		cliRenderMeta("Intermediate:", intermediate),

@@ -33,7 +33,7 @@ func cliRenderPruneSummary(out io.Writer, summary dto.PruneSummary) error {
 		}
 	}
 	for _, failure := range summary.Failures {
-		line := fmt.Sprintf("failed to delete %s %s: %s", failure.Kind, failure.Ref, failure.Error)
+		line := fmt.Sprintf("failed to delete %s %s: %s", failure.Kind, failure.Ref, sanitizeErrorText(failure.Error))
 		if err := cliWriteLine(out, cliRenderWarning(line)); err != nil {
 			return err
 		}
@@ -41,7 +41,7 @@ func cliRenderPruneSummary(out io.Writer, summary dto.PruneSummary) error {
 	for _, gap := range summary.Gaps {
 		scope := fmt.Sprintf("%s: %s", gap.Source, gap.Reason)
 		if gap.Detail != "" {
-			scope += ": " + gap.Detail
+			scope += ": " + sanitizeErrorText(gap.Detail)
 		}
 		line := fmt.Sprintf("inventory incomplete (%s); dependent candidates were left untouched", scope)
 		if err := cliWriteLine(out, cliRenderWarning(line)); err != nil {
@@ -49,7 +49,7 @@ func cliRenderPruneSummary(out io.Writer, summary dto.PruneSummary) error {
 		}
 	}
 	for _, warning := range summary.Warnings {
-		if err := cliWriteLine(out, cliRenderWarning("warning: "+warning)); err != nil {
+		if err := cliWriteLine(out, cliRenderWarning("warning: "+sanitizeErrorText(warning))); err != nil {
 			return err
 		}
 	}

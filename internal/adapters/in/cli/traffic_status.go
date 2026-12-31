@@ -72,7 +72,7 @@ func renderTrafficStatusHeader(out io.Writer, status *dto.TrafficStatusResponse)
 	if status.LastReloadError == "" {
 		return nil
 	}
-	return cliWriteLine(out, cliRenderWarning("Last reload error: "+status.LastReloadError))
+	return cliWriteLine(out, cliRenderWarning("Last reload error: "+sanitizeErrorText(status.LastReloadError)))
 }
 
 func renderTrafficEntryPoints(out io.Writer, entries []dto.TrafficEntryPointStatus) error {

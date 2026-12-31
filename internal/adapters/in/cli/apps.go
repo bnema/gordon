@@ -14,7 +14,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -329,7 +328,7 @@ func renderAppApply(out io.Writer, resp *dto.AppApplyResponse, dryRun bool) erro
 		return err
 	}
 	if resp.Pending {
-		return cliWriteLine(out, cliRenderMeta("intent:", resp.Intent))
+		return cliWriteLine(out, cliRenderMeta("intent:", sanitizeErrorText(resp.Intent)))
 	}
 	return nil
 }
@@ -1089,30 +1088,21 @@ func renderDeploySteps(out io.Writer, steps []dto.AppStepDTO) error {
 	for _, step := range steps {
 		detail := step.State
 		if step.Detail != "" {
-			detail += ": " + sanitizeTerminalText(step.Detail)
+			detail += ": " + sanitizeErrorText(step.Detail)
 		}
 		if step.Error != "" {
-			detail += ": " + sanitizeTerminalText(step.Error)
+			detail += ": " + sanitizeErrorText(step.Error)
 		}
 		if err := cliWriteLine(out, cliRenderMeta("  step "+step.ID+":", detail)); err != nil {
 			return err
 		}
 		for _, diagnostic := range step.Diagnostics {
-			if err := cliWriteLine(out, cliRenderMuted("    "+sanitizeTerminalText(diagnostic))); err != nil {
+			if err := cliWriteLine(out, cliRenderMuted("    "+sanitizeErrorText(diagnostic))); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
-}
-
-func sanitizeTerminalText(value string) string {
-	return strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' || !unicode.IsControl(r) {
-			return r
-		}
-		return '�'
-	}, value)
 }
 
 func renderDeployHeadline(out io.Writer, resp *dto.AppDeployResponse) error {
@@ -1136,14 +1126,14 @@ func renderDeployServices(out io.Writer, resp *dto.AppDeployResponse) error {
 			detail += " (already running this image, config, and secrets)"
 		}
 		if svc.Error != "" {
-			detail += ": " + svc.Error
+			detail += ": " + sanitizeErrorText(svc.Error)
 		}
 		if err := cliWriteLine(out, cliRenderMeta("  "+name+":", detail)); err != nil {
 			return err
 		}
 	}
 	for _, w := range resp.CleanupWarnings {
-		if err := cliWriteLine(out, cliRenderWarning(fmt.Sprintf("cleanup: %s left %s (%s)", w.Service, w.Leftover, w.Detail))); err != nil {
+		if err := cliWriteLine(out, cliRenderWarning(sanitizeErrorText(fmt.Sprintf("cleanup: %s left %s (%s)", w.Service, w.Leftover, w.Detail)))); err != nil {
 			return err
 		}
 	}
