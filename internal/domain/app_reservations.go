@@ -311,10 +311,20 @@ func bindKey(res AppListenerReservation) claimKey {
 // AppMaxReservations bounds the claims one manifest may expand to.
 const AppMaxReservations = 10000
 
+// AppMaxSharedNetworkNameLen bounds a shared network name, which is copied
+// into every claim of the network.
+const AppMaxSharedNetworkNameLen = 128
+
+// appMaxHTTPHostLen is the longest hostname (RFC 1035).
+const appMaxHTTPHostLen = 253
+
 // CheckReservationLimit refuses a spec whose claims ReservationsFor would
-// expand beyond AppMaxReservations, counting them without building them. It
-// guards new manifests only: a stored app above the limit keeps running.
+// expand beyond AppMaxReservations or make arbitrarily large, without building
+// them. It guards new manifests only: a stored app above a limit keeps running.
 func CheckReservationLimit(spec AppSpec) error {
+	if err := checkClaimStrings(spec); err != nil {
+		return err
+	}
 	count := 0
 	for _, svc := range spec.Services {
 		for _, h := range svc.HTTP {
@@ -348,6 +358,27 @@ func CheckReservationLimit(spec AppSpec) error {
 	if count > AppMaxReservations {
 		return fmt.Errorf("%w: app %q needs %d reservations for its hosts, ports and shared-network names, the limit is %d",
 			ErrInvalidAppSpec, spec.Name, count, AppMaxReservations)
+	}
+	return nil
+}
+
+// checkClaimStrings bounds the manifest strings copied into claims that
+// Validate leaves unbounded. It bounds app, service and alias names and publish
+// IPs; a host it only measures once trimmed.
+func checkClaimStrings(spec AppSpec) error {
+	for _, membership := range spec.Networks {
+		if name := membership.Network; len(name) > AppMaxSharedNetworkNameLen {
+			return fmt.Errorf("%w: app %q shared network name starting %.32q is %d bytes, the limit is %d",
+				ErrInvalidAppSpec, spec.Name, name, len(name), AppMaxSharedNetworkNameLen)
+		}
+	}
+	for _, svc := range spec.Services {
+		for _, h := range svc.HTTP {
+			if len(h.Host) > appMaxHTTPHostLen {
+				return fmt.Errorf("%w: service %q http host is %d bytes, the limit is %d",
+					ErrInvalidAppSpec, svc.Name, len(h.Host), appMaxHTTPHostLen)
+			}
+		}
 	}
 	return nil
 }
