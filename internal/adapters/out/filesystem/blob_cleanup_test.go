@@ -1,6 +1,7 @@
 package filesystem
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -27,6 +28,52 @@ func TestBlobStorage_CleanupStaleUploads_RemovesOldFiles(t *testing.T) {
 	assert.Equal(t, 1, removed)
 	assert.Equal(t, int64(1024), bytes)
 	assert.NoFileExists(t, stalePath)
+}
+
+// blockingBody is a request body whose client has not sent anything yet.
+type blockingBody struct{ started, release chan struct{} }
+
+func (b *blockingBody) Read([]byte) (int, error) {
+	close(b.started)
+	<-b.release
+	return 0, io.EOF
+}
+
+// Cleanup runs while prune holds the process-wide GC locks. An upload whose
+// client is still sending must be skipped, never waited for.
+func TestBlobStorage_CleanupStaleUploads_SkipsUploadInUse(t *testing.T) {
+	bs, err := NewBlobStorage(t.TempDir(), zerowrap.Default())
+	require.NoError(t, err)
+	id, err := bs.StartBlobUpload("team/a")
+	require.NoError(t, err)
+	uploadPath, err := bs.getUploadPath(id)
+	require.NoError(t, err)
+	stale := time.Now().Add(-48 * time.Hour)
+	require.NoError(t, os.Chtimes(uploadPath, stale, stale))
+
+	body := &blockingBody{started: make(chan struct{}), release: make(chan struct{})}
+	appended := make(chan error, 1)
+	go func() {
+		_, err := bs.AppendBlobChunk("team/a", id, body, -1, 1<<20)
+		appended <- err
+	}()
+	<-body.started
+
+	cleaned := make(chan int, 1)
+	go func() {
+		removed, _, err := bs.CleanupStaleUploads(24 * time.Hour)
+		assert.NoError(t, err)
+		cleaned <- removed
+	}()
+	select {
+	case removed := <-cleaned:
+		assert.Zero(t, removed)
+	case <-time.After(5 * time.Second):
+		t.Error("cleanup waits for a client-paced upload")
+	}
+	close(body.release)
+	require.NoError(t, <-appended)
+	assert.FileExists(t, uploadPath)
 }
 
 func TestBlobStorage_CleanupStaleUploads_PreservesRecentFiles(t *testing.T) {

@@ -592,46 +592,54 @@ func (s *BlobStorage) CleanupStaleUploads(maxAge time.Duration) (int, int64, err
 			continue
 		}
 
-		if info.ModTime().Before(cutoff) {
-			path := filepath.Join(uploadsDir, entry.Name())
-
-			mu := s.getUploadLock(entry.Name())
-			mu.Lock()
-			currentInfo, err := os.Stat(path)
-			if err != nil {
-				mu.Unlock()
-				if !os.IsNotExist(err) {
-					s.log.Warn().Err(err).Str("file", entry.Name()).Msg("failed to stat stale upload")
-				}
-				continue
-			}
-			if !currentInfo.ModTime().Before(cutoff) {
-				mu.Unlock()
-				continue
-			}
-			size := currentInfo.Size()
-			if err := os.Remove(path); err != nil {
-				mu.Unlock()
-				s.log.Warn().Err(err).Str("file", entry.Name()).Msg("failed to remove stale upload")
-				continue
-			}
-			_ = os.Remove(uploadRepoPath(path))
-
-			mu.Unlock()
-			s.cleanupUploadLock(entry.Name())
+		if !info.ModTime().Before(cutoff) {
+			continue
+		}
+		if size, ok := s.removeStaleUpload(uploadsDir, entry.Name(), cutoff); ok {
 			removed++
 			bytesReclaimed += size
-
-			s.log.Info().
-				Str(zerowrap.FieldLayer, "adapter").
-				Str(zerowrap.FieldAdapter, "filesystem").
-				Str("uuid", entry.Name()).
-				Int64("size", size).
-				Msg("removed stale upload")
 		}
 	}
 
 	return removed, bytesReclaimed, nil
+}
+
+// removeStaleUpload deletes one upload that is still older than cutoff and
+// reports its size. Prune holds the process-wide GC locks here, and an append
+// holds the upload lock for as long as its client keeps sending, so a locked
+// upload counts as in use and is skipped, never waited for.
+func (s *BlobStorage) removeStaleUpload(uploadsDir, name string, cutoff time.Time) (int64, bool) {
+	path := filepath.Join(uploadsDir, name)
+	mu := s.getUploadLock(name)
+	if !mu.TryLock() {
+		return 0, false
+	}
+	defer mu.Unlock()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			s.log.Warn().Err(err).Str("file", name).Msg("failed to stat stale upload")
+		}
+		return 0, false
+	}
+	if !info.ModTime().Before(cutoff) {
+		return 0, false
+	}
+	if err := os.Remove(path); err != nil {
+		s.log.Warn().Err(err).Str("file", name).Msg("failed to remove stale upload")
+		return 0, false
+	}
+	_ = os.Remove(uploadRepoPath(path))
+	s.cleanupUploadLock(name)
+
+	s.log.Info().
+		Str(zerowrap.FieldLayer, "adapter").
+		Str(zerowrap.FieldAdapter, "filesystem").
+		Str("uuid", name).
+		Int64("size", info.Size()).
+		Msg("removed stale upload")
+	return info.Size(), true
 }
 
 // Helper methods for path generation with security validation
