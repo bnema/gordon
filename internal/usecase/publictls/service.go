@@ -212,7 +212,7 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	s.mu.Unlock()
 
 	// Derive desired targets.
-	targets, err := DeriveCertificateTargets(ctx, effective.Mode,
+	targets, hostErrs, err := DeriveCertificateTargets(ctx, effective.Mode,
 		s.deps.Routes.AppHosts(), external,
 		s.additionalHosts,
 		s.deps.ZoneResolver,
@@ -224,12 +224,19 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		return fmt.Errorf("derive certificate targets: %w", err)
 	}
 
+	for host, hostErr := range hostErrs {
+		log.Warn().Err(hostErr).Str("host", host).Msg("no certificate target for host; other hosts are unaffected")
+	}
+
 	// Keep authorization limited to exact configured hosts. Wildcard names on
 	// certificates provide coverage but must not authorize unknown sibling SNI.
 
 	// Under mu: update requiredHosts and compute missing targets.
 	s.mu.Lock()
 	s.requiredHosts = required
+	for host, hostErr := range hostErrs {
+		s.routeErr[host] = fmt.Sprintf("derive certificate targets: %v", hostErr)
+	}
 
 	batchSize := s.cfg.ObtainBatchSize
 	if batchSize <= 0 {
