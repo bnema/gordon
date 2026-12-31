@@ -493,7 +493,7 @@ func loadConfig(v *viper.Viper, configPath string) error {
 	v.SetDefault("telemetry.trace_sample_rate", 1.0)
 
 	v.SetDefault("server.max_concurrent_connections", -1)         // -1 = use default (10000), 0 = no limit
-	v.SetDefault("server.max_concurrent_requests_per_client", -1) // -1 = 5% of the total, 0 = no limit
+	v.SetDefault("server.max_concurrent_requests_per_client", -1) // -1 = 5% of the total, at least 50, 0 = no limit
 	v.SetDefault("server.max_concurrent_requests_per_host", -1)   // -1 = 80% of the total, 0 = no limit
 	v.SetDefault("server.registry_allowed_ips", []string{})
 	v.SetDefault("server.proxy_allowed_ips", []string{})

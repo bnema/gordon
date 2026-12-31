@@ -681,13 +681,16 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	}
 	// 0 means no limit (as documented in proxy.Config)
 
+	perHost, err := requestShare("server.max_concurrent_requests_per_host", cfg.Server.MaxRequestsPerHost, maxConcurrentConns, 80)
+	if err != nil {
+		return nil, log.WrapErr(err, "invalid request share configuration")
+	}
 	perClient, err := requestShare("server.max_concurrent_requests_per_client", cfg.Server.MaxRequestsPerClient, maxConcurrentConns, 5)
 	if err != nil {
 		return nil, log.WrapErr(err, "invalid request share configuration")
 	}
-	perHost, err := requestShare("server.max_concurrent_requests_per_host", cfg.Server.MaxRequestsPerHost, maxConcurrentConns, 80)
-	if err != nil {
-		return nil, log.WrapErr(err, "invalid request share configuration")
+	if cfg.Server.MaxRequestsPerClient == -1 {
+		perClient = defaultClientShare(perClient, perHost, maxConcurrentConns)
 	}
 
 	registryDomain, _ := resolveRegistryDomains(cfg)
@@ -724,6 +727,23 @@ func requestShare(key string, value, total, percent int) (int, error) {
 		return 0, nil
 	}
 	return max(1, int(int64(total)*int64(percent)/100)), nil
+}
+
+// minDefaultClientShare keeps the computed client share usable with a low
+// total: one browser sends many requests at once over HTTP/2.
+const minDefaultClientShare = 50
+
+// defaultClientShare raises a computed client share to the minimum, within the
+// host share and the total. 0 means no limit, for each value.
+func defaultClientShare(share, perHost, total int) int {
+	if total == 0 {
+		return 0
+	}
+	share = min(max(share, minDefaultClientShare), total)
+	if perHost > 0 {
+		share = min(share, perHost)
+	}
+	return share
 }
 
 // buildDNSConfig parses the raw dns config section into a publictls.DNSConfig.
