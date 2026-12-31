@@ -62,6 +62,10 @@ func GetLocalServices(cliConfigPath string) (*LocalServices, error) {
 	}
 	// The same overrides as the server, so both see the same data directory.
 	app.EnableEnvOverrides(v)
+	dataDir, err := app.ApplyDataDir(v)
+	if err != nil {
+		return nil, err
+	}
 
 	// Create config service (without event bus for CLI operations)
 	configSvc := config.NewService(v, nil)
@@ -77,7 +81,7 @@ func GetLocalServices(cliConfigPath string) (*LocalServices, error) {
 
 	return &LocalServices{
 		configSvc:  configSvc,
-		dataDir:    app.ResolveDataDir(v.GetString("server.data_dir")),
+		dataDir:    dataDir,
 		tlsEnabled: tlsEnabled,
 		configFile: v.ConfigFileUsed(),
 	}, nil

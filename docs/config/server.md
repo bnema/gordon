@@ -250,6 +250,8 @@ The `data_dir` setting controls where Gordon stores data:
 data_dir = "~/.gordon"  # Default for user installations
 ```
 
+The value must be an absolute path or start with `~/`, which is the home directory of the account that runs the command. Gordon refuses any other relative path.
+
 ### Directory Structure
 
 ```
@@ -439,7 +441,7 @@ HSTS headers are sent automatically on TLS requests (when `r.TLS != nil`). When 
 [server]
 registry_port = 5000
 gordon_domain = "gordon.local"
-data_dir = "./dev-data"
+data_dir = "~/gordon-dev-data"
 
 [entrypoints.edge]
 address = ":9000"

@@ -13,12 +13,10 @@ import (
 	"bnema.dev/zerowrap"
 	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
 
 	"github.com/bnema/gordon/internal/adapters/dto"
 	"github.com/bnema/gordon/internal/adapters/in/cli/remote"
 	"github.com/bnema/gordon/internal/adapters/in/cli/ui/styles"
-	"github.com/bnema/gordon/internal/adapters/out/secrets"
 	"github.com/bnema/gordon/internal/adapters/out/tokenstore"
 	"github.com/bnema/gordon/internal/app"
 	"github.com/bnema/gordon/internal/domain"
@@ -486,7 +484,7 @@ func parseAndConvertScopes(scopesStr, repo string) ([]string, error) {
 
 // runTokenGenerate generates a new authentication token.
 func runTokenGenerate(subject, scopesStr, expiryStr, cliConfigPath, repo string, out io.Writer, rawOut, jsonOut bool) error {
-	cfg, err := loadAuthConfig(cliConfigPath)
+	cfg, err := app.LoadAuthSettings(context.Background(), cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
 	if err != nil {
 		return err
 	}
@@ -546,7 +544,7 @@ func runTokenGenerate(subject, scopesStr, expiryStr, cliConfigPath, repo string,
 
 // runTokenList lists all stored tokens.
 func runTokenList(cliConfigPath string, out io.Writer, jsonOut bool) error {
-	cfg, err := loadAuthConfig(cliConfigPath)
+	cfg, err := app.LoadAuthSettings(context.Background(), cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
 	if err != nil {
 		return err
 	}
@@ -613,7 +611,7 @@ func runTokenList(cliConfigPath string, out io.Writer, jsonOut bool) error {
 
 // runTokenRevoke revokes a token by ID.
 func runTokenRevoke(tokenID, cliConfigPath string) error {
-	cfg, err := loadAuthConfig(cliConfigPath)
+	cfg, err := app.LoadAuthSettings(context.Background(), cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
 	if err != nil {
 		return err
 	}
@@ -629,13 +627,21 @@ func runTokenRevoke(tokenID, cliConfigPath string) error {
 		return fmt.Errorf("failed to revoke token: %w", err)
 	}
 
+	// The revocation list accepts any ID, so a mistyped one or a different
+	// token store must not look like a successful revocation.
+	tokens, err := authSvc.ListTokens(ctx)
+	if !slices.ContainsFunc(tokens, func(token domain.Token) bool { return token.ID == tokenID }) {
+		return errors.Join(fmt.Errorf("ID %s was added to the revocation list, but the token store (%s backend, data directory %s) holds no such token: check the ID and the config",
+			tokenID, cfg.Backend, cfg.DataDir), err)
+	}
+
 	fmt.Printf("Token %s has been revoked.\n", tokenID)
 	return nil
 }
 
 // runTokenRevokeAll revokes all tokens.
 func runTokenRevokeAll(cliConfigPath string) error {
-	cfg, err := loadAuthConfig(cliConfigPath)
+	cfg, err := app.LoadAuthSettings(context.Background(), cliConfigPath, zerowrap.New(zerowrap.Config{Level: "warn"}))
 	if err != nil {
 		return err
 	}
@@ -660,72 +666,8 @@ func runTokenRevokeAll(cliConfigPath string) error {
 	return nil
 }
 
-// cliConfig holds the configuration needed for CLI commands.
-type cliConfig struct {
-	Backend     domain.SecretsBackend
-	DataDir     string
-	TokenSecret []byte
-}
-
-// loadAuthConfig loads the configuration needed for auth CLI commands.
-func loadAuthConfig(cliConfigPath string) (*cliConfig, error) {
-	v := viper.New()
-
-	// Set defaults
-	v.SetDefault("server.data_dir", app.DefaultDataDir())
-	v.SetDefault("auth.secrets_backend", "unsafe")
-
-	app.ConfigureViper(v, cliConfigPath)
-
-	if err := v.ReadInConfig(); err != nil {
-		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
-			return nil, fmt.Errorf("failed to read config file: %w", err)
-		}
-		// Config file not found is OK for CLI commands
-	}
-
-	cfg := &cliConfig{
-		DataDir: v.GetString("server.data_dir"),
-	}
-
-	// Determine backend
-	switch v.GetString("auth.secrets_backend") {
-	case "pass":
-		cfg.Backend = domain.SecretsBackendPass
-	case "sops":
-		cfg.Backend = domain.SecretsBackendSops
-	default:
-		cfg.Backend = domain.SecretsBackendUnsafe
-	}
-
-	// Load token secret from secrets backend
-	tokenSecretPath := v.GetString("auth.token_secret")
-	if tokenSecretPath != "" {
-		// Load actual secret from the configured backend
-		ctx := context.Background()
-		log := zerowrap.New(zerowrap.Config{Level: "warn"})
-
-		switch cfg.Backend {
-		case domain.SecretsBackendPass:
-			provider := secrets.NewPassProvider(log)
-			secret, err := provider.GetSecret(ctx, tokenSecretPath)
-			if err != nil {
-				return nil, fmt.Errorf("failed to load token secret from pass: %w", err)
-			}
-			cfg.TokenSecret = []byte(secret)
-		default:
-			// For unsafe backend, use the path as the secret (backwards compatible)
-			cfg.TokenSecret = []byte(tokenSecretPath)
-		}
-	} else {
-		return nil, fmt.Errorf("token_secret is required for JWT token generation; set --token-secret flag or configure auth.token_secret")
-	}
-
-	return cfg, nil
-}
-
 // createAuthServiceForCLI creates an auth service for CLI commands.
-func createAuthServiceForCLI(cfg *cliConfig, log zerowrap.Logger) (*auth.Service, error) {
+func createAuthServiceForCLI(cfg app.AuthSettings, log zerowrap.Logger) (*auth.Service, error) {
 	// Create token store
 	store, err := tokenstore.NewStore(cfg.Backend, cfg.DataDir, log)
 	if err != nil {

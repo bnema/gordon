@@ -8,6 +8,12 @@ New installations create an ML-DSA-65 internal CA. An existing ECDSA P-256 root 
 
 Gordon v3.10.0 and earlier cannot read an ML-DSA CA. Follow [Downgrade Gordon](./cli/ca.md#downgrade-gordon) before going back to one of them.
 
+## Config file and data directory resolution
+
+- Gordon no longer searches the current directory for `gordon.toml`. Pass `--config <path>` if your service relied on its working directory.
+- `server.data_dir` must be absolute or start with `~/`, which now expands to the home directory. Earlier versions created a directory literally named `~` in the working directory. If Gordon finds one at startup, it stops and prints its path: stop the old process, move the data to the expected directory, then start Gordon again.
+- `gordon auth token` commands apply the same `GORDON_*` variables and token secret source as the server. With the `unsafe` backend, `auth.token_secret` is a file name under `{data_dir}/secrets/`, never the secret itself.
+
 ## v3.0.0: Declarative Apps (breaking)
 
 Gordon v3 replaces route-container management with declarative apps. One standalone TOML file defines one app; `gordon apps apply` persists desired state and `gordon apps deploy` activates it. Push transfers OCI content only and never deploys.

@@ -34,7 +34,8 @@ Gordon looks for configuration in this order:
 1. Path specified with `--config`
 2. `/etc/gordon/gordon.toml`
 3. `~/.config/gordon/gordon.toml`
-4. `./gordon.toml`
+
+The current directory is not searched. Pass `--config ./gordon.toml` to use a file there. If a file in one of these locations exists but cannot be read, Gordon fails instead of using the next one.
 
 ### First Run
 

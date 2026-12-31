@@ -222,7 +222,7 @@ func newVersionCmd() *cobra.Command {
 }
 
 // cliConfigPath for local operations. If empty, config is auto-discovered
-// from standard locations (/etc/gordon/gordon.toml, ~/.config/gordon/gordon.toml, ./gordon.toml).
+// from standard locations (/etc/gordon/gordon.toml, ~/.config/gordon/gordon.toml).
 var cliConfigPath string
 
 // newLogsCmd creates the logs command.

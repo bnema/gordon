@@ -24,6 +24,8 @@ func newCACmd() *cobra.Command {
 		Short: "Manage Gordon's internal Certificate Authority",
 	}
 
+	cmd.PersistentFlags().StringVarP(&cliConfigPath, "config", "c", cliConfigPath, "Path to the local server config file")
+
 	cmd.AddCommand(newCAExportCmd())
 	cmd.AddCommand(newCAInstallCmd())
 	cmd.AddCommand(newCAInfoCmd())
@@ -108,7 +110,7 @@ func newCAInstallCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runCAInstall(cmd.OutOrStdout(), dataDir, uninstall, jsonOut)
+			return runCAInstall(cmd.OutOrStdout(), cmd.ErrOrStderr(), dataDir, uninstall, jsonOut)
 		},
 	}
 
@@ -371,7 +373,7 @@ func resolveCADataDir(remoteHint bool) (string, error) {
 }
 
 func errLocalInternalTLSDisabled(configFile string, remoteHint bool) error {
-	source := "no local server config file was found (searched /etc/gordon, ~/.config/gordon and the current directory)"
+	source := "no local server config file was found (searched /etc/gordon and ~/.config/gordon; use --config for another location)"
 	if configFile != "" {
 		source = fmt.Sprintf("local server config %s was read", configFile)
 	}
@@ -414,10 +416,15 @@ func runCAExport(out io.Writer, details *caDetails, outPath string) error {
 	return err
 }
 
-func runCAInstall(out io.Writer, dataDir string, uninstall, jsonOut bool) error {
+func runCAInstall(out, errOut io.Writer, dataDir string, uninstall, jsonOut bool) error {
 	root, err := pkiadapter.ReadRoot(dataDir)
 	if err != nil {
 		return fmt.Errorf("failed to read CA from %s: %w", dataDir, err)
+	}
+	// Shown before the change: this certificate becomes trusted host-wide.
+	if err := cliWritef(errOut, "Root CA: %q\nData directory: %s\nFingerprint: SHA256:%s\n",
+		root.Certificate.Subject.CommonName, dataDir, pkiadapter.CertFingerprint(root.Certificate)); err != nil {
+		return err
 	}
 
 	if uninstall {

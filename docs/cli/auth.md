@@ -224,6 +224,8 @@ gordon auth token revoke a1b2c3d4-e5f6-7890-abcd-ef1234567890
 Token a1b2c3d4-e5f6-7890-abcd-ef1234567890 has been revoked.
 ```
 
+If the token store holds no token with that ID, the command fails and names the store it used, so a mistyped ID or a wrong config is not mistaken for a revocation.
+
 ---
 
 ## gordon auth internal

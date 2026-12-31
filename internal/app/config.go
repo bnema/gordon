@@ -509,7 +509,12 @@ func loadConfig(v *viper.Viper, configPath string) error {
 
 	EnableEnvOverrides(v)
 
-	return nil
+	configured := v.GetString("server.data_dir")
+	dataDir, err := ApplyDataDir(v)
+	if err != nil {
+		return err
+	}
+	return checkUnexpandedDataDir(configured, dataDir)
 }
 
 // validateHTTPTimeouts rejects malformed, zero, or negative HTTP timeouts at

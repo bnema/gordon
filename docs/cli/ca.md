@@ -21,7 +21,7 @@ All subcommands require Gordon to have TLS-capable HTTPS fallback configured on 
 
 The fetched certificate is checked locally: it must be a single self-signed CA certificate, and the displayed common name, key algorithm, and fingerprint are computed from it. If the server reports a different fingerprint, the command fails. These checks prove the certificate is well formed, not where it came from: over an `insecure_tls` or `http://` remote the response can be replaced in transit. `export` prints the fingerprint on stderr; compare it with `gordon ca info` on the Gordon host before trusting the certificate.
 
-With no remote targeted, `export` and `info` read the local server config (`gordon.toml` in `/etc/gordon`, `~/.config/gordon`, or the current directory) and its data directory. `GORDON_*` environment variables override the config file, as they do for the server. If a variable such as `GORDON_SERVER_DATA_DIR` is set only in Gordon's service or container, set it for the `gordon ca` command too. If that config has no TLS-capable entrypoint, the error names the config file that was read.
+With no remote targeted, `export` and `info` read the local server config (`gordon.toml` in `/etc/gordon` or `~/.config/gordon`, or the file given with `--config`) and its data directory. `GORDON_*` environment variables override the config file, as they do for the server. If a variable such as `GORDON_SERVER_DATA_DIR` is set only in Gordon's service or container, set it for the `gordon ca` command too. If that config has no TLS-capable entrypoint, the error names the config file that was read.
 
 `install` and `rotate` are local-only and work on the Gordon host. They fail when a remote is targeted.
 
@@ -85,6 +85,8 @@ Install or uninstall the root CA certificate in the system, Firefox, and Java tr
 sudo env HOME="$HOME" "$(command -v gordon)" ca install
 sudo env HOME="$HOME" "$(command -v gordon)" ca install --uninstall
 ```
+
+The command prints the common name, data directory, and SHA-256 fingerprint of the certificate on stderr. Compare the fingerprint with `gordon ca info`.
 
 Run it from the account that runs Gordon. `HOME` lets the command find that account's `gordon.toml` and data directory, and `command -v` gives `sudo` the full path of the binary.
 

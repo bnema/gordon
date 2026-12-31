@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"bnema.dev/zerowrap"
+	"github.com/spf13/viper"
 	"golang.org/x/sys/unix"
 
 	"github.com/bnema/gordon/internal/adapters/out/secrets"
@@ -54,6 +55,37 @@ func createAuthService(ctx context.Context, cfg Config, log zerowrap.Logger) (ou
 		Msg("registry authentication enabled")
 
 	return store, authSvc, nil
+}
+
+// AuthSettings are the settings the CLI needs to act on the same token store,
+// with the same signing secret, as the server.
+type AuthSettings struct {
+	Backend     domain.SecretsBackend
+	DataDir     string
+	TokenSecret []byte
+}
+
+// LoadAuthSettings resolves the auth settings exactly as the server does:
+// same config file, GORDON_* overrides, data directory and secret source.
+func LoadAuthSettings(ctx context.Context, configPath string, log zerowrap.Logger) (AuthSettings, error) {
+	v := viper.New()
+	if err := loadConfig(v, configPath); err != nil {
+		return AuthSettings{}, fmt.Errorf("failed to load config: %w", err)
+	}
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		return AuthSettings{}, fmt.Errorf("failed to unmarshal config: %w", err)
+	}
+	backend, err := resolveSecretsBackend(cfg.Auth.SecretsBackend)
+	if err != nil {
+		return AuthSettings{}, err
+	}
+	dataDir := resolveDataDir(cfg.Server.DataDir)
+	secret, err := loadTokenSecret(ctx, cfg, backend, dataDir, log)
+	if err != nil {
+		return AuthSettings{}, err
+	}
+	return AuthSettings{Backend: backend, DataDir: dataDir, TokenSecret: secret}, nil
 }
 
 // resolveAuthType determines the auth type from config.
