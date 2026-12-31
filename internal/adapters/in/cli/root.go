@@ -279,7 +279,7 @@ func runProcessLogs(ctx context.Context, cp ControlPlane, follow bool, lines int
 			return fmt.Errorf("failed to stream process logs: %w", err)
 		}
 		for line := range ch {
-			if err := cliWriteLine(out, line); err != nil {
+			if err := cliWriteLine(out, sanitizeTerminalLine(line)); err != nil {
 				return err
 			}
 		}
@@ -291,7 +291,7 @@ func runProcessLogs(ctx context.Context, cp ControlPlane, follow bool, lines int
 		return fmt.Errorf("failed to get process logs: %w", err)
 	}
 	for _, line := range logLines {
-		if err := cliWriteLine(out, line); err != nil {
+		if err := cliWriteLine(out, sanitizeTerminalLine(line)); err != nil {
 			return err
 		}
 	}

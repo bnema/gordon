@@ -96,7 +96,7 @@ pulls. See [CI Deployment](../deployment/generic-ci.md).
 
 In stored-token mode, `gordon images push` authenticates in two ways:
 
-- **Admin API** (tag listing for inference): uses `--token` or `$GORDON_TOKEN` as Bearer token
+- **Admin API** (tag listing for inference): exchanges `--token-file` or `$GORDON_TOKEN` for a short-lived token. When several remotes are saved, select one with `--remote`: Gordon does not send this token to every saved remote
 - **Registry push**: automatically exchanges the token for a short-lived registry access token via `/auth/token` -- no `docker login` required
 
 Stored-token pipelines use a single secret (`GORDON_TOKEN`). The token

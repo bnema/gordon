@@ -184,7 +184,7 @@ Examples:
 			}
 			if tokenEnv != "" {
 				// Store token_env reference instead of actual token
-				if err := addRemoteWithEnv(name, url, tokenEnv, insecureTLS); err != nil {
+				if err := remote.AddRemoteWithTokenEnv(name, url, tokenEnv, insecureTLS); err != nil {
 					return fmt.Errorf("failed to add remote: %w", err)
 				}
 			} else {
@@ -212,22 +212,6 @@ Examples:
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output as JSON")
 
 	return cmd
-}
-
-// addRemoteWithEnv adds a remote with a token environment variable reference.
-func addRemoteWithEnv(name, url, tokenEnv string, insecureTLS bool) error {
-	config, err := remote.LoadRemotes("")
-	if err != nil {
-		return err
-	}
-
-	config.Remotes[name] = remote.RemoteEntry{
-		URL:         url,
-		TokenEnv:    tokenEnv,
-		InsecureTLS: insecureTLS,
-	}
-
-	return remote.SaveRemotes("", config)
 }
 
 // newRemotesRemoveCmd creates the remotes remove command.

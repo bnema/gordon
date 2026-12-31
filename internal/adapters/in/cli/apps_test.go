@@ -565,6 +565,28 @@ func TestRunAppLogs_TextJSONFollow(t *testing.T) {
 	assert.Equal(t, "s1\n", out.String())
 }
 
+// Workload output is untrusted: it must not move the cursor, rewrite earlier
+// lines or change the terminal title.
+func TestRunAppLogs_RemovesTerminalControlSequences(t *testing.T) {
+	hostile := []string{
+		"  indented\tkept",
+		"\x1b[1A\x1b[2K\x1b[1Gforged",
+		"\x1b]2;title\x07after osc",
+		"\x1b]8;;https://evil.example\x1b\\link",
+		"c1\u009b2J dcs\x1bPq\x1b\\ \x1bcreset",
+		"bidi\u202ereversed \x1b]2;unterminated",
+	}
+	want := "  indented\tkept\nforged\nafter osc\nlink\nc12J dcs reset\nbidireversed ]2;unterminated\n"
+	show := &dto.AppShowResponse{App: "blog", Active: dto.AppActiveDTO{Services: map[string]dto.AppActiveServiceDTO{"web": {Container: "ctr-web"}}}}
+	for _, follow := range []bool{false, true} {
+		plane := appPlane(t)
+		plane.EXPECT().ShowApp(mock.Anything, "blog").Return(show, nil).Once()
+		var out bytes.Buffer
+		require.NoError(t, runAppLogs(context.Background(), plane, &fakeAppLogReader{lines: hostile, stream: hostile}, "blog", "web", follow, 50, &out, false))
+		assert.Equal(t, want, out.String(), "follow=%v", follow)
+	}
+}
+
 func TestRunAppsSecretsList_RendersMetadataAndWrapsErrors(t *testing.T) {
 	plane := appPlane(t)
 	plane.EXPECT().ListAppSecrets(mock.Anything, "blog", "web").Return([]dto.AppSecretMetadataDTO{

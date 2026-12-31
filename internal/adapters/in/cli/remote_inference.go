@@ -59,6 +59,12 @@ func inferSavedRemote(ctx context.Context, targetKind, target string, probe remo
 		return nil, nil
 	}
 
+	// A token given for this invocation belongs to one server. Probing would
+	// hand it to every candidate, and a candidate can claim any repository.
+	if len(remotes) > 1 && invocationToken() != "" {
+		return nil, fmt.Errorf("--token or GORDON_TOKEN is set but %d saved remotes could receive it; select one with --remote", len(remotes))
+	}
+
 	names := sortedRemoteNames(remotes)
 	matches := make([]*remote.ResolvedRemote, 0, len(names))
 	probeFailures := make([]string, 0)
@@ -139,11 +145,16 @@ func resolveExplicitTargetName() (string, bool) {
 	return "", false
 }
 
-func resolveTokenForTarget(name string, entry remote.RemoteEntry) string {
+// invocationToken returns the token given for this invocation, if any.
+func invocationToken() string {
 	if token := strings.TrimSpace(tokenFlag); token != "" {
 		return token
 	}
-	if token := strings.TrimSpace(os.Getenv("GORDON_TOKEN")); token != "" {
+	return strings.TrimSpace(os.Getenv("GORDON_TOKEN"))
+}
+
+func resolveTokenForTarget(name string, entry remote.RemoteEntry) string {
+	if token := invocationToken(); token != "" {
 		return token
 	}
 	if name != "" {

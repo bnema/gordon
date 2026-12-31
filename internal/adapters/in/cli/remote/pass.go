@@ -95,18 +95,20 @@ func passWriteToken(name, token string) error {
 	return nil
 }
 
+// passDeleteToken removes the stored token of a remote. A missing entry is
+// not an error.
 func passDeleteToken(name string) error {
-	if err := validateRemoteName(name); err != nil {
-		return err
-	}
-	if !passAvailable() {
-		return nil // nothing to delete
+	if validateRemoteName(name) != nil || !passAvailable() {
+		return nil // such a token can never have been stored
 	}
 
 	cmd := exec.Command("pass", "rm", "-f", passTokenPath(name)) //nolint:gosec // pass binary name is constant; remote names are validated
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if strings.Contains(stderr.String(), "is not in the password store") {
+			return nil
+		}
 		return fmt.Errorf("pass rm failed: %w: %s", err, stderr.String())
 	}
 	return nil

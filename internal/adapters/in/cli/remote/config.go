@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -144,11 +145,28 @@ func SaveRemotes(path string, config *ClientConfig) error {
 		return fmt.Errorf("failed to marshal remotes: %w", err)
 	}
 
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	if err := writePrivateFile(path, data); err != nil {
 		return fmt.Errorf("failed to write remotes: %w", err)
 	}
 
 	return nil
+}
+
+// writePrivateFile writes data to path with mode 0600, tightening the mode of
+// an existing file before any secret reaches it.
+func writePrivateFile(path string, data []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	err = file.Chmod(0600)
+	if err == nil {
+		err = file.Truncate(0)
+	}
+	if err == nil {
+		_, err = file.Write(data)
+	}
+	return errors.Join(err, file.Close())
 }
 
 func resolveRemoteEntryToken(remote *RemoteEntry) string {
@@ -303,27 +321,40 @@ func resolveTarget(value string, remotes *ClientConfig) (name, url string, found
 
 // AddRemote adds a new remote to the remotes configuration.
 func AddRemote(name, url, token string, insecureTLS bool) error {
+	return saveRemoteEntry(name, RemoteEntry{URL: url, Token: token, InsecureTLS: insecureTLS})
+}
+
+// AddRemoteWithTokenEnv adds a remote whose token is read from tokenEnv.
+func AddRemoteWithTokenEnv(name, url, tokenEnv string, insecureTLS bool) error {
+	return saveRemoteEntry(name, RemoteEntry{URL: url, TokenEnv: tokenEnv, InsecureTLS: insecureTLS})
+}
+
+// saveRemoteEntry stores a remote. Tokens in pass are keyed by remote name, so
+// a new name or a new URL drops the stored one: it belongs to another server.
+func saveRemoteEntry(name string, entry RemoteEntry) error {
 	config, err := LoadRemotes("")
 	if err != nil {
 		return err
 	}
-
-	config.Remotes[name] = RemoteEntry{
-		URL:         url,
-		Token:       token,
-		InsecureTLS: insecureTLS,
+	if previous, ok := config.Remotes[name]; !ok || previous.URL != entry.URL {
+		if err := passDeleteToken(name); err != nil {
+			return fmt.Errorf("remove the token stored for a previous remote %q: %w", name, err)
+		}
 	}
-
+	config.Remotes[name] = entry
 	return SaveRemotes("", config)
 }
 
-// RemoveRemote removes a remote from the remotes configuration.
+// RemoveRemote removes a remote and its stored token.
 func RemoveRemote(name string) error {
 	config, err := LoadRemotes("")
 	if err != nil {
 		return err
 	}
 
+	if err := passDeleteToken(name); err != nil {
+		return fmt.Errorf("remove the stored token: %w", err)
+	}
 	delete(config.Remotes, name)
 
 	// Clear active if it was the removed remote
@@ -354,8 +385,9 @@ func SetActiveRemote(name string) error {
 // ClearRemoteToken removes the token and token_env fields for a named remote
 // from the remotes TOML config, and deletes the pass store entry if present.
 func ClearRemoteToken(name string) error {
-	// Delete from pass (best-effort, no error if pass unavailable)
-	_ = passDeleteToken(name)
+	if err := passDeleteToken(name); err != nil {
+		return fmt.Errorf("remove the stored token: %w", err)
+	}
 
 	// Clear TOML fields
 	config, err := LoadRemotes("")

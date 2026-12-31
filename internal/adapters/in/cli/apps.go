@@ -14,6 +14,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -1107,7 +1108,7 @@ func renderDeploySteps(out io.Writer, steps []dto.AppStepDTO) error {
 
 func sanitizeTerminalText(value string) string {
 	return strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' || r >= ' ' && r != '\x7f' {
+		if r == '\n' || r == '\t' || !unicode.IsControl(r) {
 			return r
 		}
 		return '�'
@@ -1294,7 +1295,7 @@ func runAppLogs(ctx context.Context, plane ControlPlane, reader appLogReader, ap
 			return err
 		}
 		for line := range stream {
-			if err := cliWriteLine(out, line); err != nil {
+			if err := cliWriteLine(out, sanitizeTerminalLine(line)); err != nil {
 				return err
 			}
 		}
@@ -1308,7 +1309,7 @@ func runAppLogs(ctx context.Context, plane ControlPlane, reader appLogReader, ap
 		return writeJSON(out, map[string]any{"app": app, "service": service, "lines": lines})
 	}
 	for _, line := range lines {
-		if err := cliWriteLine(out, line); err != nil {
+		if err := cliWriteLine(out, sanitizeTerminalLine(line)); err != nil {
 			return err
 		}
 	}
