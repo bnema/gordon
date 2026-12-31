@@ -33,6 +33,8 @@ type bootRecovery struct {
 	prepareSlot chan struct{}
 	failed      bool
 	prepared    atomic.Bool
+	// recovered is set once the boot recovery of the apps started.
+	recovered atomic.Bool
 }
 
 // PrepareBoot recovers the state and replaces every recorded loopback bind
@@ -103,6 +105,9 @@ func (s *Service) replaceRecordedBinds(ctx context.Context) error {
 // after bootAppWait it continues in the background under its app lock, which
 // also keeps the periodic pass away from it. Failures known by then are
 // aggregated, and every unverified bind is withdrawn from ACTIVE.
+//
+// When it cannot run at startup, the first periodic pass that can runs the
+// same recovery instead.
 func (s *Service) ReconcileBoot(ctx context.Context) error {
 	ctx = lifecycleCtx(ctx, "ReconcileBoot", "boot")
 	if err := s.PrepareBoot(ctx); err != nil {
@@ -112,12 +117,23 @@ func (s *Service) ReconcileBoot(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("deployment: list apps: %w", err)
 	}
+	return s.recoverBootApps(ctx, apps)
+}
+
+// recoverBootApps starts the boot recovery of each app in turn. Recoveries
+// still running when it returns stop with ctx or StopBoot.
+func (s *Service) recoverBootApps(ctx context.Context, apps []string) error {
+	s.boot.recovered.Store(true)
 	bootCtx, cancel := context.WithCancel(ctx)
 	s.boot.mu.Lock()
 	s.boot.cancel = cancel
 	s.boot.mu.Unlock()
 	var failures []error
 	for _, app := range apps {
+		if bootCtx.Err() != nil {
+			failures = append(failures, bootCtx.Err())
+			break
+		}
 		if err := s.startBootApp(bootCtx, app); err != nil {
 			failures = append(failures, err)
 		}
@@ -159,6 +175,9 @@ func (s *Service) startBootApp(ctx context.Context, app string) error {
 	select {
 	case err := <-result:
 		return err
+	case <-ctx.Done():
+		// StopBoot joins the recovery; the caller must not wait for it.
+		return ctx.Err()
 	case <-timer.C:
 	}
 	s.log.Warn().Str("app", app).Dur("waited", bootAppWait).

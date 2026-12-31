@@ -327,8 +327,9 @@ func (s *Service) recordVerifiedExecution(app, service string, result ServiceRes
 // container whose ID is absent from ACTIVE. Every app is attempted;
 // failures are aggregated so one failing app cannot hide the others.
 //
-// While the boot preparation has not succeeded, the pass retries it first and
-// does nothing else if it fails again.
+// A boot that could not finish at startup is finished first: the preparation
+// is retried, and the pass does nothing else if it fails again, then the boot
+// recovery runs once.
 func (s *Service) ReconcileRunning(ctx context.Context) error {
 	ctx = zerowrap.CtxWithFields(ctx, map[string]any{
 		zerowrap.FieldLayer:   "usecase",
@@ -337,7 +338,7 @@ func (s *Service) ReconcileRunning(ctx context.Context) error {
 	if s.deps.State == nil {
 		return nil
 	}
-	if err := s.retryBootPreparation(ctx); err != nil {
+	if err := s.finishBoot(ctx); err != nil {
 		return err
 	}
 	apps, err := s.deps.State.ListApps(ctx)
@@ -358,22 +359,38 @@ func (s *Service) ReconcileRunning(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-// retryBootPreparation prepares a daemon whose boot preparation failed, and
-// publishes the apps on the first success. A failed publication only warns:
-// the pass that follows publishes each service it verifies.
-func (s *Service) retryBootPreparation(ctx context.Context) error {
-	if s.Prepared() {
+// finishBoot does what startup could not: it prepares, publishes the apps
+// that are already verified, runs the boot recovery and publishes again. A
+// failed recovery or publication only warns: the pass that follows deals with
+// each service.
+func (s *Service) finishBoot(ctx context.Context) error {
+	if !s.deps.GateOnBootPreparation || s.boot.recovered.Load() {
 		return nil
 	}
-	if err := s.PrepareBoot(ctx); err != nil {
-		return err
-	}
-	if s.deps.Traffic != nil {
-		if err := s.deps.Traffic.RebuildTraffic(ctx); err != nil {
-			s.log.Warn().Err(err).Msg("deployment: failed to publish apps after boot preparation")
+	if !s.Prepared() {
+		if err := s.PrepareBoot(ctx); err != nil {
+			return err
 		}
+		s.publishAfterBoot(ctx)
 	}
-	return nil
+	apps, err := s.deps.State.ListApps(ctx)
+	if err != nil {
+		return fmt.Errorf("deployment: list apps for boot recovery: %w", err)
+	}
+	if err := s.recoverBootApps(ctx, apps); err != nil {
+		s.log.Warn().Err(err).Msg("deployment: failed to recover apps after boot preparation")
+	}
+	s.publishAfterBoot(ctx)
+	return ctx.Err()
+}
+
+func (s *Service) publishAfterBoot(ctx context.Context) {
+	if s.deps.Traffic == nil {
+		return
+	}
+	if err := s.deps.Traffic.RebuildTraffic(ctx); err != nil {
+		s.log.Warn().Err(err).Msg("deployment: failed to publish apps after boot preparation")
+	}
 }
 
 // reconcileAppRunning recovers one app. A busy app (an in-flight user
