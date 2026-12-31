@@ -51,7 +51,7 @@ On `[[network.shared]]` networks, services no longer answer to their bare servic
 
 ## Stricter app checks
 
-- A volume or bind path inside the container cannot contain `:`, `,` or control characters. This also applies to stored apps when Gordon creates a new container. **Fix such a volume path before you redeploy:** the deploy can fail after the old container is already stopped.
+- A volume or bind path inside the container cannot contain `:`, `,` or control characters. This also applies to stored apps: the deploy is refused and the running container stays. Change the path in the manifest and apply again.
 - An app TCP interface needs an entrypoint with `protocol = "tcp"`. `smart_tcp` and `tls_mux` entrypoints are refused. An active app that uses one gets no route at all.
 - A host or port that another app's running service still uses is refused, even if that app's newest manifest no longer declares it. Deploy that app first.
 - See also [CPU quotas](#container-security-profile-and-limits), [shared network names](#names-on-shared-networks) and [installation hosts and entrypoints](#entrypoints-and-connection-limits).
@@ -119,7 +119,7 @@ A failed backup job now has a short, fixed `error`. The command output is in a n
 
 ## Logs and smaller changes
 
-- The access log now records requests from localhost. `exclude_health_checks` skips only Gordon's own health prober.
+- The access log now records requests from localhost. `exclude_health_checks` skips only requests made on the host itself with a `Gordon-HealthCheck/` User-Agent, never a request that carries a forwarding header or comes from a trusted proxy.
 - A request that is aborted before any response is logged with status `499`.
 - Long values in logs are cut. An `X-Request-ID` longer than 128 characters, or with spaces or non-ASCII characters, is replaced.
 - Log reads return at most 10000 lines, 8 MiB in total and 64 KiB per line.
@@ -374,7 +374,7 @@ Gordon v2.30.0 removes password-based authentication entirely. Only token-based 
 - `auth.type = "password"` is no longer accepted
 - `auth.password` and `auth.password_hash` config fields are removed
 - The `gordon auth password hash` CLI command is removed
-- The `gordon auth login` command now requires `--token` (no more interactive password prompt)
+- The `gordon auth login` command has no interactive password prompt any more. Pass a token with `--token-file <path>`; without it, the command verifies the stored token
 - The `/auth/password` endpoint now returns `410 Gone`
 - Long-lived tokens are no longer accepted on admin/registry endpoints — they must be exchanged for ephemeral tokens via `/auth/token`
 
@@ -399,9 +399,9 @@ Gordon v2.30.0 removes password-based authentication entirely. Only token-based 
 2. **Update remotes** to use the generated token:
 
    ```bash
-   gordon auth login --token <token>
+   gordon auth login --token-file <path>
    # or
-   gordon remotes set-token prod <token>
+   gordon remotes set-token prod --token-file <path>
    ```
 
 3. **Update your config** to remove password fields:

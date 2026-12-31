@@ -446,3 +446,28 @@ func TestDeploy_AppliesSharedNetworkNames(t *testing.T) {
 		})
 	}
 }
+
+// A volume path stored by an older version must be refused before the serving
+// container is stopped, not when its replacement is created.
+func TestDeploy_RefusesStoredUnsafeVolumePathBeforeStopping(t *testing.T) {
+	svc, runtime, _, ctx, _ := unchangedDeployService(t, unchangedSeed{
+		binds: map[int]int{8080: 18080},
+		mutateDesired: func(s *domain.AppService) {
+			s.Volumes = []domain.AppVolume{{Name: "data", Path: "/data:ro"}}
+		},
+	})
+	// Allowed so that a missing preflight shows up as a stopped container.
+	runtime.EXPECT().VolumeExists(mock.Anything, mock.Anything).Return(false, nil).Maybe()
+	runtime.EXPECT().ListNetworks(mock.Anything).Return([]*domain.NetworkInfo{}, nil).Maybe()
+	runtime.EXPECT().CreateNetwork(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	runtime.EXPECT().CreateVolume(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	runtime.EXPECT().StopContainer(mock.Anything, "c-old", mock.Anything).Return(nil).Maybe()
+	runtime.EXPECT().RemoveContainer(mock.Anything, "c-old", false).Return(nil).Maybe()
+
+	_, err := svc.Deploy(ctx, deployment.DeployInput{App: "blog", Op: "op-volume"})
+
+	require.ErrorIs(t, err, domain.ErrInvalidAppSpec)
+	assert.ErrorContains(t, err, `service "web" volume path "/data:ro"`)
+	assert.ErrorContains(t, err, "change it in the manifest and apply again")
+	runtime.AssertNotCalled(t, "StopContainer", mock.Anything, mock.Anything, mock.Anything)
+}
