@@ -92,7 +92,10 @@ type loadedConfigApplier interface {
 }
 
 type reloadCoordinator struct {
-	mu                 reloadMutex
+	mu reloadMutex
+	// held refuses reloads during the startup; heldPending records that one
+	// was asked for. Both are guarded by mu.
+	held, heldPending  bool
 	lastRun            time.Time
 	debounce           time.Duration
 	trailingTimer      *time.Timer
@@ -205,6 +208,27 @@ func (c *reloadCoordinator) SetRegistryLimits(limits interface {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.registryLimits = limits
+}
+
+// errReloadHeld is returned for a reload asked for during the startup. It runs
+// once the servers are ready.
+var errReloadHeld = errors.New("config reload deferred until startup completes")
+
+// hold makes the coordinator run no reload until release.
+func (c *reloadCoordinator) hold() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.held = true
+}
+
+// release lets reloads run again and reports whether one was asked for
+// meanwhile, which the caller then requests.
+func (c *reloadCoordinator) release() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pending := c.heldPending
+	c.held, c.heldPending = false, false
+	return pending
 }
 
 // Trigger requests a config reload from disk.
@@ -637,6 +661,10 @@ func (c *reloadCoordinator) requestReload(ctx context.Context) error {
 	defer c.mu.Unlock()
 	if err := c.checkReload(ctx); err != nil {
 		return err
+	}
+	if c.held {
+		c.heldPending = true
+		return errReloadHeld
 	}
 	return c.reloadDebouncedLocked(ctx)
 }
