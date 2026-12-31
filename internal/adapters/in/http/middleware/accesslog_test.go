@@ -303,7 +303,7 @@ func TestLoggersBoundClientFields(t *testing.T) {
 	require.Len(t, mock.entries, 1)
 	entry := mock.entries[0]
 	for _, field := range []string{entry.Host, entry.Path, entry.Query, entry.UserAgent, entry.Referer} {
-		assert.LessOrEqual(t, len(field), maxLoggedFieldBytes+len("[truncated]"))
+		assert.LessOrEqual(t, len(field), httphelper.MaxLoggedValueBytes+len("[truncated]"))
 	}
 	assert.Len(t, entry.RequestID, 32, "an oversized client ID is replaced")
 	assert.Equal(t, entry.RequestID, rec.Header().Get("X-Request-ID"))

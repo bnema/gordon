@@ -10,6 +10,7 @@ import (
 	"bnema.dev/zerowrap"
 
 	"github.com/bnema/gordon/internal/adapters/dto"
+	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	"github.com/bnema/gordon/internal/adapters/in/http/middleware"
 	"github.com/bnema/gordon/internal/boundaries/in"
 	"github.com/bnema/gordon/internal/boundaries/out"
@@ -46,8 +47,8 @@ func AuthMiddleware(
 			// Fail closed if auth is disabled or misconfigured.
 			if !authSvc.IsEnabled() {
 				log.Error().
-					Str("path", r.URL.Path).
-					Str("method", r.Method).
+					Str("path", httphelper.LogValue(r.URL.Path)).
+					Str("method", httphelper.LogMethod(r.Method)).
 					Str("remote_addr", r.RemoteAddr).
 					Msg("authentication disabled/misconfigured - denying admin API request")
 				sendUnauthorized(w, "authentication is required")
@@ -72,7 +73,7 @@ func AuthMiddleware(
 			// Validate token
 			claims, err := authSvc.ValidateToken(ctx, token)
 			if err != nil {
-				log.Warn().Err(err).Msg("invalid admin token")
+				log.Warn().Err(httphelper.LogError(err)).Msg("invalid admin token")
 				sendUnauthorized(w, "invalid token")
 				return
 			}
@@ -82,7 +83,7 @@ func AuthMiddleware(
 			if !claims.IsEphemeral {
 				log.Warn().
 					Str("subject", claims.Subject).
-					Str("path", r.URL.Path).
+					Str("path", httphelper.LogValue(r.URL.Path)).
 					Msg("long-lived token rejected on admin endpoint")
 				sendUnauthorized(w, domain.ErrLongLivedToken.Error())
 				return

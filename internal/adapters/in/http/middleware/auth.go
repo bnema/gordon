@@ -64,8 +64,8 @@ func RegistryAuthV2(authSvc in.AuthService, internalAuth InternalRegistryAuth, t
 				log.Debug().
 					Str(zerowrap.FieldLayer, "adapter").
 					Str(zerowrap.FieldAdapter, "http").
-					Str(zerowrap.FieldMethod, r.Method).
-					Str(zerowrap.FieldPath, r.URL.Path).
+					Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+					Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
 					Str(zerowrap.FieldClientIP, GetClientIP(r, trustedNets)).
 					Msg("localhost request with internal auth - skipping auth")
 				next.ServeHTTP(w, r)
@@ -77,8 +77,8 @@ func RegistryAuthV2(authSvc in.AuthService, internalAuth InternalRegistryAuth, t
 				log.Warn().
 					Str(zerowrap.FieldLayer, "adapter").
 					Str(zerowrap.FieldAdapter, "http").
-					Str(zerowrap.FieldMethod, r.Method).
-					Str(zerowrap.FieldPath, r.URL.Path).
+					Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+					Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
 					Str(zerowrap.FieldClientIP, GetClientIP(r, trustedNets)).
 					Msg("registry auth over insecure HTTP connection")
 			}
@@ -134,9 +134,9 @@ func authenticateToken(ctx context.Context, r *http.Request, authSvc in.AuthServ
 		claims, err := authSvc.ValidateToken(ctx, token)
 		if err != nil {
 			log.Debug().
-				Err(err).
-				Str(zerowrap.FieldMethod, r.Method).
-				Str(zerowrap.FieldPath, r.URL.Path).
+				Err(httphelper.LogError(err)).
+				Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+				Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
 				Msg("bearer token validation failed")
 			return nil, err
 		}
@@ -144,16 +144,16 @@ func authenticateToken(ctx context.Context, r *http.Request, authSvc in.AuthServ
 		if !claims.IsEphemeral {
 			log.Warn().
 				Str("subject", claims.Subject).
-				Str(zerowrap.FieldMethod, r.Method).
-				Str(zerowrap.FieldPath, r.URL.Path).
+				Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+				Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
 				Msg("long-lived token rejected on registry endpoint")
 			return nil, domain.ErrLongLivedToken
 		}
 
 		log.Debug().
 			Str("subject", claims.Subject).
-			Str(zerowrap.FieldMethod, r.Method).
-			Str(zerowrap.FieldPath, r.URL.Path).
+			Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+			Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
 			Msg("bearer token authentication successful")
 		return claims, nil
 	}
@@ -163,8 +163,8 @@ func authenticateToken(ctx context.Context, r *http.Request, authSvc in.AuthServ
 	username, password, ok := r.BasicAuth()
 	if !ok {
 		log.Debug().
-			Str(zerowrap.FieldMethod, r.Method).
-			Str(zerowrap.FieldPath, r.URL.Path).
+			Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+			Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
 			Msg("no auth credentials provided")
 		return nil, errors.New("no auth credentials provided")
 	}
@@ -173,10 +173,10 @@ func authenticateToken(ctx context.Context, r *http.Request, authSvc in.AuthServ
 	claims, err := authSvc.ValidateToken(ctx, password)
 	if err != nil {
 		log.Debug().
-			Err(err).
+			Err(httphelper.LogError(err)).
 			Str("provided_username", redactUsername(username)).
-			Str(zerowrap.FieldMethod, r.Method).
-			Str(zerowrap.FieldPath, r.URL.Path).
+			Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+			Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
 			Msg("token-as-password validation failed")
 		return nil, err
 	}
@@ -186,8 +186,8 @@ func authenticateToken(ctx context.Context, r *http.Request, authSvc in.AuthServ
 		log.Debug().
 			Str("provided_username", redactUsername(username)).
 			Str("token_subject", redactUsername(claims.Subject)).
-			Str(zerowrap.FieldMethod, r.Method).
-			Str(zerowrap.FieldPath, r.URL.Path).
+			Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+			Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
 			Msg("username does not match token subject")
 		return nil, errors.New("username does not match token subject")
 	}
@@ -195,16 +195,16 @@ func authenticateToken(ctx context.Context, r *http.Request, authSvc in.AuthServ
 	if !claims.IsEphemeral {
 		log.Warn().
 			Str("subject", claims.Subject).
-			Str(zerowrap.FieldMethod, r.Method).
-			Str(zerowrap.FieldPath, r.URL.Path).
+			Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+			Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
 			Msg("long-lived token rejected on registry endpoint")
 		return nil, domain.ErrLongLivedToken
 	}
 
 	log.Debug().
 		Str("subject", claims.Subject).
-		Str(zerowrap.FieldMethod, r.Method).
-		Str(zerowrap.FieldPath, r.URL.Path).
+		Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+		Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
 		Msg("token-as-password authentication successful")
 	return claims, nil
 }
@@ -263,7 +263,7 @@ func checkScopeAccess(r *http.Request, claims *domain.TokenClaims, log zerowrap.
 
 	op, err := route.Parse(r.URL.Path)
 	if err != nil {
-		log.Debug().Err(err).Str("path", r.URL.Path).Msg("malformed registry path denied")
+		log.Debug().Err(httphelper.LogError(err)).Str("path", httphelper.LogValue(r.URL.Path)).Msg("malformed registry path denied")
 		return false
 	}
 	if !op.RequiresRepositoryAuth() {
@@ -273,17 +273,17 @@ func checkScopeAccess(r *http.Request, claims *domain.TokenClaims, log zerowrap.
 	// Delegate matching to domain layer
 	if domain.ScopesGrantRegistryAccess(claims.Scopes, op.Repository, action) {
 		log.Debug().
-			Str("repo", op.Repository).
+			Str("repo", httphelper.LogValue(op.Repository)).
 			Str("action", action).
-			Strs("scopes", claims.Scopes).
+			Strs("scopes", httphelper.LogValues(claims.Scopes)).
 			Msg("scope access granted")
 		return true
 	}
 
 	log.Debug().
-		Str("repo", op.Repository).
+		Str("repo", httphelper.LogValue(op.Repository)).
 		Str("action", action).
-		Strs("scopes", claims.Scopes).
+		Strs("scopes", httphelper.LogValues(claims.Scopes)).
 		Msg("no scope grants access")
 	return false
 }
@@ -298,8 +298,8 @@ func sendForbidden(w http.ResponseWriter, log zerowrap.Logger, trustedNets []*ne
 	log.Warn().
 		Str(zerowrap.FieldLayer, "adapter").
 		Str(zerowrap.FieldAdapter, "http").
-		Str(zerowrap.FieldMethod, r.Method).
-		Str(zerowrap.FieldPath, r.URL.Path).
+		Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+		Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
 		Str(zerowrap.FieldClientIP, GetClientIP(r, trustedNets)).
 		Msg("forbidden: insufficient scope for operation")
 }
@@ -339,8 +339,8 @@ func sendUnauthorized(w http.ResponseWriter, authType domain.AuthType, log zerow
 	log.Warn().
 		Str(zerowrap.FieldLayer, "adapter").
 		Str(zerowrap.FieldAdapter, "http").
-		Str(zerowrap.FieldMethod, r.Method).
-		Str(zerowrap.FieldPath, r.URL.Path).
+		Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+		Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
 		Str(zerowrap.FieldClientIP, GetClientIP(r, trustedNets)).
 		Msg("unauthorized registry access attempt")
 }

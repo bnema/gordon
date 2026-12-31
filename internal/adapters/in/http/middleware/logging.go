@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bnema/gordon/internal/adapters/dto"
+	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 )
 
 // ResponseWriter wraps http.ResponseWriter to capture status code and bytes written.
@@ -90,19 +90,7 @@ func (rw *ResponseWriter) Unwrap() http.ResponseWriter {
 	return rw.ResponseWriter
 }
 
-const (
-	maxRequestIDBytes   = 128
-	maxLoggedFieldBytes = 2 << 10
-)
-
-// truncateLogged bounds a client-controlled value: headers may hold up to
-// 1 MiB, and one request must not write that much to the logs.
-func truncateLogged(value string) string {
-	if len(value) <= maxLoggedFieldBytes {
-		return value
-	}
-	return strings.ToValidUTF8(value[:maxLoggedFieldBytes], "") + "[truncated]"
-}
+const maxRequestIDBytes = 128
 
 func validRequestID(id string) bool {
 	if id == "" || len(id) > maxRequestIDBytes {
@@ -185,12 +173,12 @@ func logRequest(log zerowrap.Logger, r *http.Request, rw *ResponseWriter, reques
 		Str(zerowrap.FieldLayer, "adapter").
 		Str(zerowrap.FieldAdapter, "http").
 		Str("request_id", requestID).
-		Str(zerowrap.FieldMethod, r.Method).
-		Str(zerowrap.FieldPath, truncateLogged(r.URL.Path)).
-		Str("query", truncateLogged(sanitizeLoggedQuery(r.URL.RawQuery))).
-		Str(zerowrap.FieldHost, truncateLogged(r.Host)).
-		Str("user_agent", truncateLogged(r.UserAgent())).
-		Str("referer", truncateLogged(sanitizeLoggedReferer(r.Referer()))).
+		Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+		Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
+		Str("query", httphelper.LogValue(sanitizeLoggedQuery(r.URL.RawQuery))).
+		Str(zerowrap.FieldHost, httphelper.LogValue(r.Host)).
+		Str("user_agent", httphelper.LogValue(r.UserAgent())).
+		Str("referer", httphelper.LogValue(sanitizeLoggedReferer(r.Referer()))).
 		Str(zerowrap.FieldClientIP, clientIP).
 		Int(zerowrap.FieldStatus, status).
 		Int("bytes", rw.BytesWritten()).
@@ -225,10 +213,10 @@ func PanicRecovery(log zerowrap.Logger) func(http.Handler) http.Handler {
 					log.Error().
 						Str(zerowrap.FieldLayer, "adapter").
 						Str(zerowrap.FieldAdapter, "http").
-						Interface("panic", err).
-						Str(zerowrap.FieldMethod, r.Method).
-						Str(zerowrap.FieldPath, truncateLogged(r.URL.Path)).
-						Str(zerowrap.FieldHost, truncateLogged(r.Host)).
+						Str("panic", httphelper.LogValue(fmt.Sprint(err))).
+						Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
+						Str(zerowrap.FieldPath, httphelper.LogValue(r.URL.Path)).
+						Str(zerowrap.FieldHost, httphelper.LogValue(r.Host)).
 						Msg("panic recovered")
 
 					w.Header().Set("Content-Type", "application/json")

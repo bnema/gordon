@@ -39,7 +39,7 @@ func cidrAllowlist(allowedNets []*net.IPNet, ipExtractor func(*http.Request) str
 			log.Warn().
 				Str(zerowrap.FieldLayer, "adapter").
 				Str(zerowrap.FieldAdapter, "http").
-				Str(zerowrap.FieldMethod, r.Method).
+				Str(zerowrap.FieldMethod, httphelper.LogMethod(r.Method)).
 				Str(zerowrap.FieldClientIP, clientIP).
 				Msgf("%s access denied by CIDR allowlist", logLabel)
 
@@ -130,7 +130,7 @@ func HTTPSRedirectWithEligibility(proxyNets []*net.IPNet, httpPort, tlsPort int,
 			}
 
 			log.Debug().
-				Str("target", target).
+				Str("target", httphelper.LogValue(target)).
 				Msg("redirecting HTTP client to HTTPS")
 
 			http.Redirect(w, r, target, http.StatusPermanentRedirect)
@@ -142,7 +142,7 @@ func HTTPSRedirectWithEligibility(proxyNets []*net.IPNet, httpPort, tlsPort int,
 // never forwards: the backend is not reached over plaintext.
 func handleTLSAlways(w http.ResponseWriter, r *http.Request, httpPort, tlsPort int, isHostAllowed func(string) bool, log zerowrap.Logger) {
 	if tlsPort == 0 {
-		log.Warn().Str("host", r.Host).Msg("plaintext refused: host requires TLS but no HTTPS endpoint is configured")
+		log.Warn().Str("host", httphelper.LogValue(r.Host)).Msg("plaintext refused: host requires TLS but no HTTPS endpoint is configured")
 		http.Error(w, "Misdirected Request", http.StatusMisdirectedRequest)
 		return
 	}

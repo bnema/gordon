@@ -139,13 +139,13 @@ func newProxyErrorHandler(log zerowrap.Logger, cfg proxyErrorHandlerConfig) func
 	return func(w http.ResponseWriter, _ *http.Request, proxyErr error) {
 		switch {
 		case isRequestBodyTooLargeError(proxyErr):
-			log.Warn().Err(proxyErr).Msg(cfg.requestTooLargeLog)
+			log.Warn().Err(gordonhttp.LogError(proxyErr)).Msg(cfg.requestTooLargeLog)
 			proxyError(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 		case isClientDisconnectError(proxyErr):
-			log.Debug().Err(proxyErr).Msg(cfg.clientDisconnectLog)
+			log.Debug().Err(gordonhttp.LogError(proxyErr)).Msg(cfg.clientDisconnectLog)
 			clientClosedRequest(w)
 		default:
-			log.Error().Err(proxyErr).Msg(cfg.upstreamErrorLog)
+			log.Error().Err(gordonhttp.LogError(proxyErr)).Msg(cfg.upstreamErrorLog)
 			proxyError(w, cfg.upstreamErrorBody, http.StatusServiceUnavailable)
 		}
 	}
