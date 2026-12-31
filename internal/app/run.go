@@ -93,6 +93,9 @@ func Run(ctx context.Context, configPath string) error {
 		return err
 	}
 	svc.workloadLogs = workloadLogExporter(telProvider)
+	// Runs after the ingress drain, so a slow certificate order cannot delay
+	// it, and on startup failures too.
+	defer joinReloadCoordinator(svc.reloadCoordinator, 10*time.Second, log)
 
 	// Register event handlers
 	cleanupHandlers, err := registerEventHandlers(ctx, svc)

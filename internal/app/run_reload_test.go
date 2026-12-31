@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"bnema.dev/zerowrap"
@@ -166,15 +167,6 @@ func (r *containerConfigApplyRecorder) Apply(ctx context.Context, cfg Config) er
 	r.calls++
 	r.ctx = ctx
 	r.cfg = cfg
-	return nil
-}
-
-type publicTLSReconcileRecorder struct {
-	calls int
-}
-
-func (r *publicTLSReconcileRecorder) Reconcile(context.Context) error {
-	r.calls++
 	return nil
 }
 
@@ -725,6 +717,10 @@ func TestReloadCoordinator_RetriesImmediatelyAfterFailedReload(t *testing.T) {
 }
 
 func TestReloadCoordinator_PublishErrorDoesNotAdvanceDebounceState(t *testing.T) {
+	synctest.Test(t, testPublishErrorDoesNotAdvanceDebounceState)
+}
+
+func testPublishErrorDoesNotAdvanceDebounceState(t *testing.T) {
 	ctx := context.Background()
 	v := viper.New()
 	v.Set("server.gordon_domain", "publish.example.com")
@@ -738,20 +734,22 @@ func TestReloadCoordinator_PublishErrorDoesNotAdvanceDebounceState(t *testing.T)
 	reloadSvc := &reloadRecorder{}
 	proxySvc := &proxyRecorder{}
 	events := &eventBusRecorder{err: publishErr}
-	publicTLS := &publicTLSReconcileRecorder{}
+	publicTLS := inmocks.NewMockPublicTLSService(t)
+	publicTLS.EXPECT().Reconcile(mock.Anything).Return(nil).Times(2)
 
 	coord := newReloadCoordinator(v, reloadSvc, proxySvc, nil, events, publicTLS, nil, zerowrap.Default())
 
 	err := coord.Trigger(ctx)
 	require.ErrorIs(t, err, publishErr)
+	synctest.Wait() // let the background reconcile finish
 
 	err = coord.Trigger(ctx)
 	require.ErrorIs(t, err, publishErr)
+	synctest.Wait()
 
 	require.Equal(t, 2, reloadSvc.Calls())
 	require.Equal(t, 2, proxySvc.Calls())
 	require.Equal(t, 2, events.Calls())
-	require.Equal(t, 2, publicTLS.calls)
 	require.Equal(t, domain.EventConfigReload, events.Type())
 }
 

@@ -58,6 +58,12 @@ type reloadCoordinator struct {
 	lifecycleMu     sync.Mutex
 	lifecycleCtx    context.Context
 	lifecycleCancel context.CancelFunc
+	// reconcileDone is non-nil while the background certificate
+	// reconciliation goroutine runs and is closed when it exits.
+	// reconcilePending asks that goroutine for one more run. Both are guarded
+	// by lifecycleMu.
+	reconcileDone    chan struct{}
+	reconcilePending bool
 
 	configSvc configReloader
 	v         *viper.Viper
@@ -210,7 +216,8 @@ func (c *reloadCoordinator) runTrailingReload(ctx context.Context, generation ui
 	}
 }
 
-// Stop cancels reload work without waiting for the reload serialization lock.
+// Stop cancels reload work without waiting for the reload serialization lock
+// or for background certificate reconciliation; Shutdown also joins the latter.
 func (c *reloadCoordinator) Stop() {
 	c.stopped.Store(true)
 	c.lifecycleMu.Lock()
@@ -218,6 +225,71 @@ func (c *reloadCoordinator) Stop() {
 	if c.lifecycleCancel != nil {
 		c.lifecycleCancel()
 	}
+}
+
+// Shutdown stops the coordinator and joins the background certificate
+// reconciliation. It returns ctx.Err() if that run does not unwind in time:
+// parts of an ACME order do not observe cancellation.
+func (c *reloadCoordinator) Shutdown(ctx context.Context) error {
+	c.Stop()
+	c.lifecycleMu.Lock()
+	done := c.reconcileDone
+	c.lifecycleMu.Unlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// requestReconcile reconciles public TLS certificates in the background on the
+// coordinator's lifecycle, so a reload never waits for certificate orders.
+// Requests made during a run are merged into one following run, which reads
+// the latest config.
+func (c *reloadCoordinator) requestReconcile(ctx context.Context) {
+	if c.publicTLS == nil {
+		return
+	}
+	runCtx := c.reloadContext(ctx)
+
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if c.stopped.Load() {
+		return
+	}
+	c.reconcilePending = true
+	if c.reconcileDone != nil {
+		return
+	}
+	c.reconcileDone = make(chan struct{})
+	go c.runReconciles(runCtx, c.reconcileDone)
+}
+
+func (c *reloadCoordinator) runReconciles(ctx context.Context, done chan struct{}) {
+	defer close(done)
+	for c.takeReconcile() {
+		// A transient ACME issue only warns; an error caused by shutdown is
+		// not worth one.
+		if err := c.publicTLS.Reconcile(ctx); err != nil && ctx.Err() == nil {
+			c.log.Warn().Err(err).Msg("failed to reconcile public TLS certificates after reload, continuing")
+		}
+	}
+}
+
+// takeReconcile claims the pending request, or retires the goroutine.
+func (c *reloadCoordinator) takeReconcile() bool {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if c.stopped.Load() || !c.reconcilePending {
+		c.reconcileDone = nil
+		return false
+	}
+	c.reconcilePending = false
+	return true
 }
 
 func (c *reloadCoordinator) reloadContext(ctx context.Context) context.Context {
@@ -292,25 +364,30 @@ func (c *reloadCoordinator) applyLoadedConfig(ctx context.Context, now time.Time
 		c.registryLimits.UpdateBlobLimits(reloadedProxy.maxBlobChunkSize, reloadedProxy.maxBlobSize)
 	}
 
-	// Reconcile public TLS before publishing reload events so certificate
-	// authorization reflects the loaded config even if event delivery fails.
-	// A transient ACME issue must not abort the rest of the reload.
-	if c.publicTLS != nil {
-		if err := c.publicTLS.Reconcile(ctx); err != nil {
-			c.log.Warn().Err(err).Msg("failed to reconcile public TLS certificates after reload, continuing")
-		}
-	}
-
-	if c.eventBus != nil {
-		if err := c.eventBus.Publish(domain.EventConfigReload, nil); err != nil {
-			c.log.Error().Err(err).Msg("failed to publish config reload event")
-			return fmt.Errorf("failed to publish config reload event: %w", err)
-		}
+	// The event clears the proxy's external route cache, so it must not wait
+	// for certificate work. Removed hosts already lost their certificate
+	// authorization when the runtime config was applied.
+	publishErr := c.publishConfigReload()
+	// Certificates are reconciled even if event delivery failed.
+	c.requestReconcile(ctx)
+	if publishErr != nil {
+		return publishErr
 	}
 
 	c.lastRun = now
 
 	c.log.Debug().Msg("config hot reload complete")
+	return nil
+}
+
+func (c *reloadCoordinator) publishConfigReload() error {
+	if c.eventBus == nil {
+		return nil
+	}
+	if err := c.eventBus.Publish(domain.EventConfigReload, nil); err != nil {
+		c.log.Error().Err(err).Msg("failed to publish config reload event")
+		return fmt.Errorf("failed to publish config reload event: %w", err)
+	}
 	return nil
 }
 

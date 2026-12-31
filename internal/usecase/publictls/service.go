@@ -39,8 +39,10 @@ const defaultObtainBatchSize = 1
 
 // Service manages public TLS certificates via ACME.
 type Service struct {
-	mu              sync.RWMutex
-	reconcileMu     sync.Mutex
+	mu sync.RWMutex
+	// reconcileSlot serializes Load and Reconcile. It is a one-slot channel
+	// so that waiting callers can give up when their context ends.
+	reconcileSlot   chan struct{}
 	cfg             Config
 	deps            ServiceDeps
 	log             zerowrap.Logger
@@ -69,6 +71,7 @@ func NewService(cfg Config, deps ServiceDeps) *Service {
 		deps.Log = zerowrap.Default()
 	}
 	return &Service{
+		reconcileSlot:   make(chan struct{}, 1),
 		cfg:             cfg,
 		deps:            deps,
 		log:             deps.Log,
@@ -87,8 +90,10 @@ func (s *Service) Load(ctx context.Context) error {
 		return nil
 	}
 
-	s.reconcileMu.Lock()
-	defer s.reconcileMu.Unlock()
+	if err := s.lockReconcile(ctx); err != nil {
+		return err
+	}
+	defer s.unlockReconcile()
 
 	stored, err := s.deps.Store.LoadAll(ctx)
 	if err != nil {
@@ -131,16 +136,30 @@ func (s *Service) Load(ctx context.Context) error {
 	return nil
 }
 
+// lockReconcile waits for the reconcile slot until ctx ends.
+func (s *Service) lockReconcile(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case s.reconcileSlot <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Service) unlockReconcile() { <-s.reconcileSlot }
+
 // SetAdditionalHosts atomically replaces non-route hosts that require public
 // certificate coverage and immediately revokes hosts that are no longer required.
 //
 // It does not wait for a running Reconcile, whose certificate orders can take
 // minutes: a config reload must not depend on them.
 func (s *Service) SetAdditionalHosts(_ context.Context, hosts []string) {
-	appHosts, external := s.currentRoutes()
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	appHosts, external := s.currentRoutes()
 	s.additionalHosts = append([]string(nil), hosts...)
 	s.requiredHosts = canonicalHostSet(routeHosts(appHosts, external, s.additionalHosts))
 	clearRouteErrorsLocked(s.routeErr, s.requiredHosts)
@@ -167,22 +186,15 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		return nil
 	}
 
-	s.reconcileMu.Lock()
-	defer s.reconcileMu.Unlock()
+	if err := s.lockReconcile(ctx); err != nil {
+		return err
+	}
+	defer s.unlockReconcile()
 
 	log.Debug().Msg("starting certificate reconciliation")
 
-	if s.deps.Store == nil {
-		log.Warn().Msg("certificate store is nil, cannot reconcile")
-		return fmt.Errorf("%w: certificate store is nil", domain.ErrCertificateStoreRequired)
-	}
-	if s.deps.Issuer == nil {
-		log.Warn().Msg("certificate issuer is nil, cannot reconcile")
-		return fmt.Errorf("%w: certificate issuer is nil", domain.ErrCertificateIssuerRequired)
-	}
-	if s.deps.Routes == nil {
-		log.Warn().Msg("route source is nil, cannot reconcile")
-		return fmt.Errorf("%w: route source is nil", domain.ErrRouteSourceRequired)
+	if err := s.checkReconcileDeps(log); err != nil {
+		return err
 	}
 
 	// Determine effective challenge mode.
@@ -198,13 +210,12 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	// Get route hosts early to build required hosts set before target derivation.
 	// This ensures GetCertificate returns ErrTLSRouteNotCovered even if
 	// DeriveCertificateTargets fails (e.g. broken DNS-01 zone resolver).
-	appHosts, external := s.currentRoutes()
-
 	// Set requiredHosts before DeriveCertificateTargets so GetCertificate
 	// returns ErrTLSRouteNotCovered if target derivation/issuer fails. The
-	// additional hosts are read in the same critical section, so hosts set
-	// later by a reload are never overwritten with older ones.
+	// routes and additional hosts are read in the same critical section, so
+	// hosts set later by a reload are never overwritten with older ones.
 	s.mu.Lock()
+	appHosts, external := s.currentRoutes()
 	additionalHosts := s.additionalHosts
 	required := canonicalHostSet(routeHosts(appHosts, external, additionalHosts))
 	s.requiredHosts = required
@@ -268,6 +279,22 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	s.reconcileMissingTargets(ctx, missing, required)
 
 	log.Debug().Int("missing_count", len(missing)).Int("pending_count", pendingCount).Msg("reconciled missing targets")
+	return nil
+}
+
+func (s *Service) checkReconcileDeps(log zerowrap.Logger) error {
+	if s.deps.Store == nil {
+		log.Warn().Msg("certificate store is nil, cannot reconcile")
+		return fmt.Errorf("%w: certificate store is nil", domain.ErrCertificateStoreRequired)
+	}
+	if s.deps.Issuer == nil {
+		log.Warn().Msg("certificate issuer is nil, cannot reconcile")
+		return fmt.Errorf("%w: certificate issuer is nil", domain.ErrCertificateIssuerRequired)
+	}
+	if s.deps.Routes == nil {
+		log.Warn().Msg("route source is nil, cannot reconcile")
+		return fmt.Errorf("%w: route source is nil", domain.ErrRouteSourceRequired)
+	}
 	return nil
 }
 

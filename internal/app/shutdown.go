@@ -112,6 +112,19 @@ func gracefulShutdown(registrySrvs []*http.Server, proxySrv, tlsSrv *http.Server
 	return nil
 }
 
+// joinReloadCoordinator waits, within a bound, for the certificate
+// reconciliation a reload left in the background.
+func joinReloadCoordinator(coordinator *reloadCoordinator, timeout time.Duration, log zerowrap.Logger) {
+	if coordinator == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := coordinator.Shutdown(ctx); err != nil {
+		log.Warn().Err(err).Msg("certificate reconciliation did not stop before the shutdown deadline")
+	}
+}
+
 // drainIngress keeps registry backends available until frontends and tracked
 // proxy requests drain. Both phases share one absolute connection deadline.
 func drainIngress(registry []*http.Server, proxySrv, tlsSrv *http.Server, proxySvc *proxy.Service, manager *trafficadapter.Manager, timeout time.Duration, log zerowrap.Logger) {
