@@ -454,3 +454,19 @@ func TestApply_ImageOnlyDiffWithAppEnv(t *testing.T) {
 	require.NotNil(t, dry)
 	assert.Equal(t, []string{"service/web/image"}, dry.Diff.Changed)
 }
+
+// Stored revisions with two blocks for one network still deploy, but apply and
+// image change, which share ValidateSpec, must not create new ones.
+func TestApply_RejectsDuplicateNetworkBlocks(t *testing.T) {
+	store := outmocks.NewMockAppState(t)
+	svc := apps.NewService(store, zerowrap.Default())
+	spec := testSpec("blog")
+	block := domain.AppSharedNetwork{Network: "backend", Services: []string{"web"}}
+	spec.Networks = []domain.AppSharedNetwork{block, block}
+
+	_, _, err := svc.Apply(context.Background(), spec, []byte("manifest"), apps.ApplyOptions{})
+
+	require.ErrorIs(t, err, domain.ErrInvalidAppSpec)
+	assert.ErrorContains(t, err, `shared network "backend" is declared more than once`)
+	require.ErrorIs(t, svc.ValidateSpec(spec), domain.ErrInvalidAppSpec)
+}

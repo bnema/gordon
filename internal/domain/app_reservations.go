@@ -87,20 +87,32 @@ func sortReservations(reservations []AppListenerReservation) {
 }
 
 // nameReservations claims the names published on each joined network, and the
-// app's short service names on it, enrolled or not.
+// app's short service names on it, enrolled or not. Memberships come from
+// AppServiceSharedNetworks, as for the containers: older stored revisions may
+// hold several blocks for one network.
 func nameReservations(spec AppSpec) []AppListenerReservation {
 	var reservations []AppListenerReservation
 	claim := func(proto, network, name, service string) {
 		reservations = append(reservations, nameReservation(proto, spec.Name, network, name, service))
 	}
+	members := map[string]struct{}{}
+	networks := map[string]struct{}{}
 	for _, membership := range spec.Networks {
+		networks[membership.Network] = struct{}{}
 		for _, service := range membership.Services {
+			members[service] = struct{}{}
+		}
+	}
+	for service := range members {
+		for _, membership := range AppServiceSharedNetworks(spec, service) {
 			for _, name := range SharedNetworkNames(spec.Name, service, membership) {
 				claim(reservationProtoDNS, membership.Network, name, service)
 			}
 		}
+	}
+	for network := range networks {
 		for _, svc := range spec.Services {
-			claim(reservationProtoDNSPrivate, membership.Network, svc.Name, svc.Name)
+			claim(reservationProtoDNSPrivate, network, svc.Name, svc.Name)
 		}
 	}
 	return reservations
