@@ -755,9 +755,11 @@ func gapErrorText(err error) string {
 // exactly the planned unreferenced blobs. It runs after the complete
 // plan has been validated, never before.
 func (s *Service) executeRegistry(ctx context.Context, plan *domain.PrunePlan, report *domain.ImagePruneReport, log zerowrap.Logger) error {
+	tagDeletionFailed := false
 	for _, ref := range plan.EligibleTags() {
 		if err := s.manifestStorage.DeleteManifest(ref.Repository, ref.Tag); err != nil {
 			log.Warn().Err(err).Str("tag", ref.String()).Msg("failed to delete manifest, skipping")
+			tagDeletionFailed = true
 			report.Plan.Failures = append(report.Plan.Failures, domain.PruneFailure{
 				Kind: domain.PruneResourceRegistryTag, Ref: ref.String(), Err: err.Error(),
 			})
@@ -769,7 +771,15 @@ func (s *Service) executeRegistry(ctx context.Context, plan *domain.PrunePlan, r
 		report.Registry.TagsRemoved++
 	}
 
-	for _, ref := range plan.EligibleBlobs() {
+	// The plan judged blobs without the tags it meant to delete. A surviving
+	// tag may still need them, so a later run has to plan them again.
+	blobs := plan.EligibleBlobs()
+	if tagDeletionFailed && len(blobs) > 0 {
+		report.Plan.Warnings = append(report.Plan.Warnings, "no blob was deleted: a tag deletion failed")
+		blobs = nil
+	}
+
+	for _, ref := range blobs {
 		size, err := s.blobStorage.DeleteBlob(ref.Digest)
 		if err != nil {
 			log.Warn().Err(err).Str("digest", ref.Digest).Msg("failed to delete blob, skipping")
