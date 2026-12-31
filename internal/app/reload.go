@@ -93,6 +93,9 @@ type loadedConfigApplier interface {
 
 type reloadCoordinator struct {
 	mu reloadMutex
+	// waiting collects the callers of TriggerAndWait that the next reload
+	// answers. Guarded by mu.
+	waiting *reloadOutcome
 	// held refuses reloads during the startup; heldPending records that one
 	// was asked for. Both are guarded by mu.
 	held, heldPending  bool
@@ -231,16 +234,43 @@ func (c *reloadCoordinator) release() bool {
 	return pending
 }
 
-// Trigger requests a config reload from disk.
+// reloadOutcome is the result of one reload, set before done is closed.
+type reloadOutcome struct {
+	done            chan struct{}
+	restartRequired []string
+	err             error
+}
+
+// Trigger requests a config reload from disk. It does not wait for a reload
+// coalesced into a later one.
 func (c *reloadCoordinator) Trigger(ctx context.Context) error {
-	return c.requestReload(ctx)
+	_, err := c.requestReload(ctx, false)
+	return err
+}
+
+// TriggerAndWait requests a config reload from disk, waits until ctx ends for
+// the reload that covers the request, and returns its result and the settings
+// that then need a restart.
+func (c *reloadCoordinator) TriggerAndWait(ctx context.Context) ([]string, error) {
+	outcome, err := c.requestReload(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-outcome.done:
+		return outcome.restartRequired, outcome.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("waiting for config reload: %w", ctx.Err())
+	case <-c.reloadContext(ctx).Done():
+		return nil, context.Canceled
+	}
 }
 
 // ApplyLoadedConfig requests the reload of a config change seen by the watcher.
 // It shares the debounce/coalescing policy with Trigger so a burst of fsnotify
 // callbacks applies the final state exactly once.
 func (c *reloadCoordinator) ApplyLoadedConfig(ctx context.Context) error {
-	return c.requestReload(ctx)
+	return c.Trigger(ctx)
 }
 
 // reloadDebouncedLocked is the single owner of the debounce/coalescing policy
@@ -376,7 +406,15 @@ func (c *reloadCoordinator) reloadContext(ctx context.Context) context.Context {
 	return c.lifecycleCtx
 }
 
-func (c *reloadCoordinator) reloadLocked(ctx context.Context) error {
+func (c *reloadCoordinator) reloadLocked(ctx context.Context) (err error) {
+	// Every waiting request was made before this reload reads the file.
+	if outcome := c.waiting; outcome != nil {
+		c.waiting = nil
+		defer func() {
+			outcome.restartRequired, outcome.err = c.RestartRequired(), err
+			close(outcome.done)
+		}()
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(c.reloadContext(ctx), cancel)
@@ -650,21 +688,37 @@ func (m *reloadMutex) lockContext(ctx context.Context) error {
 	}
 }
 
-func (c *reloadCoordinator) requestReload(ctx context.Context) error {
+// requestReload runs or schedules a reload. With wait, it returns the outcome
+// of the reload that will cover the request, which then carries its error.
+func (c *reloadCoordinator) requestReload(ctx context.Context, wait bool) (*reloadOutcome, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(c.reloadContext(ctx), cancel)
 	defer stop()
 	if err := c.mu.lockContext(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	defer c.mu.Unlock()
 	if err := c.checkReload(ctx); err != nil {
-		return err
+		return nil, err
+	}
+	var outcome *reloadOutcome
+	if wait {
+		if c.waiting == nil {
+			c.waiting = &reloadOutcome{done: make(chan struct{})}
+		}
+		outcome = c.waiting
 	}
 	if c.held {
 		c.heldPending = true
-		return errReloadHeld
+		if wait {
+			return outcome, nil
+		}
+		return nil, errReloadHeld
 	}
-	return c.reloadDebouncedLocked(ctx)
+	err := c.reloadDebouncedLocked(ctx)
+	if wait {
+		return outcome, nil
+	}
+	return nil, err
 }
