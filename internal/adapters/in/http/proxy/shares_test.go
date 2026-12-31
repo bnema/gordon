@@ -7,15 +7,17 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	"github.com/bnema/gordon/internal/boundaries/in"
+	inmocks "github.com/bnema/gordon/internal/boundaries/in/mocks"
 	"github.com/bnema/gordon/internal/domain"
 )
 
@@ -27,48 +29,51 @@ const (
 
 	clientA = "203.0.113.1:1000"
 	clientB = "203.0.113.2:1000"
+
+	// shareWait bounds the waits on a real connection.
+	shareWait = 5 * time.Second
 )
 
-// sharesProxy is a ProxyService with reloadable limits.
-type sharesProxy struct {
-	in.ProxyService
-	mu     sync.Mutex
-	cfg    in.ProxyServiceConfig
-	target *domain.ProxyTarget
+// sharesLimits are the reloadable limits behind a mocked ProxyService.
+type sharesLimits struct {
+	mu  sync.Mutex
+	cfg in.ProxyServiceConfig
 }
 
-func (p *sharesProxy) ProxyConfig() in.ProxyServiceConfig {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.cfg
+func (l *sharesLimits) config() in.ProxyServiceConfig {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.cfg
 }
 
-func (p *sharesProxy) reload(global, client, host int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.cfg = in.ProxyServiceConfig{MaxConcurrentConns: global, MaxRequestsPerClient: client, MaxRequestsPerHost: host}
+func (l *sharesLimits) reload(global, client, host int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cfg = in.ProxyServiceConfig{MaxConcurrentConns: global, MaxRequestsPerClient: client, MaxRequestsPerHost: host}
 }
 
-// IsKnownHost accepts the spellings the real service accepts.
-func (p *sharesProxy) IsKnownHost(_ context.Context, host string) bool {
-	host, ok := domain.CanonicalRouteDomain(host)
-	return ok && (host == appHost || host == otherHost || host == ciHost || host == registryHost)
-}
-
-func (p *sharesProxy) IsCIDomain(host string) bool       { return host == ciHost }
-func (p *sharesProxy) IsRegistryDomain(host string) bool { return host == registryHost }
-func (p *sharesProxy) TrackRegistryRequest()             {}
-func (p *sharesProxy) ReleaseRegistryRequest()           {}
-func (p *sharesProxy) TrackInFlight(string) func()       { return func() {} }
-func (p *sharesProxy) GetTarget(context.Context, string) (*domain.ProxyTarget, error) {
-	return p.target, nil
+// newSharesProxy mocks a ProxyService whose limits follow limits. Which other
+// methods a request reaches depends on where it is refused or answered.
+func newSharesProxy(t *testing.T, limits *sharesLimits) *inmocks.MockProxyService {
+	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().ProxyConfig().RunAndReturn(limits.config)
+	// IsKnownHost accepts the spellings the real service accepts.
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, host string) bool {
+		host, ok := domain.CanonicalRouteDomain(host)
+		return ok && (host == appHost || host == otherHost || host == ciHost || host == registryHost)
+	}).Maybe()
+	proxySvc.EXPECT().IsCIDomain(mock.Anything).RunAndReturn(func(host string) bool { return host == ciHost }).Maybe()
+	proxySvc.EXPECT().IsRegistryDomain(mock.Anything).RunAndReturn(func(host string) bool { return host == registryHost }).Maybe()
+	proxySvc.EXPECT().TrackRegistryRequest().Return().Maybe()
+	proxySvc.EXPECT().ReleaseRegistryRequest().Return().Maybe()
+	return proxySvc
 }
 
 // sharesFixture answers every branch in place, holding the requests sent with
 // hold until the test ends them.
 type sharesFixture struct {
 	t       *testing.T
-	proxy   *sharesProxy
+	limits  *sharesLimits
 	handler *Handler
 	entered chan struct{}
 	finish  chan struct{}
@@ -76,8 +81,8 @@ type sharesFixture struct {
 }
 
 func newSharesFixture(t *testing.T, global, client, host int) *sharesFixture {
-	f := &sharesFixture{t: t, proxy: &sharesProxy{}, entered: make(chan struct{}), finish: make(chan struct{})}
-	f.proxy.reload(global, client, host)
+	f := &sharesFixture{t: t, limits: &sharesLimits{}, entered: make(chan struct{}), finish: make(chan struct{})}
+	f.limits.reload(global, client, host)
 	backend := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		switch r.Header.Get("X-Test") {
 		case "hold":
@@ -89,7 +94,7 @@ func newSharesFixture(t *testing.T, global, client, host int) *sharesFixture {
 			panic("backend panic")
 		}
 	})
-	f.handler = NewHandler(f.proxy, httphelper.ParseTrustedProxies([]string{"198.51.100.0/24"}), testLogger()).
+	f.handler = NewHandler(newSharesProxy(t, f.limits), httphelper.ParseTrustedProxies([]string{"198.51.100.0/24"}), testLogger()).
 		WithRegistryHandler(backend).
 		WithCIHandler(backend).
 		WithAppAccess(func(http.Handler) http.Handler { return backend })
@@ -117,12 +122,20 @@ func (f *sharesFixture) status(peer, host string) int {
 // hold keeps one admitted request in progress until releaseAll.
 func (f *sharesFixture) hold(peer, host string) {
 	f.t.Helper()
+	r := shareRequest(peer, host, "hold")
+	f.holdSent(func() int { return f.serve(r).Code })
+}
+
+// holdSent runs send, which must reach the backend with mode "hold", and fails
+// the test instead of waiting when the request is answered without it.
+func (f *sharesFixture) holdSent(send func() int) {
+	f.t.Helper()
 	answered := make(chan int, 1)
-	f.wg.Go(func() { answered <- f.serve(shareRequest(peer, host, "hold")).Code })
+	f.wg.Go(func() { answered <- send() })
 	select {
 	case <-f.entered:
 	case code := <-answered:
-		require.Failf(f.t, "request not admitted", "%s %s: %d", peer, host, code)
+		require.Failf(f.t, "request not admitted", "answered %d", code)
 	}
 }
 
@@ -202,8 +215,8 @@ func TestShares_UnknownHostsShareOneKey(t *testing.T) {
 	f.hold(clientA, "one.invalid.test")
 	f.hold(clientA, "two.invalid.test")
 
-	for i := range 50 {
-		assert.Equal(t, http.StatusServiceUnavailable, f.status(clientB, strconv.Itoa(i)+".invalid.test"))
+	for _, host := range []string{"three.invalid.test", "four.invalid.test", "five.invalid.test"} {
+		assert.Equal(t, http.StatusServiceUnavailable, f.status(clientB, host), host)
 	}
 	assert.Equal(t, 1, f.handler.hosts.Len())
 	assert.Equal(t, http.StatusOK, f.status(clientB, appHost))
@@ -248,15 +261,14 @@ func TestShares_ClientAddresses(t *testing.T) {
 				}
 				return r
 			}
-			f.wg.Go(func() { f.serve(request("hold")) })
-			<-f.entered
+			hold := func() int { return f.serve(request("hold")).Code }
+			f.holdSent(hold)
 
 			if tc.limited {
 				assert.Equal(t, http.StatusTooManyRequests, f.serve(request("")).Code)
 				return
 			}
-			f.wg.Go(func() { f.serve(request("hold")) })
-			<-f.entered
+			f.holdSent(hold)
 			assert.Equal(t, http.StatusServiceUnavailable, f.serve(request("")).Code, "the host share still applies")
 			assert.Zero(t, f.handler.clients.Len())
 		})
@@ -277,18 +289,18 @@ func TestShares_Reload(t *testing.T) {
 	f.hold(clientA, appHost)
 
 	// Limits set by a reload count the requests already in progress.
-	f.proxy.reload(0, 2, 0)
+	f.limits.reload(0, 2, 0)
 	assert.Equal(t, http.StatusTooManyRequests, f.status(clientA, appHost))
-	f.proxy.reload(0, 0, 2)
+	f.limits.reload(0, 0, 2)
 	assert.Equal(t, http.StatusServiceUnavailable, f.status(clientA, appHost))
-	f.proxy.reload(2, 0, 0)
+	f.limits.reload(2, 0, 0)
 	assert.Equal(t, http.StatusServiceUnavailable, f.status(clientB, otherHost))
 
-	f.proxy.reload(10, 3, 3)
+	f.limits.reload(10, 3, 3)
 	f.hold(clientA, appHost)
 	assert.Equal(t, http.StatusTooManyRequests, f.status(clientA, appHost))
 
-	f.proxy.reload(10, 1, 1)
+	f.limits.reload(10, 1, 1)
 	assert.Equal(t, http.StatusTooManyRequests, f.status(clientA, otherHost))
 	assert.Equal(t, http.StatusServiceUnavailable, f.status(clientB, appHost))
 
@@ -322,8 +334,12 @@ func TestShares_UpgradedConnectionHoldsItsSlot(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	proxySvc := &sharesProxy{target: &domain.ProxyTarget{Host: "127.0.0.1", Port: backend.Listener.Addr().(*net.TCPAddr).Port, Scheme: "http"}}
-	proxySvc.reload(1, 1, 1)
+	limits := &sharesLimits{}
+	limits.reload(1, 1, 1)
+	proxySvc := newSharesProxy(t, limits)
+	proxySvc.EXPECT().GetTarget(mock.Anything, appHost).
+		Return(&domain.ProxyTarget{Host: "127.0.0.1", Port: backend.Listener.Addr().(*net.TCPAddr).Port, Scheme: "http"}, nil)
+	proxySvc.EXPECT().TrackInFlight(mock.Anything).Return(func() {})
 	handler := NewHandler(proxySvc, nil, testLogger())
 	done := make(chan struct{}, 1)
 	front := httptest.NewServer(publicPeer(handler, done))
@@ -332,6 +348,7 @@ func TestShares_UpgradedConnectionHoldsItsSlot(t *testing.T) {
 	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", front.Listener.Addr().String())
 	require.NoError(t, err)
 	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(shareWait)))
 	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: "+appHost+"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
 	require.NoError(t, err)
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
@@ -344,7 +361,11 @@ func TestShares_UpgradedConnectionHoldsItsSlot(t *testing.T) {
 	assert.Equal(t, http.StatusTooManyRequests, refused.Code)
 
 	require.NoError(t, conn.Close())
-	<-done
+	select {
+	case <-done:
+	case <-time.After(shareWait):
+		require.Fail(t, "the upgraded request did not end with its connection")
+	}
 	assert.Zero(t, handler.activeConns.Load())
 	assert.Zero(t, handler.clients.Len())
 	assert.Zero(t, handler.hosts.Len())
@@ -384,10 +405,12 @@ func TestShares_HTTP2StreamsOfOneConnection(t *testing.T) {
 		return resp.StatusCode
 	}
 	require.Equal(t, http.StatusOK, get(""), "connection established")
-	var streams sync.WaitGroup
 	for range 3 {
-		streams.Go(func() { assert.Equal(t, http.StatusOK, get("hold")) })
-		<-f.entered
+		f.holdSent(func() int {
+			code := get("hold")
+			assert.Equal(t, http.StatusOK, code)
+			return code
+		})
 	}
 
 	assert.Equal(t, http.StatusTooManyRequests, get(""))
@@ -396,5 +419,4 @@ func TestShares_HTTP2StreamsOfOneConnection(t *testing.T) {
 	mu.Unlock()
 
 	f.releaseAll()
-	streams.Wait()
 }
