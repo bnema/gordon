@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/pem"
@@ -319,7 +320,8 @@ func fetchRemoteCADetails(ctx context.Context, cp ControlPlane) (*caDetails, err
 			resp.Fingerprint, fingerprint)
 	}
 	return &caDetails{
-		rootPEM:            []byte(resp.RootPEM),
+		// Encoded from the verified certificate, never the received text.
+		rootPEM:            pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}),
 		rootCN:             cert.Subject.CommonName,
 		keyAlgorithm:       pkiadapter.CertKeyAlgorithm(cert),
 		fingerprint:        fingerprint,
@@ -335,6 +337,12 @@ func parseRemoteRootCA(rootPEM []byte) (*x509.Certificate, error) {
 	}
 	if extra, _ := pem.Decode(rest); extra != nil {
 		return nil, errors.New("expected exactly one certificate, found more")
+	}
+	// pem.Decode skips malformed blocks that other TLS libraries accept, so
+	// anything around the one block could be a certificate Gordon cannot see.
+	if len(bytes.TrimSpace(rest)) > 0 || !bytes.HasPrefix(bytes.TrimSpace(rootPEM), []byte("-----BEGIN CERTIFICATE-----")) ||
+		bytes.Count(rootPEM, []byte("-----BEGIN")) != 1 {
+		return nil, errors.New("unexpected data around the certificate")
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {

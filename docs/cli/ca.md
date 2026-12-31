@@ -194,15 +194,18 @@ Alternatively, import manually: **Settings > Privacy & Security > Certificates >
 # Download the certificate
 curl http://<gordon-host>/.well-known/gordon/ca.crt -o gordon-ca.pem
 
+# Keep only the first certificate: anything else in the file would also be trusted
+openssl x509 -in gordon-ca.pem -out gordon-ca-root.pem
+
 # Compare with `gordon ca info` on the Gordon host before trusting it
-openssl x509 -in gordon-ca.pem -noout -fingerprint -sha256
+openssl x509 -in gordon-ca-root.pem -noout -fingerprint -sha256
 
 # Debian / Ubuntu
-sudo cp gordon-ca.pem /usr/local/share/ca-certificates/gordon-ca.crt
+sudo cp gordon-ca-root.pem /usr/local/share/ca-certificates/gordon-ca.crt
 sudo update-ca-certificates
 
 # Fedora / RHEL
-sudo cp gordon-ca.pem /etc/pki/ca-trust/source/anchors/gordon-ca.pem
+sudo cp gordon-ca-root.pem /etc/pki/ca-trust/source/anchors/gordon-ca.pem
 sudo update-ca-trust
 ```
 
