@@ -146,3 +146,19 @@ func TestCheckReservationLimit(t *testing.T) {
 	require.ErrorIs(t, err, domain.ErrInvalidAppSpec)
 	assert.Contains(t, err.Error(), `app "blog" needs 10001 reservations`)
 }
+
+// The short names of a network are the same for every service: building them
+// once per service is quadratic in the services.
+func TestRunningNameReservations_ShortNamesOncePerNetwork(t *testing.T) {
+	spec := flatSpec("blog", 2, 1)
+	spec.Networks[0].Services = []string{"s0", "s1"}
+	active := domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{"s0": {}, "s1": {}}}
+	shortNamed := map[string]struct{}{}
+
+	first := domain.RunningNameReservations(active, "s0", spec, shortNamed)
+	second := domain.RunningNameReservations(active, "s1", spec, shortNamed)
+
+	// Two short names and one published name, then the published name only.
+	assert.Len(t, first, 3)
+	assert.Len(t, second, 1)
+}
