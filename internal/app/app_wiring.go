@@ -331,12 +331,12 @@ func reconcileAppsAtBoot(ctx context.Context, svc *services, log zerowrap.Logger
 }
 
 // stopBootRecovery ends the app recoveries still running since boot, before the
-// state and the runtime they use are torn down.
-func stopBootRecovery(svc *services) {
+// state and the runtime they use are torn down. An error forbids that teardown.
+func stopBootRecovery(svc *services) error {
 	if svc.appDeploySvc == nil {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	svc.appDeploySvc.StopBoot(ctx)
+	return svc.appDeploySvc.StopBoot(ctx)
 }

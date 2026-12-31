@@ -146,13 +146,14 @@ func (s *Service) recoverBootApps(ctx context.Context, apps []string) error {
 }
 
 // StopBoot cancels the app recoveries still running since boot and waits for
-// them until ctx ends.
-func (s *Service) StopBoot(ctx context.Context) {
+// them until ctx ends. An error means one still runs and may use the state and
+// the runtime.
+func (s *Service) StopBoot(ctx context.Context) error {
 	s.boot.mu.Lock()
 	cancel := s.boot.cancel
 	s.boot.mu.Unlock()
 	if cancel == nil {
-		return
+		return nil
 	}
 	cancel()
 	done := make(chan struct{})
@@ -162,8 +163,9 @@ func (s *Service) StopBoot(ctx context.Context) {
 	}()
 	select {
 	case <-done:
+		return nil
 	case <-ctx.Done():
-		s.log.Warn().Msg("deployment: boot recovery still running at shutdown deadline")
+		return fmt.Errorf("deployment: boot recovery still running at shutdown deadline: %w", ctx.Err())
 	}
 }
 

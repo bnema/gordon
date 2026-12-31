@@ -137,7 +137,7 @@ func Run(ctx context.Context, configPath string) error {
 	}
 	abort := func() error {
 		cleanupHandlers()
-		return gracefulShutdown(nil, nil, nil, svc.containerSvc, svc.proxySvc, svc.pkiSvc, svc.publicTLSSvc, svc.trafficManager, svc.appMonitor, svc.appSvcImpl, svc.appState, log, drainTimeout(cfg))
+		return shutdownServices(svc, nil, nil, nil, log, drainTimeout(cfg))
 	}
 	start := bootSequence{
 		apps: svc.appDeploySvc, configSvc: svc.configSvc, coordinator: svc.reloadCoordinator,
@@ -416,9 +416,8 @@ func runServers(ctx context.Context, cfg Config, svc *services, reload reloadTri
 	// Stop app administration before tearing down traffic/runtime dependencies,
 	// so no new mutation can begin during shutdown.
 	localAdmin.Close()
-	stopAppRecovery(svc)
 	registrySrvs := []*http.Server{registrySrv, internalRegistrySrv}
-	return gracefulShutdown(registrySrvs, proxySrv, tlsSrv, svc.containerSvc, svc.proxySvc, svc.pkiSvc, svc.publicTLSSvc, svc.trafficManager, svc.appMonitor, svc.appSvcImpl, svc.appState, log, drainTimeout(cfg))
+	return shutdownServices(svc, registrySrvs, proxySrv, tlsSrv, log, drainTimeout(cfg))
 }
 
 // workloadLogExporter returns the OTLP workload log exporter, or nil
