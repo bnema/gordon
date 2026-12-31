@@ -294,7 +294,7 @@ func (s *Service) inventoryRepository(repository string) ([]pruneguard.RegistryT
 
 	sort.Strings(tagNames)
 	candidates := make([]pruneguard.RegistryTagCandidate, 0, len(tagNames))
-	var gaps []domain.InventoryGap
+	gaps := s.unindexedTagGaps(repository, tagNames)
 	for _, tagName := range tagNames {
 		ref := domain.RegistryTagRef{Repository: repository, Tag: tagName}
 		if !ref.Valid() {
@@ -355,6 +355,36 @@ func (s *Service) inventoryRepository(repository string) ([]pruneguard.RegistryT
 		candidates = append(candidates, candidate)
 	}
 	return candidates, gaps
+}
+
+// unindexedTagGaps reports every stored tag the tags index does not list. Its
+// content is in use, but no retention decision or closure walk would see it.
+func (s *Service) unindexedTagGaps(repository string, indexed []string) []domain.InventoryGap {
+	files, err := s.manifestStorage.ListTagFiles(repository)
+	if err != nil {
+		return []domain.InventoryGap{{
+			Source: domain.InventorySourceRegistry,
+			Reason: domain.PruneReasonUnknownInventory,
+			Detail: "list tag files failed for " + repository + ": " + gapErrorText(err),
+		}}
+	}
+
+	listed := make(map[string]struct{}, len(indexed))
+	for _, tag := range indexed {
+		listed[tag] = struct{}{}
+	}
+	sort.Strings(files)
+	var gaps []domain.InventoryGap
+	for _, tag := range files {
+		if _, ok := listed[tag]; !ok {
+			gaps = append(gaps, domain.InventoryGap{
+				Source: domain.InventorySourceRegistry,
+				Reason: domain.PruneReasonUnknownInventory,
+				Detail: "tag missing from the tags index, push it again: " + repository + ":" + tag,
+			})
+		}
+	}
+	return gaps
 }
 
 // buildRetainedClosure walks the transitive reference set of every
@@ -725,9 +755,11 @@ func gapErrorText(err error) string {
 // exactly the planned unreferenced blobs. It runs after the complete
 // plan has been validated, never before.
 func (s *Service) executeRegistry(ctx context.Context, plan *domain.PrunePlan, report *domain.ImagePruneReport, log zerowrap.Logger) error {
+	tagDeletionFailed := false
 	for _, ref := range plan.EligibleTags() {
 		if err := s.manifestStorage.DeleteManifest(ref.Repository, ref.Tag); err != nil {
 			log.Warn().Err(err).Str("tag", ref.String()).Msg("failed to delete manifest, skipping")
+			tagDeletionFailed = true
 			report.Plan.Failures = append(report.Plan.Failures, domain.PruneFailure{
 				Kind: domain.PruneResourceRegistryTag, Ref: ref.String(), Err: err.Error(),
 			})
@@ -739,7 +771,15 @@ func (s *Service) executeRegistry(ctx context.Context, plan *domain.PrunePlan, r
 		report.Registry.TagsRemoved++
 	}
 
-	for _, ref := range plan.EligibleBlobs() {
+	// The plan judged blobs without the tags it meant to delete. A surviving
+	// tag may still need them, so a later run has to plan them again.
+	blobs := plan.EligibleBlobs()
+	if tagDeletionFailed && len(blobs) > 0 {
+		report.Plan.Warnings = append(report.Plan.Warnings, "no blob was deleted: a tag deletion failed")
+		blobs = nil
+	}
+
+	for _, ref := range blobs {
 		size, err := s.blobStorage.DeleteBlob(ref.Digest)
 		if err != nil {
 			log.Warn().Err(err).Str("digest", ref.Digest).Msg("failed to delete blob, skipping")

@@ -298,6 +298,68 @@ func (_c *MockManifestStorage_ListRepositories_Call) RunAndReturn(run func() ([]
 	return _c
 }
 
+// ListTagFiles provides a mock function for the type MockManifestStorage
+func (_mock *MockManifestStorage) ListTagFiles(name string) ([]string, error) {
+	ret := _mock.Called(name)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListTagFiles")
+	}
+
+	var r0 []string
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(string) ([]string, error)); ok {
+		return returnFunc(name)
+	}
+	if returnFunc, ok := ret.Get(0).(func(string) []string); ok {
+		r0 = returnFunc(name)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]string)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(string) error); ok {
+		r1 = returnFunc(name)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockManifestStorage_ListTagFiles_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListTagFiles'
+type MockManifestStorage_ListTagFiles_Call struct {
+	*mock.Call
+}
+
+// ListTagFiles is a helper method to define mock.On call
+//   - name string
+func (_e *MockManifestStorage_Expecter) ListTagFiles(name any) *MockManifestStorage_ListTagFiles_Call {
+	return &MockManifestStorage_ListTagFiles_Call{Call: _e.mock.On("ListTagFiles", name)}
+}
+
+func (_c *MockManifestStorage_ListTagFiles_Call) Run(run func(name string)) *MockManifestStorage_ListTagFiles_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 string
+		if args[0] != nil {
+			arg0 = args[0].(string)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *MockManifestStorage_ListTagFiles_Call) Return(strings []string, err error) *MockManifestStorage_ListTagFiles_Call {
+	_c.Call.Return(strings, err)
+	return _c
+}
+
+func (_c *MockManifestStorage_ListTagFiles_Call) RunAndReturn(run func(name string) ([]string, error)) *MockManifestStorage_ListTagFiles_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ListTags provides a mock function for the type MockManifestStorage
 func (_mock *MockManifestStorage) ListTags(name string) ([]string, error) {
 	ret := _mock.Called(name)

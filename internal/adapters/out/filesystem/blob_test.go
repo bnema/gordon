@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -600,8 +601,15 @@ func TestBlobStorage_ConcurrentAppendAndFinalize(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-appendReady
-			_, appendErr := storage.AppendBlobChunk("myapp", uuid, bytes.NewReader(appendChunk), -1, 0)
-			appendErrs <- appendErr
+			// A held upload refuses other writers, so send the chunk again.
+			for {
+				_, appendErr := storage.AppendBlobChunk("myapp", uuid, bytes.NewReader(appendChunk), -1, 0)
+				if !errors.Is(appendErr, domain.ErrUploadInUse) {
+					appendErrs <- appendErr
+					return
+				}
+				runtime.Gosched()
+			}
 		}()
 	}
 

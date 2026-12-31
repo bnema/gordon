@@ -34,6 +34,7 @@ type BlobStorage interface {
 	StartBlobUpload(name string) (string, error)
 
 	// AppendBlobChunk appends data to an in-progress upload.
+	// It reports ErrUploadInUse when another request holds the upload.
 	AppendBlobChunk(name, uuid string, data io.Reader, contentLength, maxBlobSize int64) (int64, error)
 
 	// GetBlobUpload returns a writer for the upload.
@@ -76,6 +77,10 @@ type ManifestStorage interface {
 
 	// ListTags returns all tags for a repository.
 	ListTags(name string) ([]string, error)
+
+	// ListTagFiles returns the tags that have a stored manifest, whether or
+	// not the tags index lists them.
+	ListTagFiles(name string) ([]string, error)
 
 	// ListRepositories returns all repository names.
 	ListRepositories() ([]string, error)

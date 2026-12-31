@@ -10,12 +10,13 @@ import (
 
 	"github.com/bnema/gordon/internal/boundaries/out/mocks"
 	"github.com/bnema/gordon/internal/domain"
+	"github.com/bnema/gordon/pkg/manifest"
 )
 
 const childDigest = "sha256:a3ed95caeb02ffe68cdd9fd84406680ae93d633cb16422d00e8a7c22955b46d4"
 
 func putManifest(ctx context.Context, svc *Service, name, reference, body string) error {
-	_, err := svc.PutManifest(ctx, &domain.Manifest{Name: name, Reference: reference, ContentType: "application/json", Data: []byte(body)})
+	_, err := svc.PutManifest(ctx, &domain.Manifest{Name: name, Reference: reference, ContentType: manifest.MediaTypeOCIManifest, Data: []byte(body)})
 	return err
 }
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
 	"sync/atomic"
@@ -254,6 +255,13 @@ func (h *Handler) handlePutManifest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The type is stored and served back, so drop parameters and case.
+	contentType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		h.sendRegistryError(w, http.StatusBadRequest, "MANIFEST_INVALID", "invalid Content-Type header")
+		return
+	}
+
 	// Limit manifest size to prevent memory exhaustion
 	r.Body = http.MaxBytesReader(w, r.Body, MaxManifestSize)
 
@@ -416,6 +424,11 @@ func (h *Handler) handleBlobUpload(w http.ResponseWriter, r *http.Request) {
 			h.sendRegistryError(w, http.StatusRequestEntityTooLarge, "SIZE_INVALID", "blob exceeds maximum size")
 			return
 		}
+		if errors.Is(err, domain.ErrUploadInUse) {
+			log.Warn().Str("uuid", httphelper.LogValue(uuid)).Msg("blob upload is in use")
+			h.sendUploadInUse(w)
+			return
+		}
 		log.Error().Err(httphelper.LogError(err)).Msg("failed to append blob chunk")
 		h.sendRegistryError(w, http.StatusInternalServerError, "BLOB_UPLOAD_UNKNOWN", "failed to append blob chunk")
 		return
@@ -451,10 +464,14 @@ func (h *Handler) sendFinishUploadError(w http.ResponseWriter, ctx context.Conte
 	case errors.Is(err, domain.ErrUploadNotFound):
 		h.sendRegistryError(w, http.StatusNotFound, "BLOB_UPLOAD_UNKNOWN", "blob upload unknown")
 	case errors.Is(err, domain.ErrUploadInUse):
-		h.sendRegistryError(w, http.StatusConflict, "BLOB_UPLOAD_INVALID", "blob upload is in use")
+		h.sendUploadInUse(w)
 	case h.cancelUploadAfterError(w, ctx, name, uuid, "failed to cancel invalid blob upload"):
 		h.sendRegistryError(w, http.StatusBadRequest, "DIGEST_INVALID", "digest mismatch")
 	}
+}
+
+func (h *Handler) sendUploadInUse(w http.ResponseWriter) {
+	h.sendRegistryError(w, http.StatusConflict, "BLOB_UPLOAD_INVALID", "blob upload is in use")
 }
 
 func (h *Handler) cancelUploadAfterError(w http.ResponseWriter, ctx context.Context, name, uuid, message string) bool {
