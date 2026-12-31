@@ -186,7 +186,7 @@ Gordon watches `gordon.toml` and reloads installation-only settings (entrypoints
 gordon daemon reload
 ```
 
-`gordon daemon reload` sends `SIGUSR1` to the running Gordon process. `gordon.toml` holds installation settings only — app workloads live in app files.
+`gordon daemon reload` asks the running daemon to reload and waits for the result. A refused file changes nothing ([details](./config/index.md#hot-reload)). `gordon.toml` holds installation settings only — app workloads live in app files.
 
 ## Event System
 

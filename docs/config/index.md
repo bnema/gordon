@@ -212,6 +212,12 @@ Gordon watches the configuration file and reloads automatically when changes are
 gordon daemon reload
 ```
 
+A refused file changes nothing, external routes included. The running configuration stays in force, the Gordon log says why, and the next valid file applies normally.
+
+`gordon daemon reload` waits for the reload that covers its request and reports the result of that reload. Gordon groups reloads requested in quick succession into one.
+
+Reloads requested during startup run once the servers are ready. `gordon daemon reload` waits at most 5 seconds. If it times out, the reload can still run later.
+
 A reload takes effect without waiting for open requests: they finish on the previous configuration within `traffic.tcp.drain_timeout`.
 
 ### Hot-reloaded (no restart needed)

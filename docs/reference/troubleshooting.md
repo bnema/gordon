@@ -305,7 +305,7 @@ gordon apps deploy app
 
 ### Config not reloading
 
-**Cause:** Gordon not watching config file.
+**Cause:** Gordon refused the file, or is not watching it. A refused file logs `config reload refused; the running config is unchanged` with the reason.
 
 **Solution:** Manual reload:
 ```bash
