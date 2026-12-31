@@ -770,6 +770,9 @@ func (s *Service) redeployPinned(ctx context.Context, app, opID, name string, ef
 	if _, err := s.resolveServiceBinds(app, eff.Spec); err != nil {
 		return failedServiceResult(eff.Container, err), err
 	}
+	if err := checkVolumeDestinations(eff.Spec); err != nil {
+		return failedServiceResult(eff.Container, err), err
+	}
 	// Revoked device grants fail before any runtime mutation.
 	if _, err := s.resolveServiceDevices(app, eff.Spec); err != nil {
 		return failedServiceResult(eff.Container, err), err
