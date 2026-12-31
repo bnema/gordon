@@ -71,7 +71,8 @@ func (cfg Config) externalRoutes(published func() map[string]string) map[string]
 	return published()
 }
 
-// publishCandidate publishes the values of a reloaded config.
+// publishCandidate publishes the values of a reloaded config, the first time
+// it is called.
 func (cfg Config) publishCandidate() {
 	if cfg.candidate != nil {
 		cfg.candidate.publish()
@@ -475,12 +476,12 @@ func (c *reloadCoordinator) acceptConfig(ctx context.Context, v *viper.Viper) (C
 	}
 	reloadCfg.candidate = &reloadCandidate{
 		externalRoutes: values.ExternalRoutes,
-		publish: func() {
+		publish: sync.OnceFunc(func() {
 			c.configSvc.Publish(values)
 			// After the routes changed, so that no request caches an old
 			// target again. It cannot fail.
 			_ = c.proxySvc.RefreshTargets(ctx)
-		},
+		}),
 	}
 	c.checkReloadedHandover(reloadCfg)
 	reloadCfg.Handover = c.handover
@@ -513,7 +514,7 @@ func (c *reloadCoordinator) applyConfig(ctx context.Context, v *viper.Viper, now
 		c.logRefused(err)
 		return err
 	}
-	// Again when the runtime already did it: publication is idempotent.
+	// Does nothing when the runtime already published.
 	reloadCfg.publishCandidate()
 	// The runtime already uses the new config: a caller whose deadline expired
 	// meanwhile must not leave the proxy at the previous version.
