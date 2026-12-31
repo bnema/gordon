@@ -539,6 +539,11 @@ func (s *Service) runningContainerRefusal(ctx context.Context, app string, p pin
 	if err != nil || container.Status != string(domain.ContainerStatusRunning) {
 		return "container not running"
 	}
+	// Names are fixed at creation: an older container still publishes its
+	// bare service name on the shared networks.
+	if len(p.sharedNetworks) > 0 && container.Hostname != containerHostname(app, p.spec.Name, p.sharedNetworks) {
+		return "shared network names not applied"
+	}
 	if policy, err := s.containerPolicy(p.spec); eff.Policy == nil && (err != nil || !policy.HeldBy(*container)) {
 		return "installation limits or profile not applied"
 	}

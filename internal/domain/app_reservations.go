@@ -3,15 +3,27 @@ package domain
 import (
 	"fmt"
 	"sort"
+	"strings"
 )
 
-// ReservationsFor computes the global listener claims for a normalized
-// spec. It is the single owner of reservation derivation; the apps and
+// Reservation protos for names on shared networks. Their Host is
+// "<network>/<name>" and they hold no port.
+const (
+	// reservationProtoDNS is a name a service publishes on a shared network.
+	reservationProtoDNS = "dns"
+	// reservationProtoDNSPrivate protects an app's own short service name on
+	// a network it joins: another app publishing that name would answer for
+	// it while the service is down. Apps may hold the same one.
+	reservationProtoDNSPrivate = "dns-private"
+)
+
+// ReservationsFor computes the global listener and shared-network name claims
+// for a normalized spec. It is the single owner of reservation derivation; the apps and
 // deployment use cases delegate to it. Only effective-public HTTP
 // interfaces claim a host: internal interfaces are never published, so
 // they hold no global listener reservation.
 func ReservationsFor(spec AppSpec) []AppListenerReservation {
-	var reservations []AppListenerReservation
+	reservations := nameReservations(spec)
 	for _, svc := range spec.Services {
 		for _, h := range svc.HTTP {
 			if !h.IsPublic() {
@@ -61,15 +73,43 @@ func ReservationsFor(spec AppSpec) []AppListenerReservation {
 		if reservations[i].Port != reservations[j].Port {
 			return reservations[i].Port < reservations[j].Port
 		}
-		return reservations[i].IP < reservations[j].IP
+		if reservations[i].IP != reservations[j].IP {
+			return reservations[i].IP < reservations[j].IP
+		}
+		return reservations[i].Service < reservations[j].Service
 	})
 	return reservations
 }
 
-// ActiveReservations returns the public claims of the services an app actually
-// runs, which can differ from its desired manifest until it is deployed.
+// nameReservations claims the names published on each joined network, and the
+// app's short service names on it, enrolled or not.
+func nameReservations(spec AppSpec) []AppListenerReservation {
+	var reservations []AppListenerReservation
+	claim := func(proto, network, name, service string) {
+		reservations = append(reservations, AppListenerReservation{
+			Proto:   proto,
+			Host:    network + "/" + name,
+			Service: service,
+			App:     spec.Name,
+		})
+	}
+	for _, membership := range spec.Networks {
+		for _, service := range membership.Services {
+			for _, name := range SharedNetworkNames(spec.Name, service, membership) {
+				claim(reservationProtoDNS, membership.Network, name, service)
+			}
+		}
+		for _, svc := range spec.Services {
+			claim(reservationProtoDNSPrivate, membership.Network, svc.Name, svc.Name)
+		}
+	}
+	return reservations
+}
+
+// ActiveReservations returns the claims of the services and shared networks an
+// app actually runs, which can differ from its desired manifest until it is deployed.
 func ActiveReservations(active AppActive) []AppListenerReservation {
-	spec := AppSpec{Name: active.App}
+	spec := AppSpec{Name: active.App, Networks: active.Networks}
 	for name, svc := range active.Services {
 		service := svc.Spec
 		service.Name = name
@@ -123,8 +163,11 @@ func CheckReservations(existing []AppListenerReservation, candidate []AppListene
 }
 
 // ReservationsOverlap reports wildcard/specific conflicts within one
-// proto namespace.
+// proto namespace, and conflicts between shared-network names.
 func ReservationsOverlap(a, b AppListenerReservation) bool {
+	if isNameReservation(a) || isNameReservation(b) {
+		return namesOverlap(a, b)
+	}
 	if a.Proto != b.Proto {
 		return false
 	}
@@ -140,6 +183,23 @@ func ReservationsOverlap(a, b AppListenerReservation) bool {
 	return a.IP == b.IP
 }
 
+func isNameReservation(res AppListenerReservation) bool {
+	return res.Proto == reservationProtoDNS || res.Proto == reservationProtoDNSPrivate
+}
+
+// namesOverlap reports whether two claims make one network name ambiguous. A
+// published name is exclusive, also against another app's short name. Short
+// names never conflict with each other.
+func namesOverlap(a, b AppListenerReservation) bool {
+	if !isNameReservation(a) || !isNameReservation(b) || a.Host != b.Host {
+		return false
+	}
+	if a.Proto == b.Proto {
+		return a.Proto == reservationProtoDNS
+	}
+	return a.App != b.App
+}
+
 // IsReservationWildcard matches wildcard and dual-family entries.
 func IsReservationWildcard(ip string) bool {
 	return ip == "" || ip == "0.0.0.0" || ip == "::" || ip == "dual"
@@ -149,6 +209,11 @@ func IsReservationWildcard(ip string) bool {
 func describeReservation(res AppListenerReservation) string {
 	if res.Proto == "http" {
 		return "http://" + res.Host
+	}
+	if isNameReservation(res) {
+		// Names hold no "/", so the last one ends the network name.
+		split := strings.LastIndex(res.Host, "/")
+		return fmt.Sprintf("name %q on shared network %q", res.Host[split+1:], res.Host[:max(split, 0)])
 	}
 	return fmt.Sprintf("%s://%s:%d", res.Proto, res.IP, res.Port)
 }

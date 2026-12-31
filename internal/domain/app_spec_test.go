@@ -72,6 +72,32 @@ func TestAppSpec_ValidateErrors(t *testing.T) {
 		{"network unknown service", func(s *domain.AppSpec) {
 			s.Networks = []domain.AppSharedNetwork{{Network: "n", Services: []string{"ghost"}}}
 		}, "unknown service"},
+		{"network alias with several services", func(s *domain.AppSpec) {
+			worker := s.Services[0]
+			worker.Name, worker.HTTP, worker.TCP, worker.UDP, worker.Volumes = "worker", nil, nil, nil, nil
+			worker.Readiness = domain.AppReadiness{Type: domain.AppReadinessNone, Timeout: time.Minute}
+			worker.Databases, worker.Backup = nil, domain.AppBackup{}
+			s.Services = append(s.Services, worker)
+			s.Networks = []domain.AppSharedNetwork{{Network: "n", Services: []string{"web", "worker"}, Aliases: []string{"db"}}}
+		}, "membership with one service"},
+		{"network duplicate alias", func(s *domain.AppSpec) {
+			s.Networks = []domain.AppSharedNetwork{{Network: "n", Services: []string{"web"}, Aliases: []string{"db", "db"}}}
+		}, "duplicate alias"},
+		{"network alias with reserved separator", func(s *domain.AppSpec) {
+			s.Networks = []domain.AppSharedNetwork{{Network: "n", Services: []string{"web"}, Aliases: []string{"shop--db"}}}
+		}, "must not contain --"},
+		{"network alias of another service", func(s *domain.AppSpec) {
+			worker := s.Services[0]
+			worker.Name, worker.HTTP, worker.TCP, worker.UDP, worker.Volumes = "worker", nil, nil, nil, nil
+			worker.Readiness = domain.AppReadiness{Type: domain.AppReadinessNone, Timeout: time.Minute}
+			worker.Databases, worker.Backup = nil, domain.AppBackup{}
+			s.Services = append(s.Services, worker)
+			s.Networks = []domain.AppSharedNetwork{{Network: "n", Services: []string{"web"}, Aliases: []string{"worker"}}}
+		}, "name of another service"},
+		{"network declared twice", func(s *domain.AppSpec) {
+			block := domain.AppSharedNetwork{Network: "n", Services: []string{"web"}}
+			s.Networks = []domain.AppSharedNetwork{block, block}
+		}, "declared more than once"},
 		{"network bad alias", func(s *domain.AppSpec) {
 			s.Networks = []domain.AppSharedNetwork{{Network: "n", Services: []string{"web"}, Aliases: []string{"Bad_Alias!"}}}
 		}, "DNS label"},
@@ -340,4 +366,10 @@ func TestDiffAppSpec_DNSForcesReplacement(t *testing.T) {
 	opts.Services[0].DNSOptions = []string{"ndots:1"}
 	assert.Contains(t, domain.DiffAppSpec(opts, before).Changed, "service/web/dns")
 	assert.False(t, domain.SameAppServiceRuntime(opts.Services[0], before.Services[0]))
+}
+
+func TestAppSpecValidate_AliasOfOwnServiceName(t *testing.T) {
+	spec := validSpec()
+	spec.Networks = []domain.AppSharedNetwork{{Network: "n", Services: []string{"web"}, Aliases: []string{"web"}}}
+	require.NoError(t, spec.Validate())
 }

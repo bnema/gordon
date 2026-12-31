@@ -103,7 +103,9 @@ type ContainerRuntime interface {
 	RemoveNetwork(ctx context.Context, name string) error
 	ListNetworks(ctx context.Context) ([]*domain.NetworkInfo, error)
 	NetworkExists(ctx context.Context, name string) (bool, error)
-	ConnectContainerToNetwork(ctx context.Context, containerName, networkName string) error
+	// ConnectContainerToNetwork attaches a container to a network where it
+	// also answers to the given DNS aliases.
+	ConnectContainerToNetwork(ctx context.Context, containerName, networkName string, aliases []string) error
 	DisconnectContainerFromNetwork(ctx context.Context, containerName, networkName string) error
 
 	// Bounded network readiness

@@ -98,12 +98,27 @@ func (s *Service) containerPolicyChanged(spec domain.AppService, eff domain.AppE
 	return err != nil || resources != recorded
 }
 
+// checkVolumeDestinations refuses stored volume paths that an older version
+// accepted. The runtime guard refuses them only at create time, which is after
+// the serving container was retired.
+func checkVolumeDestinations(svc domain.AppService) error {
+	for _, vol := range svc.Volumes {
+		if err := domain.ValidateMountDestination(vol.Path); err != nil {
+			return fmt.Errorf("deployment: service %q volume path %q is refused, change it in the manifest and apply again: %w", svc.Name, vol.Path, err)
+		}
+	}
+	return nil
+}
+
 // preflightServicePolicies keeps all installation grants and ceilings ahead of mutation.
 func (s *Service) preflightServicePolicies(ctx context.Context, app string, svc domain.AppService, pinned []pinnedService) error {
 	if _, err := s.deps.Limits.ResolveServiceResources(svc); err != nil {
 		return err
 	}
 	if _, err := s.resolveServiceBinds(app, svc); err != nil {
+		return err
+	}
+	if err := checkVolumeDestinations(svc); err != nil {
 		return err
 	}
 	if err := s.preflightServiceDevices(ctx, app, svc, pinned); err != nil {

@@ -141,7 +141,7 @@ network = "backend"
 services = ["web", "worker"]
 ```
 
-Deploy adds AND removes memberships without disconnecting unrelated services. Short DNS names resolve privately; app-qualified aliases apply on shared networks.
+Deploy adds AND removes memberships without disconnecting unrelated services. Bare service names resolve only inside the app. On shared networks a service answers to `<app>--<service>` and its declared aliases. See [App Manifest](./config/apps.md#networks).
 
 ## Volumes
 

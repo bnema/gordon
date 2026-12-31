@@ -2,6 +2,7 @@ package deployment
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"bnema.dev/zerowrap"
@@ -126,7 +127,7 @@ func TestCreateAndStart_JoinsDeclaredSharedNetworks(t *testing.T) {
 	})).Return(nil).Once()
 	runtime.EXPECT().CreateContainer(mock.Anything, mock.Anything).
 		Return(&domain.Container{ID: "c-1", Name: "web"}, nil).Once()
-	runtime.EXPECT().ConnectContainerToNetwork(mock.Anything, "c-1", shared).Return(nil).Once()
+	runtime.EXPECT().ConnectContainerToNetwork(mock.Anything, "c-1", shared, []string{"blog--web"}).Return(nil).Once()
 	runtime.EXPECT().UpdateRestartPolicy(mock.Anything, mock.Anything, domain.RestartPolicyAlways).Return(nil).Maybe()
 	runtime.EXPECT().StartContainer(mock.Anything, "c-1").Return(nil).Once()
 	runtime.EXPECT().InspectContainer(mock.Anything, "c-1").Return(&domain.Container{ID: "c-1", Status: "running", StartedAt: executionStartedAt}, nil).Maybe()
@@ -236,4 +237,63 @@ func TestCreateAndStart_StrictProfile(t *testing.T) {
 	svc := NewService(Deps{State: state, Runtime: runtime, Networks: NetworkConfig{Prefix: "gordon"}, StrictProfile: true}, zerowrap.Default())
 	_, err := svc.createAndStart(t.Context(), "blog", "rev-1", pinnedService{name: "web", spec: domain.AppService{Name: "web"}}, "op-1", nil)
 	require.ErrorIs(t, err, assert.AnError)
+}
+
+// TestCreateAndStart_PublishesAppQualifiedNames proves what each service is
+// called on each network: the bare name stays on the app private network.
+func TestCreateAndStart_PublishesAppQualifiedNames(t *testing.T) {
+	membership := func(network string, services []string, aliases ...string) domain.AppSharedNetwork {
+		return domain.AppSharedNetwork{Network: network, Services: services, Aliases: aliases}
+	}
+	db := []string{"db"}
+	for name, tc := range map[string]struct {
+		app, hostname string
+		memberships   []domain.AppSharedNetwork
+		names         map[string][]string
+	}{
+		"first app": {
+			app: "blog", hostname: "blog--db",
+			memberships: []domain.AppSharedNetwork{membership("backend", db)},
+			names:       map[string][]string{"backend": {"blog--db"}},
+		},
+		"second app with the same service name": {
+			app: "shop", hostname: "shop--db",
+			memberships: []domain.AppSharedNetwork{membership("backend", db)},
+			names:       map[string][]string{"backend": {"shop--db"}},
+		},
+		"aliases per network": {
+			app: "blog", hostname: "blog--db",
+			memberships: []domain.AppSharedNetwork{membership("backend", db, "primary"), membership("reporting", db, "warehouse")},
+			names:       map[string][]string{"backend": {"blog--db", "primary"}, "reporting": {"blog--db", "warehouse"}},
+		},
+		"stored multi-service alias is not published": {
+			app: "blog", hostname: "blog--db",
+			memberships: []domain.AppSharedNetwork{membership("backend", []string{"db", "web"}, "primary")},
+			names:       map[string][]string{"backend": {"blog--db"}},
+		},
+		"no shared network": {app: "blog", hostname: "db"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := outmocks.NewMockAppState(t)
+			runtime := outmocks.NewMockContainerRuntime(t)
+			state.EXPECT().LoadOwnership(mock.Anything, tc.app).
+				Return(domain.AppOwnership{App: tc.app, ID: "app-1"}, nil).Once()
+			runtime.EXPECT().ListNetworks(mock.Anything).Return([]*domain.NetworkInfo{}, nil).Once()
+			runtime.EXPECT().CreateNetwork(mock.Anything, mock.Anything, mock.Anything).Return(nil).Times(1 + len(tc.names))
+			runtime.EXPECT().CreateContainer(mock.Anything, mock.MatchedBy(func(cfg *domain.ContainerConfig) bool {
+				return cfg.Hostname == tc.hostname && slices.Equal(cfg.Aliases, db) &&
+					cfg.NetworkMode == domain.AppPrivateNetworkName("gordon", "app-1")
+			})).Return(&domain.Container{ID: "c-1"}, nil).Once()
+			for network, names := range tc.names {
+				runtime.EXPECT().ConnectContainerToNetwork(mock.Anything, "c-1", domain.AppSharedNetworkName("gordon", network), names).
+					Return(nil).Once()
+			}
+
+			svc := networkTestService(t, state, runtime, NetworkConfig{Prefix: "gordon"}, ResourceLimits{})
+			_, err := svc.prepareCandidate(t.Context(), tc.app, "rev-1", pinnedService{
+				name: "db", spec: domain.AppService{Name: "db"}, sharedNetworks: tc.memberships,
+			}, "op-1", nil)
+			require.NoError(t, err)
+		})
+	}
 }

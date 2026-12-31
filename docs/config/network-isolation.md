@@ -35,9 +35,9 @@ Until an app is migrated, its containers keep external egress. Check a network w
 
 ## Service-to-Service Networking
 
-Every app container joins an incarnation-owned private network. Services of the same app communicate over that network and can resolve each other by service alias.
+Every app container joins an incarnation-owned private network. Services of the same app communicate over that network and can resolve each other by service name.
 
-Different apps are isolated by default: a container on one app network cannot reach another app's network. Cross-app communication happens only when both services declare the same `[[network.shared]]` membership, which attaches the explicitly enrolled containers to a shared network.
+Different apps are isolated by default: a container on one app network cannot reach another app's network. Cross-app communication happens only when both services declare the same `[[network.shared]]` membership, which attaches the explicitly enrolled containers to a shared network. Across apps, use `<app>--<service>` or a declared alias: bare service names do not resolve on shared networks. See [Names on Shared Networks](./apps.md#names-on-shared-networks).
 
 Readiness helpers never join shared networks and exist only on the target app's private network.
 

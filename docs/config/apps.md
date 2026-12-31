@@ -214,7 +214,31 @@ TLS applies to public interfaces only; an internal interface never declares `tls
 
 Each app gets a private network automatically. `[[network.shared]]` adds services to named shared networks, created/reused only within verified Gordon ownership. Deploy adds AND removes memberships without disconnecting unrelated services.
 
-Services of the same app communicate over that private network and resolve each other by service alias. Different apps are isolated by default; cross-app traffic requires both services to declare the same `[[network.shared]]` membership. See [Network Isolation](./network-isolation.md).
+Services of the same app communicate over that private network and resolve each other by service name. Different apps are isolated by default; cross-app traffic requires both services to declare the same `[[network.shared]]` membership. See [Network Isolation](./network-isolation.md).
+
+### Names on Shared Networks
+
+On a shared network, a service answers to:
+
+- `<app>--<service>`, with `.` and `_` in the service name written as `-`. A name longer than 63 characters is cut and ends with a hash.
+- the `aliases` of the membership.
+
+The bare service name resolves only inside the app. A service on a shared network also has `<app>--<service>` as its container hostname; other services keep the service name as hostname.
+
+```toml
+[[network.shared]]
+network = "backend"
+services = ["db"]
+aliases = ["primary-db"]   # in app "blog": other apps use blog--db or primary-db
+```
+
+Alias rules:
+
+- `aliases` needs a membership with exactly one service.
+- An alias is a DNS label, listed once, without `--`.
+- An alias cannot be the name of another service of the app. The enrolled service's own name is allowed.
+- An app declares one `[[network.shared]]` block per network.
+- A published name belongs to one app on a network. An alias cannot be a name that another app publishes there, or the name of a service of another app that joins the network.
 
 ## Telemetry
 

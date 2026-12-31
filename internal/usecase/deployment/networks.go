@@ -46,8 +46,19 @@ type appNetworks struct {
 
 // sharedNetwork ties a declared membership to its derived runtime name.
 type sharedNetwork struct {
-	declared string
-	runtime  string
+	membership domain.AppSharedNetwork
+	runtime    string
+}
+
+// containerHostname is the hostname a service's container is created with.
+// Engines publish the hostname on every joined network, so a service on a
+// shared network takes its app-qualified name; the bare service name stays an
+// alias on the private network only.
+func containerHostname(app, service string, memberships []domain.AppSharedNetwork) string {
+	if len(memberships) == 0 {
+		return service
+	}
+	return domain.AppServiceNetworkName(app, service)
 }
 
 // resolveAppNetworks derives runtime network names from the app UUID and
@@ -59,8 +70,8 @@ func (s *Service) resolveAppNetworks(appID string, memberships []domain.AppShare
 	resolved := appNetworks{private: domain.AppPrivateNetworkName(prefix, appID)}
 	for _, membership := range memberships {
 		resolved.shared = append(resolved.shared, sharedNetwork{
-			declared: membership.Network,
-			runtime:  domain.AppSharedNetworkName(prefix, membership.Network),
+			membership: membership,
+			runtime:    domain.AppSharedNetworkName(prefix, membership.Network),
 		})
 	}
 	return resolved
@@ -88,7 +99,7 @@ func (s *Service) ensureAppNetworks(ctx context.Context, app, appID string, nets
 		return err
 	}
 	for _, shared := range nets.shared {
-		if err := s.ensureNetwork(ctx, byName, shared.runtime, domain.AppSharedNetworkLabels(shared.declared)); err != nil {
+		if err := s.ensureNetwork(ctx, byName, shared.runtime, domain.AppSharedNetworkLabels(shared.membership.Network)); err != nil {
 			return err
 		}
 	}
@@ -157,10 +168,12 @@ func (s *Service) preflightNetworks(ctx context.Context, appID string, services 
 // connectSharedNetworks attaches a created container to every declared
 // shared network. The private network is attached at create through
 // NetworkMode; shared memberships are explicit so an app joins only the
-// networks its manifest declares.
-func (s *Service) connectSharedNetworks(ctx context.Context, containerID string, nets appNetworks) error {
+// networks its manifest declares, where it answers only to its app-qualified
+// name and declared aliases.
+func (s *Service) connectSharedNetworks(ctx context.Context, containerID, app, service string, nets appNetworks) error {
 	for _, shared := range nets.shared {
-		if err := s.deps.Runtime.ConnectContainerToNetwork(ctx, containerID, shared.runtime); err != nil {
+		names := domain.SharedNetworkNames(app, service, shared.membership)
+		if err := s.deps.Runtime.ConnectContainerToNetwork(ctx, containerID, shared.runtime, names); err != nil {
 			return fmt.Errorf("deployment: connect %s to network %q: %w", containerID, shared.runtime, err)
 		}
 	}

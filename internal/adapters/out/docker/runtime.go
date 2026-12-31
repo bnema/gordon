@@ -807,6 +807,7 @@ func (r *Runtime) InspectContainer(ctx context.Context, containerID string) (*do
 		Image:        resp.Config.Image,
 		ImageID:      resp.Image,
 		Name:         name,
+		Hostname:     resp.Config.Hostname,
 		Status:       string(resp.State.Status),
 		ExitCode:     resp.State.ExitCode,
 		Ports:        ports,
@@ -2163,7 +2164,7 @@ func (r *Runtime) NetworkExists(ctx context.Context, name string) (bool, error) 
 }
 
 // ConnectContainerToNetwork connects a container to a network.
-func (r *Runtime) ConnectContainerToNetwork(ctx context.Context, containerName, networkName string) error {
+func (r *Runtime) ConnectContainerToNetwork(ctx context.Context, containerName, networkName string, aliases []string) error {
 	ctx = zerowrap.CtxWithFields(ctx, map[string]any{
 		zerowrap.FieldLayer:   "adapter",
 		zerowrap.FieldAdapter: "docker",
@@ -2175,7 +2176,7 @@ func (r *Runtime) ConnectContainerToNetwork(ctx context.Context, containerName, 
 
 	_, err := r.client.NetworkConnect(ctx, networkName, client.NetworkConnectOptions{
 		Container:      containerName,
-		EndpointConfig: &network.EndpointSettings{},
+		EndpointConfig: &network.EndpointSettings{Aliases: aliases},
 	})
 	if err != nil {
 		return log.WrapErr(err, "failed to connect container to network")
