@@ -142,7 +142,7 @@ func renderSetImageRevertWarning(out io.Writer, reverts []dto.AppSetImageRevertD
 func setImageOrigin(r dto.AppSetImageRevertDTO) string {
 	origin := "set-image, " + r.Revision
 	if r.Principal != "" {
-		origin += " by " + r.Principal
+		origin += " by " + sanitizeErrorText(r.Principal)
 	}
 	if !r.ChangedAt.IsZero() {
 		origin += " at " + r.ChangedAt.UTC().Format(time.RFC3339)

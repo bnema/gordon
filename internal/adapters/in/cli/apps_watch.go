@@ -140,7 +140,7 @@ func handlePollError(ctx context.Context, progressOut io.Writer, app, key string
 			key, app, *transient, err, operationResumeCommand(app, key))
 	}
 	if werr := cliWriteLine(progressOut, cliRenderWarning(fmt.Sprintf(
-		"operation watch: transient polling error (%d/%d): %v", *transient, operationPollMaxTransientErrors, err))); werr != nil {
+		"operation watch: transient polling error (%d/%d): %s", *transient, operationPollMaxTransientErrors, sanitizeErrorText(err.Error())))); werr != nil {
 		return werr
 	}
 	if werr := waitOperationPoll(ctx); werr != nil {
@@ -205,9 +205,9 @@ func renderOperationProgress(out io.Writer, op *dto.AppDeployResponse) error {
 	if step, ok := activeOperationStep(op.Steps); ok {
 		detail = fmt.Sprintf("%s %s: %s", op.Status, step.ID, step.State)
 		if step.Error != "" {
-			detail += ": " + sanitizeTerminalText(step.Error)
+			detail += ": " + sanitizeErrorText(step.Error)
 		} else if step.Detail != "" {
-			detail += ": " + sanitizeTerminalText(step.Detail)
+			detail += ": " + sanitizeErrorText(step.Detail)
 		}
 	}
 	return cliWriteLine(out, cliRenderMeta("op "+op.Op+":", detail))

@@ -190,7 +190,7 @@ gordon apps (apply, deploy, lifecycle).`,
 			if len(restartRequired) == 0 {
 				return nil
 			}
-			return cliWriteLine(cmd.OutOrStdout(), cliRenderWarning("Not in force until Gordon restarts: "+strings.Join(restartRequired, ", ")))
+			return cliWriteLine(cmd.OutOrStdout(), cliRenderWarning("Not in force until Gordon restarts: "+sanitizeErrorText(strings.Join(restartRequired, ", "))))
 		},
 	}
 }

@@ -52,6 +52,19 @@ func TestParseDeepSecretKeyCostsLittleMemory(t *testing.T) {
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(256<<20))
 }
 
+// Known fields must not cost memory for the names above them: a long service
+// name is above every entry of its lists.
+func TestParseLongServiceNameCostsLittleMemory(t *testing.T) {
+	name := strings.Repeat("s", 100_000)
+	manifest := []byte("name=\"a\"\n[services." + name + "]\nimage=\"i:1\"\nhttp=[" + strings.Repeat("{port=1},", 2000) + "]")
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, _, err := Parse(manifest, "")
+	runtime.ReadMemStats(&after)
+	require.ErrorIs(t, err, domain.ErrInvalidAppSpec)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(32<<20))
+}
+
 // A field name is accepted only where the decoder also reads it.
 func TestParseFieldNameCase(t *testing.T) {
 	const head = "name=\"a\"\n[services.web]\nimage=\"i:1\"\n"
