@@ -46,7 +46,7 @@ gordon images push [image] [options]
 | `--build-arg` | Additional build args (repeatable, `KEY=VALUE`) |
 | `--tag` | Override pushed version tag (default: tag ref from CI, then `git describe --tags --dirty`) |
 | `--remote, -r` | Remote name or URL (e.g., prod, https://gordon.mydomain.com) |
-| `--token` | Stored authentication token for remote |
+| `--token-file` | Read the remote authentication token from a mode 0600 file |
 | `--oidc-audience` | Audience requested from the runner ID token endpoint; overrides `GORDON_OIDC_AUDIENCE` |
 
 ### Description

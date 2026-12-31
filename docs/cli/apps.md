@@ -8,7 +8,9 @@ Without a reachable daemon the commands fail with `daemon-unavailable`
 instead of writing locally. Mutations are idempotent: every request carries a
 client-generated key, and the daemon binds that key to the exact request.
 Repeating a key replays the recorded result; reusing it for a different request
-is refused. An interrupted operation is never executed twice, so an ambiguous
+is refused. Gordon keeps the last 200 finished operations of each app, and an
+older key starts a new operation. For a late set-image retry, send
+`--expected-revision` so that it cannot deploy an old image again. An interrupted operation is never executed twice, so an ambiguous
 outcome is re-queried by key before any retry (never retry under a fresh
 key). Unknown apps are reported as `app not found` and create no state.
 
@@ -176,7 +178,9 @@ gordon apps operations show APP --key KEY [--json]
 Recovers one operation journal entry by its client-generated request key.
 `--key` is required. Use it to re-query an ambiguous mutation outcome before
 retrying: repeating the same key replays the recorded result, while a key
-reused for a different request is refused.
+reused for a different request is refused. Only the last 200 finished operations
+of an app are kept. For a late set-image retry, use
+[`expected_revision`](../deployment/generic-ci.md#http-results-and-retries).
 
 ### Flags
 
