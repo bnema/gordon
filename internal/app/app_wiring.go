@@ -142,6 +142,7 @@ func (si *serviceInit) initApps() error {
 	appSvcImpl := newAppDaemonService(si.ctx, store, si.svc.appDeploySvc, appsecrets.NewStore(si.log), si.log).
 		WithResourceLimits(limits).
 		WithInstallation(si.svc.installation.Load).
+		WithReadiness(si.svc.appDeploySvc.Prepared).
 		WithGCBarrier(si.svc.gcBarrier).
 		WithImagePolicy(si.svc.ImagePolicy).
 		WithBindPolicies(mountPolicies).
