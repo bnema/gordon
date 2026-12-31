@@ -294,7 +294,7 @@ func (s *Service) inventoryRepository(repository string) ([]pruneguard.RegistryT
 
 	sort.Strings(tagNames)
 	candidates := make([]pruneguard.RegistryTagCandidate, 0, len(tagNames))
-	var gaps []domain.InventoryGap
+	gaps := s.unindexedTagGaps(repository, tagNames)
 	for _, tagName := range tagNames {
 		ref := domain.RegistryTagRef{Repository: repository, Tag: tagName}
 		if !ref.Valid() {
@@ -355,6 +355,36 @@ func (s *Service) inventoryRepository(repository string) ([]pruneguard.RegistryT
 		candidates = append(candidates, candidate)
 	}
 	return candidates, gaps
+}
+
+// unindexedTagGaps reports every stored tag the tags index does not list. Its
+// content is in use, but no retention decision or closure walk would see it.
+func (s *Service) unindexedTagGaps(repository string, indexed []string) []domain.InventoryGap {
+	files, err := s.manifestStorage.ListTagFiles(repository)
+	if err != nil {
+		return []domain.InventoryGap{{
+			Source: domain.InventorySourceRegistry,
+			Reason: domain.PruneReasonUnknownInventory,
+			Detail: "list tag files failed for " + repository + ": " + gapErrorText(err),
+		}}
+	}
+
+	listed := make(map[string]struct{}, len(indexed))
+	for _, tag := range indexed {
+		listed[tag] = struct{}{}
+	}
+	sort.Strings(files)
+	var gaps []domain.InventoryGap
+	for _, tag := range files {
+		if _, ok := listed[tag]; !ok {
+			gaps = append(gaps, domain.InventoryGap{
+				Source: domain.InventorySourceRegistry,
+				Reason: domain.PruneReasonUnknownInventory,
+				Detail: "tag missing from the tags index, push it again: " + repository + ":" + tag,
+			})
+		}
+	}
+	return gaps
 }
 
 // buildRetainedClosure walks the transitive reference set of every

@@ -210,6 +210,12 @@ type fakeManifestStorage struct {
 	modTimeErrs           map[string]error
 	getErrs               map[string]error
 	reads                 map[string]int
+	tagFiles              map[string][]string
+	tagFilesErr           error
+}
+
+func (f *fakeManifestStorage) ListTagFiles(name string) ([]string, error) {
+	return f.tagFiles[name], f.tagFilesErr
 }
 
 type fakeBlobStorage struct {

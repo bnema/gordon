@@ -124,15 +124,10 @@ func (s *ManifestStorage) PutManifest(name, reference, contentType string, data 
 			Msg("failed to store manifest content type")
 	}
 
-	// Update tags list
+	// Prune treats a tag missing from the list as unreferenced content, so the
+	// push fails and the client retries it.
 	if err := s.updateTagsList(name, reference); err != nil {
-		s.log.Warn().
-			Str(zerowrap.FieldLayer, "adapter").
-			Str(zerowrap.FieldAdapter, "filesystem").
-			Err(err).
-			Str("name", name).
-			Str("reference", reference).
-			Msg("failed to update tags list")
+		return fmt.Errorf("failed to update tags list: %w", err)
 	}
 
 	// Mirror tag-addressed manifests under their content digest so
@@ -228,6 +223,34 @@ func (s *ManifestStorage) ListTags(name string) ([]string, error) {
 		return nil, fmt.Errorf("failed to parse tags file: %w", err)
 	}
 
+	return tags, nil
+}
+
+// ListTagFiles returns the tags that have a stored manifest file. Content
+// type sidecars, digest manifests and temporary files are not tags.
+func (s *ManifestStorage) ListTagFiles(name string) ([]string, error) {
+	tagsPath, err := s.getTagsPath(name)
+	if err != nil {
+		return nil, fmt.Errorf("invalid path: %w", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(filepath.Dir(tagsPath), "manifests"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read manifests directory: %w", err)
+	}
+
+	tags := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		file := entry.Name()
+		if entry.IsDir() || strings.HasSuffix(file, ".contenttype") ||
+			validation.IsDigest(file) || validation.ValidateReference(file) != nil {
+			continue
+		}
+		tags = append(tags, file)
+	}
 	return tags, nil
 }
 

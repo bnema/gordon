@@ -77,6 +77,10 @@ type ManifestStorage interface {
 	// ListTags returns all tags for a repository.
 	ListTags(name string) ([]string, error)
 
+	// ListTagFiles returns the tags that have a stored manifest, whether or
+	// not the tags index lists them.
+	ListTagFiles(name string) ([]string, error)
+
 	// ListRepositories returns all repository names.
 	ListRepositories() ([]string, error)
 
