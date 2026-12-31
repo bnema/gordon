@@ -23,7 +23,7 @@ type Input struct {
 	ExternalRoutes  map[string]string
 	NetworkServices []NetworkServiceConfig
 	Services        []domain.StandaloneService
-	// ManagementHosts are the configured Gordon and CI hosts. They must be
+	// ManagementHosts are the served registry and CI hosts. They must be
 	// served somewhere, never on every entrypoint by default.
 	ManagementHosts []string
 }
@@ -220,7 +220,7 @@ func checkManagementEntryPoint(input Input) error {
 		return nil
 	}
 	if _, err := RouteEntryPoint(input.EntryPoints); err != nil {
-		return fmt.Errorf("server.gordon_domain and server.ci_domain need an entrypoint: %w; name one %q or set http_routes = true", err, DefaultEdgeEntryPointName)
+		return fmt.Errorf("server.registry_domain (or server.gordon_domain) and server.ci_domain need an entrypoint: %w; name one %q or set http_routes = true", err, DefaultEdgeEntryPointName)
 	}
 	return nil
 }

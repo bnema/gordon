@@ -42,7 +42,7 @@ func applyTrafficRuntimeConfig(ctx context.Context, manager *trafficadapter.Mana
 		ExternalRoutes:  configSvc.GetExternalRoutes(),
 		NetworkServices: cfg.NetworkServices,
 		Services:        standaloneServices,
-		ManagementHosts: []string{cfg.Server.GordonDomain, cfg.Server.CIDomain},
+		ManagementHosts: servedManagementHosts(cfg),
 	})
 	if err != nil {
 		return fmt.Errorf("build traffic graph: %w", err)
@@ -58,6 +58,19 @@ func applyTrafficRuntimeConfig(ctx context.Context, manager *trafficadapter.Mana
 		return fmt.Errorf("apply traffic graph: %w", err)
 	}
 	return nil
+}
+
+// servedManagementHosts lists the management hosts the proxy answers: the
+// registry domain, which also carries the admin API, and the CI domain. Legacy
+// registry domains are not served, and neither is the registry domain while
+// authentication is disabled.
+func servedManagementHosts(cfg Config) []string {
+	hosts := []string{cfg.Server.CIDomain}
+	if cfg.Auth.Enabled {
+		registryDomain, _ := resolveRegistryDomains(cfg)
+		hosts = append(hosts, registryDomain)
+	}
+	return hosts
 }
 
 // addAppL4Routes adds the app TCP and UDP routes to the configured graph. An

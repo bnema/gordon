@@ -27,13 +27,11 @@ func installationInterfaces(cfg Config, external map[string]string) *domain.Inst
 	owned.OwnHost(cfg.Server.CIDomain, "server.ci_domain")
 	owned.OwnHost(cfg.Server.GordonDomain, "server.gordon_domain")
 
-	// A passthrough name conflicts only on the entrypoint that serves app
-	// hosts. An ambiguous one is reported when the graph is built.
-	if routeEntryPoint, err := traffic.RouteEntryPoint(cfg.EntryPoints); err == nil {
-		for _, router := range cfg.Traffic.TLS.Routers {
-			if router.EntryPoint == routeEntryPoint {
-				owned.OwnPassthroughSNI(router.SNI, router.Name)
-			}
+	// A passthrough name shadows an app host on every entrypoint that serves
+	// hosts.
+	for _, router := range cfg.Traffic.TLS.Routers {
+		if traffic.ServesHTTPRoutes(cfg.EntryPoints, router.EntryPoint) {
+			owned.OwnPassthroughSNI(router.SNI, router.Name)
 		}
 	}
 	for _, router := range slices.Concat(cfg.Traffic.TCP.Routers, cfg.Traffic.UDP.Routers) {
