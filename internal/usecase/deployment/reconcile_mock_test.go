@@ -195,9 +195,8 @@ func TestReconcileRunning_StartsExitedExactIDThenVerifiesAndPublishes(t *testing
 	state.EXPECT().RegisterBackendBinds(mock.Anything, mock.MatchedBy(func(claims []domain.AppListenerReservation) bool {
 		return len(claims) == 1 && claims[0].Port == 32771 && claims[0].ContainerID == "c-1"
 	})).Return(nil).Once()
-	state.EXPECT().SaveActive(mock.Anything, mock.MatchedBy(func(a domain.AppActive) bool {
-		return a.Services["web"].BackendBinds[8080] == 32771
-	})).Return(nil).Once()
+	state.EXPECT().SetServiceBinds(mock.Anything, mock.Anything, "web", mock.Anything, mock.Anything,
+		map[int]int{8080: 32771}, map[int]int{}).Return(nil).Once()
 
 	var probedURL string
 	svc := recoveringService(t, state, runtime, traffic, func(_ context.Context, url, _ string) (int, error) {
@@ -345,9 +344,8 @@ func TestReconcileRunning_NativeRestartRefreshesChangedBinds(t *testing.T) {
 	runtime.EXPECT().GetContainerBackendBinds(mock.Anything, "c-1", mock.Anything).
 		Return([]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 32799, Protocol: domain.NetworkProtocolTCP}}, nil).Once()
 	state.EXPECT().RegisterBackendBinds(mock.Anything, mock.Anything).Return(nil).Once()
-	state.EXPECT().SaveActive(mock.Anything, mock.MatchedBy(func(a domain.AppActive) bool {
-		return a.Services["web"].BackendBinds[8080] == 32799
-	})).Return(nil).Once()
+	state.EXPECT().SetServiceBinds(mock.Anything, mock.Anything, "web", mock.Anything, mock.Anything,
+		map[int]int{8080: 32799}, map[int]int{}).Return(nil).Once()
 
 	svc := recoveringService(t, state, runtime, traffic, nil)
 	require.NoError(t, svc.ReconcileRunning(ctx))
@@ -430,7 +428,7 @@ func TestReconcileRunning_OneFailureDoesNotBlockLaterApps(t *testing.T) {
 	runtime.EXPECT().GetContainerBackendBinds(mock.Anything, "c-good", mock.Anything).
 		Return([]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 32771, Protocol: domain.NetworkProtocolTCP}}, nil).Once()
 	state.EXPECT().RegisterBackendBinds(mock.Anything, mock.Anything).Return(nil).Once()
-	state.EXPECT().SaveActive(mock.Anything, mock.Anything).Return(nil).Once()
+	state.EXPECT().SetServiceBinds(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 
 	svc := recoveringService(t, state, runtime, traffic, nil)
 	err := svc.ReconcileRunning(ctx)
@@ -481,7 +479,7 @@ func TestReconcileRunning_RetriesWithdrawalBeforeAnyLaterPublication(t *testing.
 	runtime.EXPECT().UpdateRestartPolicy(mock.Anything, mock.Anything, domain.RestartPolicyAlways).Return(nil).Maybe()
 	runtime.EXPECT().StartContainer(mock.Anything, "c-1").Return(nil).Once()
 	runtime.EXPECT().GetContainerHealthStatus(mock.Anything, "c-1").Return("", false, nil).Once()
-	state.EXPECT().SaveActive(mock.Anything, mock.Anything).Return(nil).Once()
+	state.EXPECT().SetServiceBinds(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 
 	svc := recoveringService(t, state, runtime, traffic, nil)
 	require.Error(t, svc.ReconcileRunning(ctx))
@@ -518,7 +516,7 @@ func TestReconcileRunning_RebuildFailureDoesNotRestartHealthyContainer(t *testin
 	runtime.EXPECT().GetContainerBackendBinds(mock.Anything, "c-1", mock.Anything).
 		Return([]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 32771, Protocol: domain.NetworkProtocolTCP}}, nil).Once()
 	state.EXPECT().RegisterBackendBinds(mock.Anything, mock.Anything).Return(nil).Once()
-	state.EXPECT().SaveActive(mock.Anything, mock.Anything).Return(nil).Once()
+	state.EXPECT().SetServiceBinds(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 
 	svc := recoveringService(t, state, runtime, traffic, nil)
 	err := svc.ReconcileRunning(ctx)

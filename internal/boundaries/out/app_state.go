@@ -83,6 +83,13 @@ type AppState interface {
 	// still be withdrawn. A service without binds is not an error.
 	ClearServiceBinds(ctx context.Context, app, service string) error
 
+	// SetServiceBinds records the backend binds of one service in ACTIVE, only
+	// while ACTIVE names that container and effective revision; otherwise it
+	// fails with ErrAppStateConflict. Like ClearServiceBinds it changes nothing
+	// else, so an app with an unreadable record can stay routed. Claims are
+	// registered separately, before.
+	SetServiceBinds(ctx context.Context, app, service, containerID, revision string, tcp, udp map[int]int) error
+
 	// CheckReadable fails with ErrAppStateCorrupt when a record that new
 	// work on the app depends on cannot be decoded. An unknown app passes.
 	CheckReadable(ctx context.Context, app string) error

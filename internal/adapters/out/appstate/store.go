@@ -1782,26 +1782,50 @@ func replaceActiveBindsLocked(tx *bolt.Tx, app string, live []domain.AppBackendB
 	return syncReservationsLocked(tx, bucket, app)
 }
 
-// ClearServiceBinds implements out.AppState. It does not recompute the public
-// reservations, which do not depend on backend binds.
+// ClearServiceBinds implements out.AppState.
 func (s *Store) ClearServiceBinds(ctx context.Context, app, service string) error {
+	return s.updateServiceBinds(ctx, app, service, func(svc *domain.AppEffectiveService) (bool, error) {
+		if len(svc.BackendBinds) == 0 && len(svc.UDPBackendBinds) == 0 {
+			return false, nil
+		}
+		svc.BackendBinds, svc.UDPBackendBinds = nil, nil
+		return true, nil
+	})
+}
+
+// SetServiceBinds implements out.AppState.
+func (s *Store) SetServiceBinds(ctx context.Context, app, service, containerID, revision string, tcp, udp map[int]int) error {
+	return s.updateServiceBinds(ctx, app, service, func(svc *domain.AppEffectiveService) (bool, error) {
+		// A service ACTIVE does not name has no container either.
+		if svc.Container != containerID || svc.EffectiveRevision != revision {
+			return false, fmt.Errorf("appstate: app %q service %q generation changed: %w", app, service, domain.ErrAppStateConflict)
+		}
+		svc.BackendBinds, svc.UDPBackendBinds = tcp, udp
+		return true, nil
+	})
+}
+
+// updateServiceBinds rewrites one service of ACTIVE without recomputing the
+// public reservations, which do not depend on backend binds. It reads no other
+// record. change gets the zero value for an unknown service.
+func (s *Store) updateServiceBinds(ctx context.Context, app, service string, change func(*domain.AppEffectiveService) (bool, error)) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
 	return s.updateApp(app, func(tx *bolt.Tx) error {
 		bucket, err := appBucket(tx, app, false)
-		if err != nil || bucket == nil {
+		if err != nil {
 			return err
 		}
 		var active domain.AppActive
 		if _, err := getRecord(bucket, keyActive, &active, "active"); err != nil {
 			return err
 		}
-		svc, ok := active.Services[service]
-		if !ok || len(svc.BackendBinds) == 0 && len(svc.UDPBackendBinds) == 0 {
-			return nil
+		svc := active.Services[service]
+		changed, err := change(&svc)
+		if err != nil || !changed {
+			return err
 		}
-		svc.BackendBinds, svc.UDPBackendBinds = nil, nil
 		active.Services[service] = svc
 		return putRecord(bucket, keyActive, active)
 	})

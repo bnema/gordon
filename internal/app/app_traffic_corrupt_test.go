@@ -48,6 +48,13 @@ func corruptStore(t *testing.T, record string) *appstate.Store {
 	require.NoError(t, err)
 	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket([]byte("apps")).Bucket([]byte("blog"))
+		if record == "apply intent" {
+			intents, err := bucket.CreateBucketIfNotExists([]byte("intents"))
+			if err != nil {
+				return err
+			}
+			return intents.Put([]byte("apply-broken"), []byte("{nope"))
+		}
 		if record == "effective revision" {
 			return bucket.Bucket([]byte("revisions")).Put([]byte("rev-1"), []byte("{nope"))
 		}
@@ -112,32 +119,6 @@ func TestAppTrafficPublisher_WithdrawsAppWithUnreadableRecord(t *testing.T) {
 	}
 }
 
-// A container that restarted on another port cannot have it recorded while a
-// record is unreadable: the old port must not stay published.
-func TestReconcileRunning_UnpublishesOldPortOfAppWithUnreadableRecord(t *testing.T) {
-	for _, record := range []string{"desired", "effective revision"} {
-		t.Run(record, func(t *testing.T) {
-			ctx := context.Background()
-			store, publisher, index := publishedCorruptApp(t, record)
-			runtime := outmocks.NewMockContainerRuntime(t)
-			runtime.EXPECT().InspectContainer(mock.Anything, "c-1").
-				Return(&domain.Container{ID: "c-1", Status: "running", StartedAt: time.Now()}, nil)
-			runtime.EXPECT().IsContainerRunning(mock.Anything, "c-1").Return(true, nil).Maybe()
-			runtime.EXPECT().GetContainerHealthStatus(mock.Anything, "c-1").Return("", false, nil).Maybe()
-			runtime.EXPECT().GetContainerBackendBinds(mock.Anything, "c-1", mock.Anything).
-				Return([]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 43000, Protocol: domain.NetworkProtocolTCP}}, nil).Maybe()
-			svc := deployment.NewService(deployment.Deps{State: store, Runtime: runtime, Traffic: publisher}, zerowrap.Default())
-
-			err := svc.ReconcileRunning(ctx)
-
-			require.ErrorIs(t, err, domain.ErrAppStateCorrupt)
-			assert.Zero(t, resolvedPort(index))
-			require.NoError(t, publisher.RebuildTraffic(ctx))
-			assert.Zero(t, resolvedPort(index))
-		})
-	}
-}
-
 // ACTIVE can become unreadable while the daemon runs. Its binds cannot be
 // cleared then, so the app must leave the live routes, and only that app.
 func TestAppTrafficPublisher_UnroutesAppWhoseActiveBecameUnreadable(t *testing.T) {
@@ -189,5 +170,62 @@ func TestAppTrafficPublisher_UnroutesAppWhoseActiveBecameUnreadable(t *testing.T
 			require.ErrorIs(t, err, domain.ErrAppStateCorrupt)
 			assert.ErrorIs(t, err, assert.AnError)
 		})
+	}
+}
+
+const healthyPort, newPort = 42001, 43000
+
+// After a restart of Gordon, recovery verifies every app anew. An app whose
+// binds can be read and written stays online, on its current port only.
+func TestReconcile_KeepsAppWithUnreadableRecordOnline(t *testing.T) {
+	for _, record := range []string{"desired", "apply intent", "effective revision"} {
+		for name, port := range map[string]int{"same port": oldPort, "new port after a restart": newPort} {
+			t.Run(record+"/"+name, func(t *testing.T) {
+				ctx := context.Background()
+				store := corruptStore(t, record)
+				shop := domain.AppService{Name: "web", HTTP: []domain.AppHTTPInterface{{Host: "shop.example.com", Port: 8080}}}
+				require.NoError(t, store.AcceptApply(ctx, domain.AppApplyIntent{
+					Intent: "apply-1", App: "shop", Revision: "rev-1",
+					Spec: domain.AppSpec{Name: "shop", Services: []domain.AppService{shop}},
+				}))
+				require.NoError(t, store.SaveActive(ctx, domain.AppActive{App: "shop", Services: map[string]domain.AppEffectiveService{
+					"web": {Container: "c-2", EffectiveRevision: "rev-1", Spec: shop, BackendBinds: map[int]int{8080: healthyPort}},
+				}}))
+
+				current, startedAt := oldPort, time.Now().Add(-time.Hour)
+				runtime := outmocks.NewMockContainerRuntime(t)
+				for container, bound := range map[string]*int{"c-1": &current, "c-2": new(healthyPort)} {
+					runtime.EXPECT().InspectContainer(mock.Anything, container).RunAndReturn(func(context.Context, string) (*domain.Container, error) {
+						return &domain.Container{ID: container, Status: "running", StartedAt: startedAt}, nil
+					}).Maybe()
+					runtime.EXPECT().IsContainerRunning(mock.Anything, container).Return(true, nil).Maybe()
+					runtime.EXPECT().GetContainerHealthStatus(mock.Anything, container).Return("", false, nil).Maybe()
+					runtime.EXPECT().GetContainerBackendBinds(mock.Anything, container, mock.Anything).RunAndReturn(
+						func(context.Context, string, []domain.ContainerBackendPort) ([]domain.ContainerBackendBind, error) {
+							return []domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: *bound, Protocol: domain.NetworkProtocolTCP}}, nil
+						}).Maybe()
+				}
+				index := apptraffic.NewHostIndex()
+				publisher := newReadyTrafficPublisher(&services{
+					appState: store, appActivator: apptraffic.NewActivator(zerowrap.Default()), appHostIndex: index,
+				}, edgeConfig())
+				publisher.applyGraph = func(context.Context, Config, appHostRoutes) error { return nil }
+				svc := deployment.NewService(deployment.Deps{State: store, Runtime: runtime, Traffic: publisher}, zerowrap.Default())
+
+				// The boot start is an operation, which the broken app refuses.
+				_ = svc.ReconcileBoot(ctx)
+				if port != current {
+					current, startedAt = port, time.Now()
+				}
+				for range 2 {
+					require.NoError(t, svc.ReconcileRunning(ctx))
+					require.NoError(t, publisher.RebuildTraffic(ctx))
+					assert.Equal(t, port, resolvedPort(index))
+					healthy, _, ok := index.LookupRoute("shop.example.com")
+					require.True(t, ok)
+					assert.Equal(t, healthyPort, healthy.Port)
+				}
+			})
+		}
 	}
 }

@@ -880,10 +880,9 @@ func (s *Service) revalidateAndPersistRecoveredBinds(ctx context.Context, app, n
 		return nil, nil, fmt.Errorf("deployment: app %q service %q generation changed during recovery: %w", app, name, domain.ErrAppStateConflict)
 	}
 	if !equalBinds(binds, recorded.BackendBinds) || !equalBinds(udpBinds, recorded.UDPBackendBinds) {
-		recorded.BackendBinds = binds
-		recorded.UDPBackendBinds = udpBinds
-		active.Services[name] = recorded
-		if err := s.deps.State.SaveActive(ctx, active); err != nil {
+		// Only the binds are written: SaveActive would also recompute the
+		// reservations, and an unreadable record would keep the app offline.
+		if err := s.deps.State.SetServiceBinds(ctx, app, name, eff.Container, eff.EffectiveRevision, binds, udpBinds); err != nil {
 			return nil, nil, fmt.Errorf("deployment: persist recovered binds: %w", err)
 		}
 	}
