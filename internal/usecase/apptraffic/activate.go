@@ -206,8 +206,7 @@ func (a *Activator) RebuildHostIndex(
 	for _, app := range slices.Sorted(maps.Keys(actives)) {
 		entries, err := Project(app, actives[app], entrypoints, source)
 		if err != nil {
-			a.log.Warn().Err(err).Str("app", app).Msg("apptraffic: app is not routed, it does not fit the installation config")
-			continue
+			a.log.Warn().Err(err).Str("app", app).Msg("apptraffic: interfaces are not routed, they do not fit the installation config")
 		}
 		projected = append(projected, entries...)
 	}
@@ -219,7 +218,7 @@ func (a *Activator) RebuildHostIndex(
 
 // admitEntries drops the entries that collide with the installation config or
 // with an entry kept before them. Between two apps, the first one in name order
-// that has a backend wins.
+// that has a backend or a handover hold wins.
 func (a *Activator) admitEntries(projected []RouteEntry, installation *domain.InstallationInterfaces) []RouteEntry {
 	kept := make([]RouteEntry, 0, len(projected))
 	holders := map[string]int{}
@@ -237,7 +236,7 @@ func (a *Activator) admitEntries(projected []RouteEntry, installation *domain.In
 			continue
 		}
 		dropped := entry
-		if entry.Backend.Resolved() && !kept[at].Backend.Resolved() {
+		if serves(entry) && !serves(kept[at]) {
 			dropped, kept[at] = kept[at], entry
 		}
 		a.log.Warn().Str("app", dropped.App).Str("service", dropped.Service).Str("router", dropped.RouterName).
@@ -245,6 +244,9 @@ func (a *Activator) admitEntries(projected []RouteEntry, installation *domain.In
 	}
 	return kept
 }
+
+// serves reports whether an entry takes traffic, now or after its handover.
+func serves(entry RouteEntry) bool { return entry.Backend.Resolved() || entry.Held() }
 
 func checkInstalled(entry RouteEntry, installation *domain.InstallationInterfaces) error {
 	publish := net.JoinHostPort(entry.BindIP, strconv.Itoa(entry.BindPort))

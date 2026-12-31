@@ -82,8 +82,8 @@ func TestRebuildExcludesOnlyCollidingApps(t *testing.T) {
 		return ok
 	}
 	require.False(t, routed("ci.example.com"))
-	require.False(t, routed("stale.example.com"))
-	for _, host := range []string{"first.example.com", "second.example.com", "victim.example.com"} {
+	// Only the interface on the removed entrypoint is left out, not its app.
+	for _, host := range []string{"first.example.com", "second.example.com", "stale.example.com", "victim.example.com"} {
 		require.True(t, routed(host), host)
 	}
 	require.Len(t, index.L4Entries(), 1)

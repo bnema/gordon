@@ -13,7 +13,7 @@ import (
 
 // TestAppL4TCPUdpRoundTrip proves one applied graph relays TCP and UDP
 // simultaneously through distinct entrypoints to distinct loopback
-// backends: the app-plane shape (service:<app>--<svc>:<kind>-<port>)
+// backends: the app-plane shape (service:<app>/<svc>:<kind>-<port>-<entrypoint>)
 // round-trips end to end on both protocols.
 func TestAppL4TCPUdpRoundTrip(t *testing.T) {
 	tcpBackend := startTCPEchoServer(t, 0)
@@ -35,12 +35,12 @@ func TestAppL4TCPUdpRoundTrip(t *testing.T) {
 			{Name: "udp", Address: freeUDPAddress(t), Protocol: domain.EntryPointProtocolUDP},
 		},
 		Routers: []domain.TrafficRouter{
-			{Name: "app-game--server--tcp-9000", EntryPoint: "tcp", Protocol: domain.RouterProtocolTCP, Service: "service:game--server:tcp-9000"},
-			{Name: "app-game--server--udp-9000", EntryPoint: "udp", Protocol: domain.RouterProtocolUDP, Service: "service:game--server:udp-9000"},
+			{Name: "app-game/server/tcp-9000-tcp", EntryPoint: "tcp", Protocol: domain.RouterProtocolTCP, Service: "service:game/server:tcp-9000-tcp"},
+			{Name: "app-game/server/udp-9000-udp", EntryPoint: "udp", Protocol: domain.RouterProtocolUDP, Service: "service:game/server:udp-9000-udp"},
 		},
 		Services: []domain.TrafficService{
-			{Name: "service:game--server:tcp-9000", Backends: []domain.TrafficBackend{tcpAddr}},
-			{Name: "service:game--server:udp-9000", Backends: []domain.TrafficBackend{udpAddr}},
+			{Name: "service:game/server:tcp-9000-tcp", Backends: []domain.TrafficBackend{tcpAddr}},
+			{Name: "service:game/server:udp-9000-udp", Backends: []domain.TrafficBackend{udpAddr}},
 		},
 	}
 	require.NoError(t, graph.Validate())
