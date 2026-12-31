@@ -13,6 +13,7 @@ import (
 
 	"bnema.dev/zerowrap"
 
+	gordonhttp "github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	"github.com/bnema/gordon/internal/adapters/in/http/middleware"
 	"github.com/bnema/gordon/internal/adapters/in/sourcelimit"
 	"github.com/bnema/gordon/internal/boundaries/in"
@@ -112,7 +113,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Hosts belong to one entrypoint, whose trusted_cidrs must not be bypassed
 	// through another one.
 	if r.Context().Value(noRoutesKey{}) != nil {
-		h.log.Debug().Str(zerowrap.FieldHost, host).Msg("request refused: this entrypoint serves no host")
+		h.log.Debug().Str(zerowrap.FieldHost, gordonhttp.LogValue(host)).Msg("request refused: this entrypoint serves no host")
 		proxyError(w, "404 page not found", http.StatusNotFound)
 		return
 	}
@@ -135,9 +136,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := zerowrap.CtxWithFields(r.Context(), map[string]any{
 		zerowrap.FieldLayer:    "adapter",
 		zerowrap.FieldAdapter:  "http",
-		zerowrap.FieldMethod:   r.Method,
-		zerowrap.FieldPath:     r.URL.Path,
-		zerowrap.FieldHost:     r.Host,
+		zerowrap.FieldMethod:   gordonhttp.LogMethod(r.Method),
+		zerowrap.FieldPath:     gordonhttp.LogValue(r.URL.Path),
+		zerowrap.FieldHost:     gordonhttp.LogValue(r.Host),
 		zerowrap.FieldClientIP: clientIP,
 	})
 	r = r.WithContext(ctx)
@@ -156,7 +157,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.registryHandler == nil {
 			// Auth is disabled: the registry is local-only and never
 			// reachable through public ingress.
-			log.Warn().Str(zerowrap.FieldHost, host).Msg("registry request denied: authentication disabled")
+			log.Warn().Str(zerowrap.FieldHost, gordonhttp.LogValue(host)).Msg("registry request denied: authentication disabled")
 			proxyError(w, "404 page not found", http.StatusNotFound)
 			return
 		}
@@ -176,7 +177,7 @@ func (h *Handler) serveTarget(w http.ResponseWriter, r *http.Request) {
 	host := normalizeRequestHost(r.Host)
 
 	// Get target for this domain
-	log.Debug().Str("resolving_target_for", host).Msg("looking up proxy target")
+	log.Debug().Str("resolving_target_for", gordonhttp.LogValue(host)).Msg("looking up proxy target")
 	target, err := h.proxySvc.GetTarget(ctx, host)
 	if err != nil {
 		logTargetError(log, err)
@@ -220,11 +221,11 @@ func normalizeRequestHost(host string) string {
 func logTargetError(log zerowrap.Logger, err error) {
 	switch {
 	case errors.Is(err, domain.ErrTargetUnavailable):
-		log.Warn().Err(err).Msg("app target unavailable")
+		log.Warn().Err(gordonhttp.LogError(err)).Msg("app target unavailable")
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		log.Debug().Err(err).Msg("client canceled while resolving target")
+		log.Debug().Err(gordonhttp.LogError(err)).Msg("client canceled while resolving target")
 	default:
-		log.Warn().Err(err).Msg("no route found for domain")
+		log.Warn().Err(gordonhttp.LogError(err)).Msg("no route found for domain")
 	}
 }
 

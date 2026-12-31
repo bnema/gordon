@@ -34,7 +34,7 @@ func loopbackOnly(next http.Handler, log zerowrap.Logger) http.Handler {
 		ip := net.ParseIP(host)
 		if ip == nil || !ip.IsLoopback() {
 			log.Warn().
-				Str("path", r.URL.Path).
+				Str("path", httphelper.LogValue(r.URL.Path)).
 				Str("remote_addr", r.RemoteAddr).
 				Msg("blocked non-loopback access on internal admin route")
 			w.Header().Set("Content-Type", "application/json")

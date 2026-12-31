@@ -67,7 +67,7 @@ func (h *Handler) admitClient(w http.ResponseWriter, clientIP string, limit int)
 	}
 	if h.clients.ShouldWarn(time.Now()) {
 		h.log.Warn().
-			Str(zerowrap.FieldClientIP, source.String()).
+			Str(zerowrap.FieldClientIP, httphelper.LogValue(source.String())).
 			Int("limit", limit).
 			Msg("client reached server.max_concurrent_requests_per_client")
 	}
@@ -91,7 +91,7 @@ func (h *Handler) admitHost(w http.ResponseWriter, r *http.Request, host string,
 			logged = "unknown"
 		}
 		h.log.Warn().
-			Str(zerowrap.FieldHost, logged).
+			Str(zerowrap.FieldHost, httphelper.LogValue(logged)).
 			Int("limit", limit).
 			Msg("host reached server.max_concurrent_requests_per_host")
 	}

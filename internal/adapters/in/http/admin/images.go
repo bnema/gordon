@@ -9,6 +9,7 @@ import (
 	"bnema.dev/zerowrap"
 
 	"github.com/bnema/gordon/internal/adapters/dto"
+	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	"github.com/bnema/gordon/internal/domain"
 )
 
@@ -93,7 +94,7 @@ func (h *Handler) handleImagesPrune(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAdminRequestSize)
 	var req dto.ImagePruneRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		log.Warn().Err(err).Msg("invalid image prune JSON")
+		log.Warn().Err(httphelper.LogError(err)).Msg("invalid image prune JSON")
 		h.sendError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}

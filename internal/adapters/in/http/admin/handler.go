@@ -16,6 +16,7 @@ import (
 	"bnema.dev/zerowrap"
 
 	"github.com/bnema/gordon/internal/adapters/dto"
+	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	"github.com/bnema/gordon/internal/boundaries/in"
 	"github.com/bnema/gordon/internal/domain"
 	"github.com/bnema/gordon/internal/usecase/registry"
@@ -190,8 +191,8 @@ func (h *Handler) handleAdminRoutes(w http.ResponseWriter, r *http.Request) {
 		zerowrap.FieldLayer:   "adapter",
 		zerowrap.FieldAdapter: "http",
 		zerowrap.FieldHandler: "admin",
-		zerowrap.FieldMethod:  r.Method,
-		zerowrap.FieldPath:    r.URL.Path,
+		zerowrap.FieldMethod:  httphelper.LogMethod(r.Method),
+		zerowrap.FieldPath:    httphelper.LogValue(r.URL.Path),
 	})
 	r = r.WithContext(ctx)
 
@@ -508,7 +509,7 @@ func (h *Handler) handleVolumeBackupStart(w http.ResponseWriter, r *http.Request
 	job, err := h.volumeBackupSvc.StartVolumeBackup(ctx, app, req.Service, req.Volume)
 	if err != nil {
 		log := zerowrap.FromCtx(ctx)
-		log.Error().Err(err).Str("app", app).Msg("volume backup start failed")
+		log.Error().Err(httphelper.LogError(err)).Str("app", httphelper.LogValue(app)).Msg("volume backup start failed")
 		if errors.Is(err, domain.ErrVolumeBackupUnavailable) {
 			h.sendError(w, http.StatusServiceUnavailable, "volume backups are disabled")
 			return
@@ -608,12 +609,12 @@ func (h *Handler) handleBackupsAppRun(w http.ResponseWriter, r *http.Request, ap
 	job, err := h.backupSvc.StartBackup(ctx, app, req.Service, req.Database)
 	if err != nil {
 		log := zerowrap.FromCtx(ctx)
-		log.Error().Err(err).Str("app", app).Msg("backup start failed")
+		log.Error().Err(httphelper.LogError(err)).Str("app", httphelper.LogValue(app)).Msg("backup start failed")
 		h.sendError(w, http.StatusInternalServerError, "failed to start backup")
 		return
 	}
 	log := zerowrap.FromCtx(ctx)
-	log.Info().Str("app", app).Str("service", job.Service).Str("database", job.DBName).
+	log.Info().Str("app", httphelper.LogValue(app)).Str("service", job.Service).Str("database", job.DBName).
 		Str("job_id", job.ID).Msg("backup started via admin API")
 
 	backup := toBackupJobResponse(ctx, job)
@@ -889,7 +890,7 @@ func (h *Handler) handleContainerLogs(w http.ResponseWriter, r *http.Request, lo
 	// Return last N lines as JSON
 	logLines, err := h.logSvc.GetContainerLogs(ctx, logDomain, lines)
 	if err != nil {
-		log.Warn().Err(err).Str("domain", logDomain).Msg("failed to get container logs")
+		log.Warn().Err(httphelper.LogError(err)).Str("domain", httphelper.LogValue(logDomain)).Msg("failed to get container logs")
 		h.sendContainerLogsError(w, logDomain, err)
 		return
 	}
@@ -977,7 +978,7 @@ func (h *Handler) streamContainerLogs(w http.ResponseWriter, r *http.Request, lo
 	// their HTTP status.
 	ch, err := h.logSvc.FollowContainerLogs(ctx, logDomain, lines)
 	if err != nil {
-		log.Warn().Err(err).Str("domain", logDomain).Msg("failed to follow container logs")
+		log.Warn().Err(httphelper.LogError(err)).Str("domain", httphelper.LogValue(logDomain)).Msg("failed to follow container logs")
 		h.sendContainerLogsError(w, logDomain, err)
 		return
 	}

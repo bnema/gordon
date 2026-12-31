@@ -377,7 +377,7 @@ max_blob_size = "1GB"  # Default
 
 ## Registry IP Allowlist
 
-The `registry_allowed_ips` setting restricts registry access to specific IPs or IP ranges. Accepts both CIDR notation (`100.64.0.0/10`) and individual IPs (`203.0.113.50`). When set, only requests from listed addresses (plus localhost) can reach registry and auth endpoints. An empty list allows all traffic (default).
+The `registry_allowed_ips` setting restricts registry access to specific IPs or IP ranges. Accepts both CIDR notation (`100.64.0.0/10`) and individual IPs (`203.0.113.50`). When set, only requests from listed addresses can reach registry and auth endpoints, apart from the localhost exception below. An empty list allows all traffic (default).
 
 ```toml
 [server]
@@ -390,7 +390,7 @@ registry_allowed_ips = [
 **Behavior:**
 - Single IPs are automatically converted to `/32` (IPv4) or `/128` (IPv6)
 - Denied requests receive `403 Forbidden`
-- Localhost (`127.0.0.0/8`, `::1`) is always allowed so Gordon can pull from its own registry
+- Localhost (`127.0.0.0/8`, `::1`) is allowed on the registry port, so Gordon can pull from its own registry. Over the public HTTP and HTTPS entrypoints it is not: a local tunnel or proxy must be listed in `api.rate_limit.trusted_proxies`, so the forwarded client is checked, or its address added to `registry_allowed_ips`
 - Respects `trusted_proxies` for accurate client IP extraction behind reverse proxies
 - Applied before rate limiting and authentication
 - Changes require a Gordon server restart; not picked up by config hot-reload

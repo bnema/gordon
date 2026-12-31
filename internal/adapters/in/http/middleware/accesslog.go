@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,8 +19,9 @@ import (
 // AccessLogger is a middleware that writes one access-log entry per HTTP request
 // to the provided writer. It runs alongside (not instead of) RequestLogger.
 //
-// When excludeHealthChecks is true, requests from the Gordon health prober
-// (UA prefix out.HealthCheckUserAgentPrefix, loopback peer) are not logged.
+// When excludeHealthChecks is true, direct loopback requests with the health
+// check User-Agent are not logged (see isLocalHealthCheck). Gordon's own prober
+// calls app backends directly and does not pass through this middleware.
 //
 // Write failures are reported as warnings through the application logger and
 // never fail the HTTP response.
@@ -39,6 +41,9 @@ func AccessLogger(writer out.AccessLogWriter, excludeHealthChecks bool, log zero
 			// original remote address before any mutation.
 			clientIP := GetClientIP(r, trustedNets)
 
+			// Decide before the inner handler can change the request.
+			skip := excludeHealthChecks && isLocalHealthCheck(r, trustedNets)
+
 			// A handler that aborts the connection panics. That request must be
 			// logged too, and the panic must continue.
 			defer func() {
@@ -46,11 +51,7 @@ func AccessLogger(writer out.AccessLogWriter, excludeHealthChecks bool, log zero
 				if panicked != nil {
 					defer panic(panicked)
 				}
-				// The User-Agent alone is client-controlled, and a loopback peer can
-				// be a local tunnel carrying public traffic: both must match, on the
-				// direct peer, or clients could stay out of the log.
-				if excludeHealthChecks && httphelper.IsLocalhostRequest(r) &&
-					strings.HasPrefix(r.UserAgent(), out.HealthCheckUserAgentPrefix) {
+				if skip {
 					return
 				}
 				writeAccessLog(writer, log, newAccessLogEntry(r, rw, start, clientIP, requestID, rw.loggedStatus(panicked)))
@@ -60,21 +61,39 @@ func AccessLogger(writer out.AccessLogWriter, excludeHealthChecks bool, log zero
 	}
 }
 
+// forwardingHeaders are set by proxies and tunnels on the requests they relay.
+var forwardingHeaders = []string{"X-Forwarded-For", "Forwarded", "X-Real-Ip", "Cf-Connecting-Ip", "Via"}
+
+// isLocalHealthCheck reports whether a request is a health check made on this
+// machine. The User-Agent is client-controlled and a loopback peer can be a
+// local tunnel or proxy carrying public traffic, so a request that was relayed,
+// or comes from a trusted proxy, never qualifies.
+func isLocalHealthCheck(r *http.Request, trustedNets []*net.IPNet) bool {
+	if !strings.HasPrefix(r.UserAgent(), out.HealthCheckUserAgentPrefix) ||
+		!httphelper.IsLocalhostRequest(r) || httphelper.IsTrustedSource(r, trustedNets) {
+		return false
+	}
+	return !slices.ContainsFunc(forwardingHeaders, func(name string) bool {
+		_, present := r.Header[name]
+		return present
+	})
+}
+
 func newAccessLogEntry(r *http.Request, rw *ResponseWriter, start time.Time, clientIP, requestID string, status int) out.AccessLogEntry {
 	// One end time for both the duration and the timestamp of the entry.
 	end := time.Now()
 	return out.AccessLogEntry{
 		Time:       end.UTC(),
 		ClientIP:   clientIP,
-		Method:     r.Method,
-		Host:       truncateLogged(r.Host),
-		Path:       truncateLogged(r.URL.Path),
-		Query:      truncateLogged(sanitizeLoggedQuery(r.URL.RawQuery)),
+		Method:     httphelper.LogMethod(r.Method),
+		Host:       httphelper.LogValue(r.Host),
+		Path:       httphelper.LogValue(r.URL.Path),
+		Query:      httphelper.LogValue(sanitizeLoggedQuery(r.URL.RawQuery)),
 		Status:     status,
 		BytesSent:  rw.BytesWritten(),
 		DurationMS: float64(end.Sub(start).Microseconds()) / 1000.0,
-		UserAgent:  truncateLogged(r.UserAgent()),
-		Referer:    truncateLogged(sanitizeLoggedReferer(r.Referer())),
+		UserAgent:  httphelper.LogValue(r.UserAgent()),
+		Referer:    httphelper.LogValue(sanitizeLoggedReferer(r.Referer())),
 		RequestID:  requestID,
 		Proto:      r.Proto,
 	}

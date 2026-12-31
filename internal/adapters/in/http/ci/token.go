@@ -11,6 +11,7 @@ import (
 	"github.com/bnema/gordon/internal/adapters/dto"
 	"github.com/bnema/gordon/internal/adapters/in/http/appapi"
 	authhttp "github.com/bnema/gordon/internal/adapters/in/http/auth"
+	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	"github.com/bnema/gordon/internal/domain"
 )
 
@@ -34,7 +35,7 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 	principal, err := h.verify(r.Context(), jwt)
 	if err != nil {
 		if errors.Is(err, domain.ErrIdentityProviderUnavailable) {
-			log.Warn().Err(err).Msg("CI token request: identity provider unavailable")
+			log.Warn().Err(httphelper.LogError(err)).Msg("CI token request: identity provider unavailable")
 			appapi.WriteError(w, err)
 			return
 		}
@@ -45,7 +46,7 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 
 	scopes, ok := h.grantedScopes(r, principal)
 	if !ok {
-		log.Warn().Str("principal", principal.String()).Msg("CI token request: no set-image policy grants the requested scope")
+		log.Warn().Str("principal", httphelper.LogValue(principal.String())).Msg("CI token request: no set-image policy grants the requested scope")
 		writeJSON(w, http.StatusForbidden, dto.ErrorResponse{Error: "forbidden: no set-image policy grants the requested scope"})
 		return
 	}
@@ -99,7 +100,7 @@ func (h *Handler) issue(w http.ResponseWriter, r *http.Request, principal domain
 	ttl := min(h.deps.Auth.GetAccessTokenTTL(), maxCIAccessTTL)
 	token, err := h.deps.Auth.GenerateCIAccessToken(r.Context(), principal, scopes, ttl)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to mint ci-access token")
+		log.Error().Err(httphelper.LogError(err)).Msg("failed to mint ci-access token")
 		writeJSON(w, http.StatusInternalServerError, dto.ErrorResponse{Error: "internal server error"})
 		return
 	}
@@ -108,7 +109,7 @@ func (h *Handler) issue(w http.ResponseWriter, r *http.Request, principal domain
 		ExpiresIn: int(ttl.Seconds()),
 		IssuedAt:  time.Now().UTC().Format(time.RFC3339),
 	})
-	log.Info().Str("principal", principal.String()).Strs("scopes", scopes).Msg("ci-access token issued")
+	log.Info().Str("principal", httphelper.LogValue(principal.String())).Strs("scopes", httphelper.LogValues(scopes)).Msg("ci-access token issued")
 }
 
 func unauthorizedBasic(w http.ResponseWriter) {
