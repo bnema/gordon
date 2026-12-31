@@ -54,4 +54,8 @@ type ProxyServiceConfig struct {
 	MaxBodySize        int64
 	MaxResponseSize    int64
 	MaxConcurrentConns int
+	// MaxRequestsPerClient and MaxRequestsPerHost are the shares of one client
+	// address and one host in the concurrent requests (0 = no limit).
+	MaxRequestsPerClient int
+	MaxRequestsPerHost   int
 }

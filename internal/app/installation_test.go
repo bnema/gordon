@@ -93,6 +93,7 @@ func TestRebuildExcludesOnlyCollidingApps(t *testing.T) {
 func TestSecondaryEntryPointServesNoHost(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{}).Maybe()
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 	proxySvc.EXPECT().IsRegistryDomain(mock.Anything).Return(true).Maybe()
 	proxySvc.EXPECT().TrackRegistryRequest().Return().Maybe()
 	proxySvc.EXPECT().ReleaseRegistryRequest().Return().Maybe()

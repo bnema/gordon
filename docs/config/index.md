@@ -221,7 +221,7 @@ A reload takes effect without waiting for open requests: they finish on the prev
 | `server.gordon_domain`, `server.legacy_registry_domains` |
 | `server.ci_domain` (adding or removing it enables or disables the CI router) |
 | `server.max_proxy_body_size`, `server.max_proxy_response_size` |
-| `server.max_concurrent_connections` |
+| `server.max_concurrent_connections`, `server.max_concurrent_requests_per_client`, `server.max_concurrent_requests_per_host` |
 | `server.max_blob_size`, `server.max_blob_chunk_size` |
 | `images.allowed_registries`, `images.require_digest` |
 | `app_mounts`, `app_devices`, `app_capabilities` |

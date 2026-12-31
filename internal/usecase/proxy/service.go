@@ -34,6 +34,9 @@ type Config struct {
 	MaxBodySize        int64 // Maximum request body size in bytes (0 = no limit)
 	MaxResponseSize    int64 // Maximum response body size in bytes (0 = no limit)
 	MaxConcurrentConns int   // Maximum concurrent proxy connections (0 = no limit)
+	// Concurrent requests of one client address and one host (0 = no limit).
+	MaxRequestsPerClient int
+	MaxRequestsPerHost   int
 }
 
 // TargetProvider resolves a canonical HTTP host to its app backend.
@@ -501,16 +504,17 @@ func (s *Service) IsKnownHost(_ context.Context, host string) bool {
 	if s.IsRegistryDomain(canonicalHost) || s.IsCIDomain(canonicalHost) {
 		return true
 	}
-	if _, ok := s.configSvc.GetExternalRoutes()[canonicalHost]; ok {
-		return true
-	}
+	// Every proxied request calls this: app hosts are looked up first, since
+	// reading the external routes copies them.
 	s.mu.RLock()
 	provider := s.appTargets
 	s.mu.RUnlock()
-	if provider == nil {
-		return false
+	if provider != nil {
+		if _, _, ok := provider.LookupRoute(canonicalHost); ok {
+			return true
+		}
 	}
-	_, _, ok = provider.LookupRoute(canonicalHost)
+	_, ok = s.configSvc.GetExternalRoutes()[canonicalHost]
 	return ok
 }
 
@@ -556,6 +560,9 @@ func (s *Service) ProxyConfig() in.ProxyServiceConfig {
 		MaxBodySize:        s.config.MaxBodySize,
 		MaxResponseSize:    s.config.MaxResponseSize,
 		MaxConcurrentConns: s.config.MaxConcurrentConns,
+
+		MaxRequestsPerClient: s.config.MaxRequestsPerClient,
+		MaxRequestsPerHost:   s.config.MaxRequestsPerHost,
 	}
 }
 

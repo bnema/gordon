@@ -285,15 +285,16 @@ func (s stubAppTargets) LookupRoute(host string) (domain.AppBackend, time.Time, 
 
 func (s stubAppTargets) Changed() <-chan struct{} { return nil }
 
-// countingAppTargets records every app host lookup.
+// countingAppTargets records every target resolution. Only a resolution asks
+// for Changed: the host share also looks hosts up, on every request.
 type countingAppTargets struct {
 	stubAppTargets
 	lookups *atomic.Int32
 }
 
-func (c countingAppTargets) LookupRoute(host string) (domain.AppBackend, time.Time, bool) {
+func (c countingAppTargets) Changed() <-chan struct{} {
 	c.lookups.Add(1)
-	return c.stubAppTargets.LookupRoute(host)
+	return c.stubAppTargets.Changed()
 }
 
 func TestCreateHTTPHandlers_HTTPSProxyAllowlist(t *testing.T) {

@@ -41,6 +41,8 @@ type Config struct {
 		MaxBlobSize           string   `mapstructure:"max_blob_size"`           // e.g., "1GB", "2GB"
 		MaxProxyResponseSize  string   `mapstructure:"max_proxy_response_size"` // e.g., "1GB", "0" for no limit
 		MaxConcurrentConns    int      `mapstructure:"max_concurrent_connections"`
+		MaxRequestsPerClient  int      `mapstructure:"max_concurrent_requests_per_client"`
+		MaxRequestsPerHost    int      `mapstructure:"max_concurrent_requests_per_host"`
 		RegistryAllowedIPs    []string `mapstructure:"registry_allowed_ips"`
 		ProxyAllowedIPs       []string `mapstructure:"proxy_allowed_ips"`
 		RegistryListenAddr    string   `mapstructure:"registry_listen_address"`
@@ -490,7 +492,9 @@ func loadConfig(v *viper.Viper, configPath string) error {
 	v.SetDefault("telemetry.logs", true)
 	v.SetDefault("telemetry.trace_sample_rate", 1.0)
 
-	v.SetDefault("server.max_concurrent_connections", -1) // -1 = use default (10000), 0 = no limit
+	v.SetDefault("server.max_concurrent_connections", -1)         // -1 = use default (10000), 0 = no limit
+	v.SetDefault("server.max_concurrent_requests_per_client", -1) // -1 = 5% of the total, 0 = no limit
+	v.SetDefault("server.max_concurrent_requests_per_host", -1)   // -1 = 80% of the total, 0 = no limit
 	v.SetDefault("server.registry_allowed_ips", []string{})
 	v.SetDefault("server.proxy_allowed_ips", []string{})
 	v.SetDefault("server.registry_listen_address", "")
