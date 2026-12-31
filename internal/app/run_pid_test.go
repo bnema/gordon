@@ -6,44 +6,46 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
+	"bnema.dev/zerowrap"
 	"github.com/stretchr/testify/require"
 )
 
-func TestFindRunningPidFileInLocations_PrefersLiveProcessOverStale(t *testing.T) {
-	tmpDir := t.TempDir()
-	staleFile := filepath.Join(tmpDir, "stale.pid")
-	liveFile := filepath.Join(tmpDir, "live.pid")
+// A link or a loose file left in the runtime directory must not receive the
+// credentials or keep its mode.
+func TestRuntimeFilesReplaceExistingPaths(t *testing.T) {
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	dir := filepath.Join(runtimeDir, "gordon")
+	require.NoError(t, os.Mkdir(dir, 0o777))
+	require.NoError(t, os.Chmod(dir, 0o777))
+	outside := filepath.Join(t.TempDir(), "outside")
+	require.NoError(t, os.WriteFile(outside, []byte("untouched"), 0o600))
+	require.NoError(t, os.Symlink(outside, filepath.Join(dir, internalCredentialsFile)))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "gordon.pid"), nil, 0o666))
 
-	require.NoError(t, os.WriteFile(staleFile, []byte("999999"), 0600))
-	myPid := os.Getpid()
-	require.NoError(t, os.WriteFile(liveFile, []byte(strconv.Itoa(myPid)), 0600))
+	require.NoError(t, persistInternalCredentials("user", "password"))
+	pidFile := createPidFile(zerowrap.Default())
+	require.Equal(t, filepath.Join(dir, "gordon.pid"), pidFile)
 
-	path, pid, err := findRunningPidFileInLocations([]string{staleFile, liveFile})
+	data, err := os.ReadFile(outside)
 	require.NoError(t, err)
-	assert.Equal(t, liveFile, path)
-	assert.Equal(t, myPid, pid)
+	require.Equal(t, "untouched", string(data))
+	for _, path := range []string{dir, filepath.Join(dir, internalCredentialsFile), pidFile} {
+		info, err := os.Lstat(path)
+		require.NoError(t, err)
+		require.Zero(t, info.Mode().Perm()&0o077, path)
+		require.Zero(t, info.Mode()&os.ModeSymlink, path)
+	}
+	creds, err := GetInternalCredentials()
+	require.NoError(t, err)
+	require.Equal(t, "password", creds.Password)
+	pid, err := os.ReadFile(pidFile)
+	require.NoError(t, err)
+	require.Equal(t, strconv.Itoa(os.Getpid()), string(pid))
 
-	_, statErr := os.Stat(staleFile)
-	assert.True(t, os.IsNotExist(statErr))
-}
-
-func TestFindRunningPidFileInLocations_RemovesInvalidAndReturnsError(t *testing.T) {
-	tmpDir := t.TempDir()
-	invalidFile := filepath.Join(tmpDir, "invalid.pid")
-
-	require.NoError(t, os.WriteFile(invalidFile, []byte("not-a-pid"), 0600))
-
-	_, _, err := findRunningPidFileInLocations([]string{invalidFile})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "stale gordon PID file")
-
-	_, statErr := os.Stat(invalidFile)
-	assert.True(t, os.IsNotExist(statErr))
-}
-
-func TestFindRunningPidFileInLocations_NoFiles(t *testing.T) {
-	_, _, err := findRunningPidFileInLocations([]string{})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "gordon PID file not found")
+	removePidFile(pidFile, zerowrap.Default())
+	cleanupInternalCredentials()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
