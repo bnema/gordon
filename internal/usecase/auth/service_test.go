@@ -624,8 +624,8 @@ func TestService_RevokeAllTokens(t *testing.T) {
 		ctx := testContext()
 		count, err := svc.RevokeAllTokens(ctx)
 
-		// Should not return error, but count only successful revokes
-		require.NoError(t, err)
+		// The other tokens are revoked, and the failure is reported
+		require.ErrorContains(t, err, "revoke failed")
 		assert.Equal(t, 2, count)
 	})
 }

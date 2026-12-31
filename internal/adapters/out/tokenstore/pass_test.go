@@ -92,6 +92,7 @@ func newTestPassStore() *PassStore {
 		tokenCache: make(map[string]*cachedToken),
 		revokedSet: make(map[string]struct{}),
 		revokedTTL: time.Minute,
+		tokenTTL:   time.Minute,
 	}
 }
 
@@ -110,8 +111,9 @@ func TestPassStore_GetToken_CacheHit(t *testing.T) {
 
 	store.cacheMu.Lock()
 	store.tokenCache["test-subject"] = &cachedToken{
-		jwt:   expectedJWT,
-		token: expectedToken,
+		jwt:      expectedJWT,
+		token:    expectedToken,
+		loadedAt: time.Now(),
 	}
 	store.cacheMu.Unlock()
 
@@ -126,9 +128,10 @@ func TestPassStore_GetToken_CacheHit(t *testing.T) {
 }
 
 func TestPassStore_GetToken_CacheMiss_ReturnsNotFound(t *testing.T) {
+	setupFakePass(t)
 	store := newTestPassStore()
 
-	// Cache miss should try to call pass (which will fail in test env)
+	// A cache miss asks pass, which reports the entry as missing
 	_, _, err := store.GetToken(context.Background(), "nonexistent")
 
 	// Should return ErrTokenNotFound since pass won't have this token
@@ -186,7 +189,7 @@ func TestPassStore_CacheUpdate_OnSave(t *testing.T) {
 
 	// Simulate what SaveToken does to the cache
 	store.cacheMu.Lock()
-	store.tokenCache[token.Subject] = &cachedToken{jwt: jwt, token: token}
+	store.tokenCache[token.Subject] = &cachedToken{jwt: jwt, token: token, loadedAt: time.Now()}
 	store.cacheMu.Unlock()
 
 	// Verify cache was updated - subsequent GetToken should hit cache
@@ -203,8 +206,9 @@ func TestPassStore_CacheClear_OnDelete(t *testing.T) {
 	// Pre-populate cache
 	store.cacheMu.Lock()
 	store.tokenCache["to-delete"] = &cachedToken{
-		jwt:   "some-jwt",
-		token: &domain.Token{ID: "id", Subject: "to-delete"},
+		jwt:      "some-jwt",
+		token:    &domain.Token{ID: "id", Subject: "to-delete"},
+		loadedAt: time.Now(),
 	}
 	store.cacheMu.Unlock()
 
@@ -234,8 +238,9 @@ func TestPassStore_GetToken_ConcurrentAccess(t *testing.T) {
 
 	store.cacheMu.Lock()
 	store.tokenCache["concurrent-subject"] = &cachedToken{
-		jwt:   expectedJWT,
-		token: expectedToken,
+		jwt:      expectedJWT,
+		token:    expectedToken,
+		loadedAt: time.Now(),
 	}
 	store.cacheMu.Unlock()
 
@@ -452,6 +457,23 @@ show)
   fi
   cat "$f"
   ;;
+ls)
+  if [ -e "$DATA/FAIL_LS" ]; then
+    echo "gpg: something failed" >&2
+    exit 2
+  fi
+  if [ -e "$DATA/EMPTY_LS" ]; then
+    echo "$1"
+    exit 0
+  fi
+  names="$(cd "$DATA" && ls | sed -n 's/^gordon_registry_tokens_//p')"
+  if [ -z "$names" ]; then
+    echo "Error: $1 is not in the password store." >&2
+    exit 1
+  fi
+  echo "$1"
+  echo "$names" | sed 's/^/├── /'
+  ;;
 insert)
   [ "$1" = "-m" ] && shift
   [ "$1" = "-f" ] && shift
@@ -490,6 +512,92 @@ func TestPassStore_IsRevoked_PicksUpCrossProcessRevoke(t *testing.T) {
 	revoked, err = storeA.IsRevoked(ctx, "tok-1")
 	require.NoError(t, err)
 	assert.True(t, revoked)
+}
+
+func passToken(id string) *domain.Token {
+	return &domain.Token{ID: id, Subject: "ci-bot", Scopes: []string{"push"}, IssuedAt: time.Now()}
+}
+
+// The CLI replaces tokens in its own process: the daemon must follow it, or a
+// replaced (possibly leaked) token keeps working until a restart.
+func TestPassStore_GetToken_PicksUpCrossProcessReplacement(t *testing.T) {
+	setupFakePass(t)
+	ctx := context.Background()
+	daemon, cli := newTestPassStore(), newTestPassStore()
+	daemon.tokenTTL = 10 * time.Millisecond
+
+	require.NoError(t, cli.SaveToken(ctx, passToken("old"), "jwt-old"))
+	_, token, err := daemon.GetToken(ctx, "ci-bot")
+	require.NoError(t, err)
+	assert.Equal(t, "old", token.ID)
+
+	require.NoError(t, cli.SaveToken(ctx, passToken("new"), "jwt-new"))
+	time.Sleep(30 * time.Millisecond)
+	jwt, token, err := daemon.GetToken(ctx, "ci-bot")
+	require.NoError(t, err)
+	assert.Equal(t, "new", token.ID)
+	assert.Equal(t, "jwt-new", jwt)
+}
+
+// An expiry extension of a replaced token must not restore it.
+func TestPassStore_UpdateTokenExpiry_RefusesReplacedToken(t *testing.T) {
+	setupFakePass(t)
+	ctx := context.Background()
+	daemon, cli := newTestPassStore(), newTestPassStore()
+
+	require.NoError(t, cli.SaveToken(ctx, passToken("old"), "jwt-old"))
+	_, _, err := daemon.GetToken(ctx, "ci-bot")
+	require.NoError(t, err)
+	require.NoError(t, cli.SaveToken(ctx, passToken("new"), "jwt-new"))
+
+	require.Error(t, daemon.UpdateTokenExpiry(ctx, passToken("old"), "jwt-old-extended"))
+	_, token, err := newTestPassStore().GetToken(ctx, "ci-bot")
+	require.NoError(t, err)
+	assert.Equal(t, "new", token.ID)
+}
+
+func TestPassStore_GetToken_ReadFailureAfterExpiryFailsClosed(t *testing.T) {
+	dataDir := setupFakePass(t)
+	ctx := context.Background()
+	store := newTestPassStore()
+	require.NoError(t, store.SaveToken(ctx, passToken("old"), "jwt-old"))
+	store.tokenTTL = 0
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "FAIL"), nil, 0o600))
+
+	_, _, err := store.GetToken(ctx, "ci-bot")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, domain.ErrTokenNotFound, "a backend failure is not a missing token")
+}
+
+// "Nothing stored" and "could not read the store" must stay distinct: a bulk
+// revocation relies on it.
+func TestPassStore_ListTokens_ReportsFailures(t *testing.T) {
+	dataDir := setupFakePass(t)
+	ctx := context.Background()
+	store := newTestPassStore()
+
+	tokens, err := store.ListTokens(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, tokens)
+
+	require.NoError(t, store.SaveToken(ctx, passToken("tok"), "jwt"))
+	tokens, err = store.ListTokens(ctx)
+	require.NoError(t, err)
+	require.Len(t, tokens, 1)
+
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "FAIL_LS"), nil, 0o600))
+	_, err = store.ListTokens(ctx)
+	require.Error(t, err)
+
+	require.NoError(t, os.Remove(filepath.Join(dataDir, "FAIL_LS")))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "EMPTY_LS"), nil, 0o600))
+	_, err = store.ListTokens(ctx)
+	require.Error(t, err)
+
+	require.NoError(t, os.Remove(filepath.Join(dataDir, "EMPTY_LS")))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "FAIL"), nil, 0o600))
+	_, err = store.ListTokens(ctx)
+	require.Error(t, err)
 }
 
 func TestPassStore_IsRevoked_MissingEntry(t *testing.T) {

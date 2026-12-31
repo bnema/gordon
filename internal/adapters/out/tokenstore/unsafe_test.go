@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -74,5 +76,26 @@ func TestUnsafeStoreRevokeConcurrentNoLoss(t *testing.T) {
 		if !revoked {
 			t.Errorf("token %q should be revoked but IsRevoked returned false", id)
 		}
+	}
+}
+
+// A token file that cannot be read may still hold a valid token, so a bulk
+// revocation has to learn about it.
+func TestUnsafeStore_ListTokens_ReportsUnreadableFiles(t *testing.T) {
+	store := newTestUnsafeStore(t)
+	ctx := context.Background()
+	if err := store.SaveToken(ctx, &domain.Token{ID: "good", Subject: "good"}, "jwt"); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(store.dataDir, unsafeTokenDir, "bad.json")
+	if err := os.WriteFile(bad, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tokens, err := store.ListTokens(ctx)
+	if err == nil {
+		t.Fatal("expected an error for the unreadable token file")
+	}
+	if len(tokens) != 1 || tokens[0].ID != "good" {
+		t.Fatalf("readable tokens must still be returned, got %v", tokens)
 	}
 }

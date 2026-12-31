@@ -137,6 +137,8 @@ Registry scopes: `push`, `pull`, `push,pull`
 
 Admin scopes: `admin:*:*`, `admin:apps:read`, `admin:apps:write`, `admin:config:read`, `admin:config:write`, `admin:status:read`, `admin:logs:read`, `admin:volumes:read`, `admin:volumes:write`
 
+A full registry scope such as `repository:myapp:pull,push` is stored as written, and `--repo` does not apply to it.
+
 Combine scopes with commas:
 
 ```bash
@@ -314,13 +316,22 @@ echo "$GORDON_TOKEN" | docker login -u ci-bot --password-stdin registry.mydomain
 
 ### Token Rotation
 
+Gordon keeps one token per subject. Generating a token for an existing subject replaces the previous one, which stops working within a few seconds.
+
 ```bash
-# Generate new token
+# Immediate replacement, for example after a leak
 gordon auth token generate --subject ci-bot --expiry 0
+```
 
-# Update CI secrets with new token
+To keep both tokens valid while you update your CI secrets, use a new subject:
 
-# Revoke old token
+```bash
+# Generate the next token
+gordon auth token generate --subject ci-bot-2 --expiry 0
+
+# Update CI secrets with the new token and username
+
+# Revoke the old token
 gordon auth token revoke <old-token-id>
 ```
 

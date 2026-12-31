@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -139,7 +140,8 @@ func (s *UnsafeStore) GetToken(_ context.Context, subject string) (string, *doma
 	return data.JWT, token, nil
 }
 
-// ListTokens returns all stored tokens from files.
+// ListTokens returns all stored tokens from files. When some files cannot be
+// read it returns the readable tokens together with an error.
 func (s *UnsafeStore) ListTokens(_ context.Context) ([]domain.Token, error) {
 	tokenDir := filepath.Join(s.dataDir, unsafeTokenDir)
 
@@ -152,6 +154,7 @@ func (s *UnsafeStore) ListTokens(_ context.Context) ([]domain.Token, error) {
 	}
 
 	var tokens []domain.Token
+	var failures []error
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
@@ -162,12 +165,14 @@ func (s *UnsafeStore) ListTokens(_ context.Context) ([]domain.Token, error) {
 		dataJSON, err := os.ReadFile(tokenFile)
 		if err != nil {
 			s.log.Warn().Err(err).Str("file", entry.Name()).Msg("failed to read token file")
+			failures = append(failures, fmt.Errorf("read token file %s: %w", entry.Name(), err))
 			continue
 		}
 
 		var data unsafeTokenData
 		if err := json.Unmarshal(dataJSON, &data); err != nil {
 			s.log.Warn().Err(err).Str("file", entry.Name()).Msg("failed to unmarshal token data")
+			failures = append(failures, fmt.Errorf("parse token file %s: %w", entry.Name(), err))
 			continue
 		}
 
@@ -184,7 +189,7 @@ func (s *UnsafeStore) ListTokens(_ context.Context) ([]domain.Token, error) {
 		tokens = append(tokens, token)
 	}
 
-	return tokens, nil
+	return tokens, errors.Join(failures...)
 }
 
 // Revoke adds token ID to revocation list file.

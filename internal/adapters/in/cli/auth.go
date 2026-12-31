@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -438,50 +440,51 @@ func runShowInternalAuth(out io.Writer) error {
 	return cliWriteLine(out, "\nThese credentials are sensitive and intended only for server-local recovery.")
 }
 
-// runTokenGenerate generates a new authentication token.
+// scopeActions lists the actions a comma may add to a preceding v2 scope.
+var scopeActions = map[string][]string{
+	domain.ScopeTypeRepository: {"push", "pull", "*"},
+	domain.ScopeTypeAdmin:      {"read", "write"},
+}
+
 // parseAndConvertScopes parses a comma-separated scope string and converts
-// simple scopes (push, pull, *) to Docker v2 format (repository:*:action).
+// simple scopes (push, pull, *) to Docker v2 format (repository:<repo>:action).
+// Commas also separate the actions of one v2 scope, so an action following
+// "repository:app:pull" extends that scope and never the --repo default.
 func parseAndConvertScopes(scopesStr, repo string) ([]string, error) {
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
 		return nil, fmt.Errorf("repository name cannot be empty")
 	}
 
-	rawScopes := strings.Split(scopesStr, ",")
-	for i := range rawScopes {
-		rawScopes[i] = strings.TrimSpace(rawScopes[i])
-	}
-
-	// Check if scopes are already in v2 format (contain colons)
-	hasSimpleScope := false
-	for _, s := range rawScopes {
-		if !strings.Contains(s, ":") && (s == "push" || s == "pull" || s == "*") {
-			hasSimpleScope = true
-			break
-		}
-	}
-
-	if !hasSimpleScope {
-		return rawScopes, nil
-	}
-
-	// Convert simple scopes to v2 format: repository:<repo>:push,pull
-	var scopes []string
-	var actions []string
-	for _, s := range rawScopes {
-		if s == "push" || s == "pull" || s == "*" {
-			actions = append(actions, s)
-		} else {
-			// Keep non-simple scopes as-is (e.g., admin scopes)
+	var scopes, simple []string
+	lastType := ""
+	for raw := range strings.SplitSeq(scopesStr, ",") {
+		s := strings.TrimSpace(raw)
+		switch {
+		case strings.Contains(s, ":"):
+			parsed, err := domain.ParseScope(s)
+			if err != nil {
+				return nil, err
+			}
+			lastType = parsed.Type
 			scopes = append(scopes, s)
+		case slices.Contains(scopeActions[lastType], s):
+			scopes[len(scopes)-1] += "," + s
+		case s == "*" && lastType != "":
+			return nil, fmt.Errorf("ambiguous scope %q after %q: put it first or write it in full", s, scopes[len(scopes)-1])
+		case s == "push" || s == "pull" || s == "*":
+			simple = append(simple, s)
+		default:
+			return nil, fmt.Errorf("unknown scope %q", s)
 		}
 	}
-	if len(actions) > 0 {
-		scopes = append(scopes, "repository:"+repo+":"+strings.Join(actions, ","))
+	if len(simple) > 0 {
+		scopes = append(scopes, "repository:"+repo+":"+strings.Join(simple, ","))
 	}
 	return scopes, nil
 }
 
+// runTokenGenerate generates a new authentication token.
 func runTokenGenerate(subject, scopesStr, expiryStr, cliConfigPath, repo string, out io.Writer, rawOut, jsonOut bool) error {
 	cfg, err := loadAuthConfig(cliConfigPath)
 	if err != nil {
@@ -557,7 +560,10 @@ func runTokenList(cliConfigPath string, out io.Writer, jsonOut bool) error {
 	ctx := context.Background()
 	tokens, err := authSvc.ListTokens(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to list tokens: %w", err)
+		err = fmt.Errorf("the token list is incomplete: %w", err)
+		if len(tokens) == 0 {
+			return err
+		}
 	}
 
 	if len(tokens) == 0 {
@@ -584,7 +590,7 @@ func runTokenList(cliConfigPath string, out io.Writer, jsonOut bool) error {
 				"revoked":     t.Revoked,
 			})
 		}
-		return writeJSON(out, payload)
+		return errors.Join(writeJSON(out, payload), err)
 	}
 
 	fmt.Printf("%-36s  %-20s  %-20s  %-10s\n", "ID", "Subject", "Expires", "Revoked")
@@ -602,7 +608,7 @@ func runTokenList(cliConfigPath string, out io.Writer, jsonOut bool) error {
 		fmt.Printf("%-36s  %-20s  %-20s  %-10s\n", t.ID, t.Subject, expiry, revoked)
 	}
 
-	return nil
+	return err
 }
 
 // runTokenRevoke revokes a token by ID.
@@ -643,7 +649,7 @@ func runTokenRevokeAll(cliConfigPath string) error {
 	ctx := context.Background()
 	count, err := authSvc.RevokeAllTokens(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to revoke tokens: %w", err)
+		return fmt.Errorf("revocation is incomplete, %d token(s) revoked: %w", count, err)
 	}
 
 	if count == 0 {
