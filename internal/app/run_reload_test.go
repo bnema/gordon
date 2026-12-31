@@ -310,7 +310,7 @@ func TestReloadCoordinator_ApplyLoadedConfig_KeepsStartupHandoverLimits(t *testi
 // newTestServices wires the serialized traffic publisher the reload hook
 // requires. Tests that omit app state still exercise the graph apply.
 func newTestServices(svc *services) *services {
-	svc.appTrafficPublisher = newAppTrafficPublisher(svc, Config{})
+	svc.appTrafficPublisher = newReadyTrafficPublisher(svc, Config{})
 	return svc
 }
 

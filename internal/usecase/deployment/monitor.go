@@ -326,6 +326,9 @@ func (s *Service) recordVerifiedExecution(app, service string, result ServiceRes
 // pulls, creates, or removes a container, and never starts a
 // container whose ID is absent from ACTIVE. Every app is attempted;
 // failures are aggregated so one failing app cannot hide the others.
+//
+// While the boot preparation has not succeeded, the pass retries it first and
+// does nothing else if it fails again.
 func (s *Service) ReconcileRunning(ctx context.Context) error {
 	ctx = zerowrap.CtxWithFields(ctx, map[string]any{
 		zerowrap.FieldLayer:   "usecase",
@@ -333,6 +336,9 @@ func (s *Service) ReconcileRunning(ctx context.Context) error {
 	})
 	if s.deps.State == nil {
 		return nil
+	}
+	if err := s.retryBootPreparation(ctx); err != nil {
+		return err
 	}
 	apps, err := s.deps.State.ListApps(ctx)
 	if err != nil {
@@ -350,6 +356,24 @@ func (s *Service) ReconcileRunning(ctx context.Context) error {
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// retryBootPreparation prepares a daemon whose boot preparation failed, and
+// publishes the apps on the first success. A failed publication only warns:
+// the pass that follows publishes each service it verifies.
+func (s *Service) retryBootPreparation(ctx context.Context) error {
+	if s.Prepared() {
+		return nil
+	}
+	if err := s.PrepareBoot(ctx); err != nil {
+		return err
+	}
+	if s.deps.Traffic != nil {
+		if err := s.deps.Traffic.RebuildTraffic(ctx); err != nil {
+			s.log.Warn().Err(err).Msg("deployment: failed to publish apps after boot preparation")
+		}
+	}
+	return nil
 }
 
 // reconcileAppRunning recovers one app. A busy app (an in-flight user

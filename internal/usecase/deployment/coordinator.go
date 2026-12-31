@@ -13,6 +13,9 @@ import (
 type appCoordinator struct {
 	mu    sync.Mutex
 	locks map[string]chan struct{}
+	// admit refuses a blocking acquisition, and so every app mutation, while
+	// the daemon is not ready for it. Nil admits everything.
+	admit func() error
 }
 
 func newAppCoordinator() *appCoordinator {
@@ -34,6 +37,11 @@ func (c *appCoordinator) lockFor(app string) chan struct{} {
 // acquire blocks until the app lock is held or ctx ends. The returned
 // release must be called exactly once by the holder.
 func (c *appCoordinator) acquire(ctx context.Context, app string) (func(), error) {
+	if c.admit != nil {
+		if err := c.admit(); err != nil {
+			return nil, err
+		}
+	}
 	c.mu.Lock()
 	ch := c.lockFor(app)
 	c.mu.Unlock()

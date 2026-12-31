@@ -96,7 +96,7 @@ func TestReconcileBoot_ContinuesAfterAppFailure(t *testing.T) {
 	goodActive := domain.AppActive{App: "good", Services: map[string]domain.AppEffectiveService{"web": goodEff}}
 
 	state.EXPECT().Recover(mock.Anything).Return(nil)
-	state.EXPECT().ListApps(mock.Anything).Return([]string{"bad", "good"}, nil).Once()
+	state.EXPECT().ListApps(mock.Anything).Return([]string{"bad", "good"}, nil).Twice()
 	// bad app: Start fails bind verification, binds withdrawn.
 	state.EXPECT().LoadIntent(mock.Anything, "bad").Return(domain.AppStopIntent{App: "bad"}, nil).Twice()
 	state.EXPECT().LoadActive(mock.Anything, "bad").Return(badActive, true, nil)

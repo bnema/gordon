@@ -115,6 +115,8 @@ func (si *serviceInit) initApps() error {
 		SecretFiles:   secretFiles,
 		Guard:         guard,
 		Manifests:     si.svc.manifestStorage,
+		// The publisher and every mutation wait for PrepareBoot.
+		GateOnBootPreparation: true,
 	}, si.log).WithGCBarrier(si.svc.gcBarrier)
 	// createServices runs before any listener starts, so no deploy can
 	// race this sweep of secret files left by crashes or downgrades.
@@ -148,7 +150,7 @@ func (si *serviceInit) initApps() error {
 	si.svc.appSvcImpl = appSvcImpl
 	si.svc.appSvc = appSvcImpl
 	// Health checks resolve from ACTIVE state (loopback backends).
-	si.svc.healthSvc = health.NewService(store, si.svc.runtime, httpprober.New(), si.log)
+	si.svc.healthSvc = health.NewService(preparedAppState{AppStateReader: store, ready: si.svc.appDeploySvc.Prepared}, si.svc.runtime, httpprober.New(), si.log)
 	// ACTIVE-derived host index for the proxy: rebuilt after every
 	// activation and at boot. Wired here (store is open); the proxy
 	// itself was built earlier in initRuntimeAndProxy.
@@ -157,6 +159,28 @@ func (si *serviceInit) initApps() error {
 		si.svc.proxySvc.WithAppTargets(si.svc.appHostIndex)
 	}
 	return nil
+}
+
+// preparedAppState hides the recorded backend binds until the boot
+// preparation succeeded, so read-only health probes never dial them.
+type preparedAppState struct {
+	out.AppStateReader
+	ready func() bool
+}
+
+// LoadActive implements out.AppStateReader.
+func (s preparedAppState) LoadActive(ctx context.Context, app string) (domain.AppActive, bool, error) {
+	active, ok, err := s.AppStateReader.LoadActive(ctx, app)
+	if err != nil || s.ready() {
+		return active, ok, err
+	}
+	services := make(map[string]domain.AppEffectiveService, len(active.Services))
+	for name, service := range active.Services {
+		service.BackendBinds, service.UDPBackendBinds = nil, nil
+		services[name] = service
+	}
+	active.Services = services
+	return active, ok, nil
 }
 
 // newImageResolver builds the app image resolver over the installation
@@ -284,7 +308,8 @@ func rebuildAppHostIndex(ctx context.Context, svc *services) error {
 // reconcileAppsAtBoot reconciles declarative apps intended to run,
 // rebuilds the proxy host index from reconciled ACTIVE state, then
 // starts the single periodic recovery monitor. Failures only warn: the
-// monitor still starts so a partially failed boot self-heals.
+// monitor still starts so a partially failed boot self-heals, including a
+// failed boot preparation, which it retries.
 func reconcileAppsAtBoot(ctx context.Context, svc *services, log zerowrap.Logger) {
 	if svc.appDeploySvc == nil {
 		return

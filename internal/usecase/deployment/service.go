@@ -70,6 +70,10 @@ type Deps struct {
 	// verifies the changed digest exists there before accepting it. Nil
 	// refuses every image change.
 	Manifests out.ManifestStorage
+	// GateOnBootPreparation refuses every app mutation, and reports the
+	// service unprepared, until PrepareBoot succeeded once. The daemon sets
+	// it.
+	GateOnBootPreparation bool
 }
 
 // HandoverConfig bounds process-local holds. Zero preserves withdrawal ordering.
@@ -155,12 +159,15 @@ type Service struct {
 // NewService creates the deployment engine. All deps are required;
 // Secrets may be nil only in tests that never reach secret preflight.
 func NewService(deps Deps, log zerowrap.Logger) *Service {
-	return &Service{
+	s := &Service{
 		deps:    deps,
 		log:     log,
 		coord:   newAppCoordinator(),
 		backoff: newRecoveryBackoff(time.Now),
 	}
+	s.coord.admit = s.admitMutation
+	s.boot.prepareSlot = make(chan struct{}, 1)
+	return s
 }
 
 // markOperationLive records that this process owns one operation from the

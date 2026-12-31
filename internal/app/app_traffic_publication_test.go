@@ -40,7 +40,7 @@ func TestAppTrafficPublisher_PublishesIndexOnlyAfterGraphApply(t *testing.T) {
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(first, true, nil).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, Config{})
 	require.NoError(t, publisher.RebuildTraffic(ctx))
 	backend, _, ok := index.LookupRoute("blog.example.com")
 	require.True(t, ok)
@@ -90,7 +90,7 @@ func TestAppTrafficPublisher_GraphFailureKeepsPreviousGeneration(t *testing.T) {
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(first, true, nil).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, Config{})
 	require.NoError(t, publisher.RebuildTraffic(ctx))
 
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
@@ -125,7 +125,7 @@ func TestAppTrafficPublisher_WithdrawalStaysFailClosedWhenGraphApplyFails(t *tes
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(served, true, nil).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, Config{})
 	require.NoError(t, publisher.RebuildTraffic(ctx))
 	_, _, ok := index.LookupRoute("blog.example.com")
 	require.True(t, ok)
@@ -164,7 +164,7 @@ func TestAppTrafficPublisher_ProjectionFailureAppliesNoGraph(t *testing.T) {
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(first, true, nil).Once()
 
-	publisher := newAppTrafficPublisher(svc, Config{})
+	publisher := newReadyTrafficPublisher(svc, Config{})
 	require.NoError(t, publisher.RebuildTraffic(ctx))
 
 	state.EXPECT().ListApps(mock.Anything).Return(nil, assert.AnError).Once()
@@ -187,7 +187,7 @@ func TestAppTrafficPublisher_HoldLifecycle(t *testing.T) {
 			ctx := context.Background()
 			state := outmocks.NewMockAppState(t)
 			svc, index := newPublisherServices(state)
-			publisher := newAppTrafficPublisher(svc, Config{})
+			publisher := newReadyTrafficPublisher(svc, Config{})
 			active := domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
 				"web": {Container: "c-1", Spec: httpAppSpec(), BackendBinds: map[int]int{8080: 32770}, UDPBackendBinds: map[int]int{8080: 32771}},
 			}}

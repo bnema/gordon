@@ -15,6 +15,9 @@ import (
 // replacement and the runtime graph application always run as one
 // operation, so no caller can observe an index that disagrees with the
 // applied graph, and a stale config can never win a race.
+//
+// Until appsReady reports true, every publication carries no app host and no
+// L4 entry: only the installation graph and external routes are applied.
 type appTrafficPublisher struct {
 	// gate is a one-slot semaphore instead of a mutex so a waiting
 	// caller can abandon the wait when its context ends: a monitor pass
@@ -30,6 +33,8 @@ type appTrafficPublisher struct {
 	// never leave the index ahead of the dataplane. It is a field so
 	// publication ordering is testable without a live traffic manager.
 	applyGraph func(ctx context.Context, cfg Config, hosts appHostRoutes) error
+	// appsReady reports whether the binds recorded in ACTIVE may be routed.
+	appsReady func() bool
 }
 
 var _ out.AppTrafficRefresher = (*appTrafficPublisher)(nil)
@@ -44,6 +49,11 @@ func newAppTrafficPublisher(svc *services, cfg Config) *appTrafficPublisher {
 	publisher := &appTrafficPublisher{gate: make(chan struct{}, 1), svc: svc, cfg: cfg}
 	publisher.applyGraph = func(ctx context.Context, cfg Config, hosts appHostRoutes) error {
 		return applyTrafficRuntimeConfig(ctx, svc.trafficManager, cfg, svc.configSvc, hosts)
+	}
+	// Fail closed: without a deployment service that prepared this boot, no
+	// app is routed.
+	publisher.appsReady = func() bool {
+		return svc.appDeploySvc != nil && svc.appDeploySvc.Prepared()
 	}
 	publisher.gate <- struct{}{}
 	return publisher
@@ -209,6 +219,9 @@ func (p *appTrafficPublisher) projectCandidate(ctx context.Context, cfg Config) 
 		return nil, nil
 	}
 	candidate := apptraffic.NewHostIndex()
+	if !p.appsReady() {
+		return candidate, nil
+	}
 	if err := p.svc.appActivator.RebuildHostIndex(ctx, candidate, p.svc.appState, appEntrypointPolicies(cfg), p.svc.appHolds, installationInterfaces(cfg, p.svc.externalRoutes())); err != nil {
 		return nil, fmt.Errorf("project app host index: %w", err)
 	}

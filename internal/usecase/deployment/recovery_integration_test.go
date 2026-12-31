@@ -242,7 +242,7 @@ func TestBootStoppedConvergenceStopsRevivedContainer(t *testing.T) {
 		"web": {Container: "c-1", EffectiveRevision: "rev-1", Spec: headlessSpec()},
 	}}
 	state.EXPECT().Recover(mock.Anything).Return(nil).Once()
-	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
+	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Twice()
 	state.EXPECT().LoadIntent(mock.Anything, "blog").
 		Return(domain.AppStopIntent{App: "blog", Stopped: true}, nil).Twice()
 	state.EXPECT().ReplaceBackendBinds(mock.Anything, []domain.AppBackendBinds(nil)).Return(nil).Once()
@@ -270,7 +270,7 @@ func TestBootRefusesInhibitedGenerationBeforeAnyRuntimeEffect(t *testing.T) {
 		"web": {Container: "c-old", EffectiveRevision: "rev-1", Spec: headlessSpec()},
 	}}
 	state.EXPECT().Recover(mock.Anything).Return(nil)
-	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
+	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Twice()
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Twice()
 	state.EXPECT().ReplaceBackendBinds(mock.Anything, []domain.AppBackendBinds(nil)).Return(nil).Once()
 	state.EXPECT().SaveOperation(mock.Anything, mock.Anything).Return(nil)

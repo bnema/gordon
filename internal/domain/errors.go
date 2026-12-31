@@ -213,6 +213,10 @@ var (
 	ErrTrafficStatusUnavailable = errors.New("traffic status unavailable")
 )
 
+// ErrAppsNotPrepared refuses app mutations while the backend ports recorded
+// before this start have not been replaced by the live ones.
+var ErrAppsNotPrepared = errors.New("apps are not ready: backend ports recorded before this start are not verified yet")
+
 // busyError is ErrAppBusy: it also matches ErrAppStateConflict so every
 // existing conflict check keeps treating it as a conflict.
 type busyError struct{}

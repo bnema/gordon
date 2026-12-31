@@ -105,12 +105,13 @@ func Run(ctx context.Context, configPath string) error {
 	// cleanupHandlers is passed into runServers so it can stop debounce
 	// timers before graceful shutdown, preventing deploys during drain.
 
-	// Set up config hot reload
+	// Set up config hot reload. The boot preparation comes first, and so before
+	// every listener and the admin socket that runServers starts.
 	watchCtx, stopWatcher := context.WithCancel(ctx)
 	defer stopWatcher()
 	originalCleanup := cleanupHandlers
 	cleanupHandlers = func() { stopWatcher(); originalCleanup() }
-	if err := setupConfigHotReload(watchCtx, svc.configSvc, svc.reloadCoordinator); err != nil {
+	if err := prepareThenWatch(watchCtx, svc.appDeploySvc, svc.configSvc, svc.reloadCoordinator); err != nil {
 		return err
 	}
 
@@ -122,6 +123,18 @@ func Run(ctx context.Context, configPath string) error {
 
 	// Start servers, wait for listeners to bind, then sync/auto-start containers.
 	return runServers(ctx, v, cfg, svc, svc.reloadCoordinator, cleanupHandlers, log)
+}
+
+type bootPreparer interface {
+	PrepareBoot(context.Context) error
+}
+
+// prepareThenWatch replaces the app binds recorded before this start, then
+// watches the config. A failed preparation does not stop the daemon: the
+// preparer logs it, apps stay unrouted, and the app monitor retries.
+func prepareThenWatch(ctx context.Context, apps bootPreparer, configSvc configWatcher, coordinator loadedConfigApplier) error {
+	_ = apps.PrepareBoot(ctx)
+	return setupConfigHotReload(ctx, configSvc, coordinator)
 }
 
 // initLogger initializes the zerowrap logger.

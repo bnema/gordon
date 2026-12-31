@@ -74,7 +74,7 @@ func TestRebuildExcludesOnlyCollidingApps(t *testing.T) {
 		"edge": {Address: ":443", Protocol: domain.EntryPointProtocolSmartTCP},
 		"game": {Address: ":25565", Protocol: domain.EntryPointProtocolTCP},
 	}
-	publisher := newAppTrafficPublisher(svc, cfg)
+	publisher := newReadyTrafficPublisher(svc, cfg)
 	require.NoError(t, publisher.RebuildTraffic(ctx))
 
 	routed := func(host string) bool {

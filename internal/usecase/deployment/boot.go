@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bnema/gordon/internal/domain"
@@ -20,11 +21,71 @@ const (
 	bootAppDeadline = 30 * time.Minute
 )
 
-// bootRecovery tracks the app recoveries that outlive ReconcileBoot.
+// bootRecovery tracks the boot preparation and the app recoveries that
+// outlive ReconcileBoot.
 type bootRecovery struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	// prepareSlot serializes preparations and guards failed. It is a one-slot
+	// channel so that a waiting caller can give up when its context ends.
+	// prepared is set by the first successful preparation.
+	prepareSlot chan struct{}
+	failed      bool
+	prepared    atomic.Bool
+}
+
+// PrepareBoot recovers the state and replaces every recorded loopback bind
+// and claim by what the engine reports now: binds may shift across any
+// runtime restart while the daemon is away, so a recorded port may belong to
+// another app's container. After the first success it does nothing.
+//
+// It takes no app lock. With Deps.GateOnBootPreparation it cannot race a
+// mutation, because mutations are refused until it has succeeded.
+func (s *Service) PrepareBoot(ctx context.Context) error {
+	select {
+	case s.boot.prepareSlot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-s.boot.prepareSlot }()
+	if s.boot.prepared.Load() {
+		return nil
+	}
+	if err := s.replaceRecordedBinds(ctx); err != nil {
+		s.boot.failed = true
+		s.log.Error().Err(err).Msg("deployment: boot preparation failed; apps are not routed until it succeeds")
+		return err
+	}
+	s.boot.prepared.Store(true)
+	if s.boot.failed {
+		s.log.Info().Msg("deployment: boot preparation succeeded after a failure; apps can be routed")
+	}
+	return nil
+}
+
+// Prepared reports whether the binds recorded in ACTIVE may be routed. It is
+// always true without Deps.GateOnBootPreparation.
+func (s *Service) Prepared() bool {
+	return !s.deps.GateOnBootPreparation || s.boot.prepared.Load()
+}
+
+func (s *Service) admitMutation() error {
+	if !s.Prepared() {
+		return domain.ErrAppsNotPrepared
+	}
+	return nil
+}
+
+func (s *Service) replaceRecordedBinds(ctx context.Context) error {
+	if err := s.deps.State.Recover(ctx); err != nil {
+		return fmt.Errorf("deployment: recover before boot reconcile: %w", err)
+	}
+	apps, err := s.deps.State.ListApps(ctx)
+	if err != nil {
+		return fmt.Errorf("deployment: list apps: %w", err)
+	}
+	return s.refreshBindsAtBoot(ctx, apps)
 }
 
 // ReconcileBoot reconciles apps intended to run after a daemon boot:
@@ -33,9 +94,10 @@ type bootRecovery struct {
 // instances; no activation of pending desired revisions. Explicitly stopped
 // apps stay stopped.
 //
-// Loopback binds may shift across any runtime restart while the daemon is
-// away, so the binds recorded before this start are first replaced by what the
-// engine reports now. Nothing recorded earlier is ever dialled.
+// It first runs PrepareBoot, unless that already succeeded, so it never starts
+// or verifies an app over binds recorded before this start. When the
+// preparation fails it does nothing else. Keeping those binds unrouted
+// meanwhile is the job of the publisher, which checks Prepared.
 //
 // A failing or slow app never blocks the verification of the following apps:
 // after bootAppWait it continues in the background under its app lock, which
@@ -43,15 +105,12 @@ type bootRecovery struct {
 // aggregated, and every unverified bind is withdrawn from ACTIVE.
 func (s *Service) ReconcileBoot(ctx context.Context) error {
 	ctx = lifecycleCtx(ctx, "ReconcileBoot", "boot")
-	if err := s.deps.State.Recover(ctx); err != nil {
-		return fmt.Errorf("deployment: recover before boot reconcile: %w", err)
+	if err := s.PrepareBoot(ctx); err != nil {
+		return err
 	}
 	apps, err := s.deps.State.ListApps(ctx)
 	if err != nil {
 		return fmt.Errorf("deployment: list apps: %w", err)
-	}
-	if err := s.refreshBindsAtBoot(ctx, apps); err != nil {
-		return err
 	}
 	bootCtx, cancel := context.WithCancel(ctx)
 	s.boot.mu.Lock()
