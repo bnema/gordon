@@ -119,7 +119,7 @@ func EnsureDir(dir string) error {
 		return err
 	}
 	if fi.Mode().Perm()&OtherPermissions != 0 {
-		if err := os.Chmod(dir, DirPermissions); err != nil {
+		if err := os.Chmod(dir, DirPermissions); err != nil { //nolint:gosec // G302: a directory needs its execute bit
 			return fmt.Errorf("restrict local admin runtime directory: %w", err)
 		}
 	}
