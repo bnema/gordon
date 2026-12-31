@@ -19,7 +19,7 @@ const (
 var errTooManyUnknownFields = errors.New("too many unknown fields")
 
 // checkUnknownFields refuses fields that rawManifest does not declare. Like the
-// TOML decoder, it matches field names without regard to case.
+// TOML decoder, it matches field names by their lower-case form.
 func checkUnknownFields(doc map[string]any) error {
 	var unknown []string
 	err := walkFields(doc, reflect.TypeFor[rawManifest](), "", func(path string) error {
@@ -42,8 +42,9 @@ func checkUnknownFields(doc map[string]any) error {
 	return fmt.Errorf("unknown TOML fields or tables: %s", list)
 }
 
-// walkFields reports each key of value that schema does not declare. A value of
-// another shape than schema is left to the decoder, which already accepted it.
+// walkFields reports each key of value that schema does not declare. It stops at
+// free-form and scalar types: what is below them is left to the decoder, which
+// already accepted it, and to the conversion checks.
 func walkFields(value any, schema reflect.Type, prefix string, report func(path string) error) error {
 	for schema.Kind() == reflect.Pointer {
 		schema = schema.Elem()
@@ -59,6 +60,13 @@ func walkFields(value any, schema reflect.Type, prefix string, report func(path 
 			}
 		}
 	case map[string]any:
+		// The decoder also accepts one table where a list of tables is declared.
+		for schema.Kind() == reflect.Slice || schema.Kind() == reflect.Pointer {
+			schema = schema.Elem()
+		}
+		if schema.Kind() != reflect.Struct && schema.Kind() != reflect.Map {
+			return nil
+		}
 		for _, key := range slices.Sorted(maps.Keys(value)) {
 			next, ok := fieldType(schema, key)
 			if !ok {
@@ -75,21 +83,20 @@ func walkFields(value any, schema reflect.Type, prefix string, report func(path 
 	return nil
 }
 
-// fieldType returns the type a key of schema decodes to. ok is false only for a
-// struct without that field.
+// fieldType returns the type a key of schema, a struct or a map, decodes to. ok
+// is false only for a struct without that field.
 func fieldType(schema reflect.Type, key string) (reflect.Type, bool) {
-	switch schema.Kind() {
-	case reflect.Map:
+	if schema.Kind() == reflect.Map {
 		return schema.Elem(), true
-	case reflect.Struct:
-		for i := range schema.NumField() {
-			field := schema.Field(i)
-			if strings.EqualFold(field.Tag.Get("toml"), key) {
-				return field.Type, true
-			}
-		}
-		return nil, false
-	default:
-		return schema, true
 	}
+	// Not strings.EqualFold: its Unicode folding accepts names that the decoder
+	// ignores.
+	lower := strings.ToLower(key)
+	for i := range schema.NumField() {
+		field := schema.Field(i)
+		if strings.ToLower(field.Tag.Get("toml")) == lower {
+			return field.Type, true
+		}
+	}
+	return nil, false
 }
