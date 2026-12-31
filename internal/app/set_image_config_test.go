@@ -84,9 +84,9 @@ func TestSetImageConfig(t *testing.T) {
 }
 
 func TestSetImageReloadSnapshot(t *testing.T) {
-	v, cfg := readSetImageConfig(t, setImageTOML)
+	_, cfg := readSetImageConfig(t, setImageTOML)
 	svc := &services{}
-	r := &reloadRuntime{v: v, svc: svc}
+	r := &reloadRuntime{svc: svc}
 	require.NoError(t, r.Apply(context.Background(), cfg))
 	before := svc.setImageSnapshot.Load()
 	require.NotNil(t, before)
@@ -134,7 +134,7 @@ func TestSetImageConfigLoadAndReloadFailClosed(t *testing.T) {
 	v, cfg, err := initConfig(path)
 	require.NoError(t, err)
 	svc := &services{}
-	runtime := &reloadRuntime{v: v, svc: svc}
+	runtime := &reloadRuntime{svc: svc}
 	require.NoError(t, runtime.Apply(context.Background(), cfg))
 	before := svc.setImageSnapshot.Load()
 	invalid := setImageTOML + "typo = true\n"
@@ -142,8 +142,8 @@ func TestSetImageConfigLoadAndReloadFailClosed(t *testing.T) {
 	_, _, err = initConfig(path)
 	require.ErrorContains(t, err, "unknown set_image_policies key")
 	require.NoError(t, v.ReadInConfig())
-	coordinator := &reloadCoordinator{v: v, applyRuntime: runtime.Apply, log: zerowrap.Default()}
-	require.ErrorContains(t, coordinator.applyLoadedConfig(context.Background(), time.Now()), "unknown set_image_policies key")
+	coordinator := &reloadCoordinator{configSvc: &reloadRecorder{}, applyRuntime: runtime.Apply, log: zerowrap.Default()}
+	require.ErrorContains(t, coordinator.applyConfig(context.Background(), v, time.Now()), "unknown set_image_policies key")
 	require.Same(t, before, svc.setImageSnapshot.Load())
 }
 

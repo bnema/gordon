@@ -23,7 +23,7 @@ import (
 )
 
 func TestWorkloadIdentityReceivesIssuersAtStartupAndReload(t *testing.T) {
-	v, cfg := readSetImageConfig(t, setImageTOML)
+	_, cfg := readSetImageConfig(t, setImageTOML)
 	identity := inmocks.NewMockWorkloadIdentityService(t)
 	svc := &services{workloadIdentitySvc: identity}
 
@@ -37,7 +37,7 @@ func TestWorkloadIdentityReceivesIssuersAtStartupAndReload(t *testing.T) {
 	identity.EXPECT().SetIssuers(mock.MatchedBy(func(issuers []domain.TrustedIssuer) bool {
 		return len(issuers) == 1 && issuers[0].Audience == "new-aud"
 	})).Once()
-	r := &reloadRuntime{v: v, svc: svc}
+	r := &reloadRuntime{svc: svc}
 	require.NoError(t, r.Apply(context.Background(), cfg))
 
 	// An invalid reload keeps the previous snapshot and never reaches SetIssuers

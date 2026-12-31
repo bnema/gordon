@@ -39,7 +39,7 @@ func applyTrafficRuntimeConfig(ctx context.Context, manager *trafficadapter.Mana
 		EntryPoints:     cfg.EntryPoints,
 		Traffic:         trafficCfg,
 		Routes:          appHostDomainRoutes(hosts),
-		ExternalRoutes:  configSvc.GetExternalRoutes(),
+		ExternalRoutes:  cfg.externalRoutes(configSvc.GetExternalRoutes),
 		NetworkServices: cfg.NetworkServices,
 		Services:        standaloneServices,
 		ManagementHosts: servedManagementHosts(cfg),

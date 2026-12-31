@@ -97,6 +97,8 @@ func (p *appTrafficPublisher) RebuildWithConfig(ctx context.Context, cfg Config)
 	if err := p.rebuild(ctx, cfg); err != nil {
 		return err
 	}
+	// Published by the rebuild.
+	cfg.candidate = nil
 	p.cfg = cfg
 	return nil
 }
@@ -203,6 +205,9 @@ func (p *appTrafficPublisher) rebuild(ctx context.Context, cfg Config) error {
 	if err := p.applyGraph(ctx, cfg, hosts); err != nil {
 		return fmt.Errorf("apply traffic graph: %w", err)
 	}
+	// Under the gate, so no publication mixes the graph of a reloaded config
+	// with the values it replaces.
+	cfg.publishCandidate()
 	if candidate != nil {
 		p.publishHosts(ctx, candidate)
 	}
@@ -227,7 +232,7 @@ func (p *appTrafficPublisher) projectCandidate(ctx context.Context, cfg Config) 
 	if !p.appsReady() {
 		return candidate, nil
 	}
-	if err := p.svc.appActivator.RebuildHostIndex(ctx, candidate, p.svc.appState, appEntrypointPolicies(cfg), p.svc.appHolds, installationInterfaces(cfg, p.svc.externalRoutes())); err != nil {
+	if err := p.svc.appActivator.RebuildHostIndex(ctx, candidate, p.svc.appState, appEntrypointPolicies(cfg), p.svc.appHolds, installationInterfaces(cfg, cfg.externalRoutes(p.svc.externalRoutes))); err != nil {
 		return nil, fmt.Errorf("project app host index: %w", err)
 	}
 	return candidate, nil

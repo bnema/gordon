@@ -19,6 +19,8 @@ import (
 
 // Config holds the application configuration.
 type Config struct {
+	// candidate is set on a reloaded config until its values are published.
+	candidate *reloadCandidate
 	// Handover is parsed at startup for deployment and proxy wiring.
 	Handover         HandoverConfig          `mapstructure:"-"`
 	TrustedIssuers   []TrustedIssuerConfig   `mapstructure:"trusted_issuers"`

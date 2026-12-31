@@ -22,7 +22,6 @@ import (
 
 	"bnema.dev/zerowrap"
 	zerowrapotel "bnema.dev/zerowrap/otel"
-	"github.com/spf13/viper"
 
 	"github.com/bnema/gordon/internal/adapters/out/accesslog"
 	"github.com/bnema/gordon/internal/adapters/out/telemetry"
@@ -129,7 +128,7 @@ func Run(ctx context.Context, configPath string) error {
 		defer svc.eventBus.Stop()
 
 		// Start servers, wait for listeners to bind, then sync/auto-start containers.
-		return runServers(signalCtx, v, cfg, svc, svc.reloadCoordinator, reloadChan, cleanupHandlers, log)
+		return runServers(signalCtx, cfg, svc, svc.reloadCoordinator, reloadChan, cleanupHandlers, log)
 	}
 	abort := func() error {
 		cleanupHandlers()
@@ -288,7 +287,7 @@ func initAccessLog(cfg Config, log zerowrap.Logger) (*accesslog.Writer, error) {
 // - SIGUSR1: arrives on reloadChan and reloads the config without restart
 // (SIGUSR2 manual route deploy was removed with the declarative-apps
 // cutover; app deploys are explicit via `gordon apps deploy`.)
-func runServers(ctx context.Context, v *viper.Viper, cfg Config, svc *services, reload reloadTrigger, reloadChan <-chan os.Signal, cleanupHandlers func(), log zerowrap.Logger) error {
+func runServers(ctx context.Context, cfg Config, svc *services, reload reloadTrigger, reloadChan <-chan os.Signal, cleanupHandlers func(), log zerowrap.Logger) error {
 	accessWriter, closeAccessLog, err := openAccessLog(svc, cfg, log)
 	if err != nil {
 		return err
@@ -383,7 +382,7 @@ func runServers(ctx context.Context, v *viper.Viper, cfg Config, svc *services, 
 	// Seeding lists stored backups (S3 for volumes); never delay startup.
 	go seedBackupMetrics(ctx, svc, log)
 
-	schedulerCleanup, err := startOptionalSchedulers(ctx, cfg, svc, log, v)
+	schedulerCleanup, err := startOptionalSchedulers(ctx, cfg, svc, log)
 	if err != nil {
 		cleanupAfterLocalAdmin(registrySrv, internalRegistrySrv, proxySrv, tlsSrv)
 		return err
