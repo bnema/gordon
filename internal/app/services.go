@@ -681,6 +681,15 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 	}
 	// 0 means no limit (as documented in proxy.Config)
 
+	perClient, err := requestShare("server.max_concurrent_requests_per_client", cfg.Server.MaxRequestsPerClient, maxConcurrentConns, 5)
+	if err != nil {
+		return nil, log.WrapErr(err, "invalid request share configuration")
+	}
+	perHost, err := requestShare("server.max_concurrent_requests_per_host", cfg.Server.MaxRequestsPerHost, maxConcurrentConns, 80)
+	if err != nil {
+		return nil, log.WrapErr(err, "invalid request share configuration")
+	}
+
 	registryDomain, _ := resolveRegistryDomains(cfg)
 
 	return &proxyConfigResult{
@@ -690,12 +699,31 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 			MaxBodySize:        maxProxyBodySize,
 			MaxResponseSize:    maxProxyResponseSize,
 			MaxConcurrentConns: maxConcurrentConns,
-			MaxHold:            cfg.Handover.MaxHold,
-			MaxHeldRequests:    cfg.Handover.MaxHeldRequests,
+
+			MaxRequestsPerClient: perClient,
+			MaxRequestsPerHost:   perHost,
+
+			MaxHold:         cfg.Handover.MaxHold,
+			MaxHeldRequests: cfg.Handover.MaxHeldRequests,
 		},
 		maxBlobChunkSize: maxBlobChunkSize,
 		maxBlobSize:      maxBlobSize,
 	}, nil
+}
+
+// requestShare resolves the share of one client or host in the concurrent
+// requests. -1 selects percent of total, at least 1, or no limit when the
+// total has none.
+func requestShare(key string, value, total, percent int) (int, error) {
+	switch {
+	case value < -1:
+		return 0, fmt.Errorf("invalid %s: must be -1 or greater", key)
+	case value >= 0:
+		return value, nil
+	case total == 0:
+		return 0, nil
+	}
+	return max(1, int(int64(total)*int64(percent)/100)), nil
 }
 
 // buildDNSConfig parses the raw dns config section into a publictls.DNSConfig.

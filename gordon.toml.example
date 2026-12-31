@@ -16,7 +16,9 @@ gordon_domain = "gordon.example.com"
 # max_blob_size = "1GB"
 # max_proxy_body_size = "512MB"
 # max_proxy_response_size = "1GB"
-# max_concurrent_connections = 10000
+# max_concurrent_connections = 10000      # concurrent requests of all hosts, 0 = no limit
+# max_concurrent_requests_per_client = -1 # -1 = 5% of the total, 0 = no limit
+# max_concurrent_requests_per_host = -1   # -1 = 80% of the total, 0 = no limit
 
 # "edge" is the conventional route-capable entrypoint name, but a single
 # custom smart_tcp or tls_mux entrypoint can also serve normal Gordon routes.

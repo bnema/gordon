@@ -36,11 +36,30 @@ protocol = "smart_tcp"
 | `legacy_registry_domains` | []string | `[]` | Additional Gordon registry hosts treated as aliases during staged migration. See [Upgrading: Staged Registry Host Rename](../upgrading.md#staged-registry-host-rename). |
 | `data_dir` | string | `~/.gordon` | Directory for registry data, logs, and state |
 | `max_proxy_body_size` | string | `"512MB"` | Maximum request body size for proxied requests |
+| `max_concurrent_connections` | int | `10000` | Concurrent requests (not connections) of the public proxy, shared by all hosts. `-1` = default, `0` = no limit |
+| `max_concurrent_requests_per_client` | int | `-1` | Share of one client address. `-1` = 5% of the total (500), `0` = no limit. See [Request Limits](#request-limits) |
+| `max_concurrent_requests_per_host` | int | `-1` | Share of one host. `-1` = 80% of the total (8000), `0` = no limit. See [Request Limits](#request-limits) |
 | `max_blob_chunk_size` | string | `"95MB"` | Maximum request body size for a single registry blob upload chunk |
 | `max_blob_size` | string | `"1GB"` | Maximum cumulative size for one registry blob/layer upload |
 | `registry_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to access the registry (empty = allow all) |
 | `proxy_allowed_ips` | []string | `[]` | IPs or CIDR ranges allowed to reach apps over HTTP and HTTPS (empty = allow all) |
 | `registry_listen_address` | string | `""` | Bind address for registry (empty = all interfaces) |
+
+### Request Limits
+
+The limits cover app, external-route, CI and registry hosts, over HTTP and HTTPS. A request counts until its response ends, so each open event stream or WebSocket holds one slot.
+
+| Limit reached | Answer |
+|---------------|--------|
+| Client share | `429 Too Many Requests` with `Retry-After` |
+| Host share | `503 Service Unavailable` with `Retry-After` |
+| Total | `503 Service Unavailable` |
+
+- A computed share is at least 1. With a total of `0` there are no default shares, but positive values still apply.
+- The client address follows [`api.rate_limit.trusted_proxies`](./rate-limiting.md#trusted_proxies). IPv6 clients are counted per `/64`.
+- Loopback, private and trusted proxy addresses have no client limit.
+- Without `trusted_proxies`, all users behind one CDN address share one client limit.
+- All hosts that Gordon does not serve share one host limit.
 
 Public application traffic is configured under `[entrypoints]`. The standard edge listener is a `smart_tcp` socket:
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"bnema.dev/zerowrap"
 
 	"github.com/bnema/gordon/internal/adapters/in/http/middleware"
+	"github.com/bnema/gordon/internal/adapters/in/sourcelimit"
 	"github.com/bnema/gordon/internal/boundaries/in"
 	"github.com/bnema/gordon/internal/domain"
 )
@@ -39,6 +41,9 @@ type Handler struct {
 	// behind the restriction set with WithAppAccess.
 	appHandler  http.Handler
 	activeConns atomic.Int64
+	// clients and hosts hold the share of each in the concurrent requests.
+	clients sourcelimit.Limiter[netip.Prefix]
+	hosts   sourcelimit.Limiter[string]
 }
 
 // NewHandler creates a new proxy HTTP handler. The registry domain is refused
@@ -98,16 +103,28 @@ func WithoutRoutes(next http.Handler) http.Handler {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cfg := h.proxySvc.ProxyConfig()
 
-	// SECURITY: Limit concurrent connections to prevent resource exhaustion.
-	if cfg.MaxConcurrentConns > 0 {
-		current := h.activeConns.Add(1)
-		if current > int64(cfg.MaxConcurrentConns) {
-			h.activeConns.Add(-1)
-			proxyError(w, "Service Unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		defer h.activeConns.Add(-1)
+	host := normalizeRequestHost(r.Host)
+	if host == "" {
+		proxyError(w, "Bad Request", http.StatusBadRequest)
+		return
 	}
+
+	// Hosts belong to one entrypoint, whose trusted_cidrs must not be bypassed
+	// through another one.
+	if r.Context().Value(noRoutesKey{}) != nil {
+		h.log.Debug().Str(zerowrap.FieldHost, host).Msg("request refused: this entrypoint serves no host")
+		proxyError(w, "404 page not found", http.StatusNotFound)
+		return
+	}
+
+	// SECURITY: Limit concurrent requests, per client, per host and in total,
+	// to prevent resource exhaustion.
+	clientIP := middleware.GetClientIP(r, h.trustedNets)
+	release, ok := h.admit(w, r, host, clientIP, cfg)
+	if !ok {
+		return
+	}
+	defer release()
 
 	// SECURITY: Limit request body size to prevent resource exhaustion.
 	if cfg.MaxBodySize > 0 {
@@ -121,24 +138,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		zerowrap.FieldMethod:   r.Method,
 		zerowrap.FieldPath:     r.URL.Path,
 		zerowrap.FieldHost:     r.Host,
-		zerowrap.FieldClientIP: middleware.GetClientIP(r, h.trustedNets),
+		zerowrap.FieldClientIP: clientIP,
 	})
 	r = r.WithContext(ctx)
 	log := zerowrap.FromCtx(ctx)
-
-	host := normalizeRequestHost(r.Host)
-	if host == "" {
-		proxyError(w, "Bad Request", http.StatusBadRequest)
-		return
-	}
-
-	// Hosts belong to one entrypoint, whose trusted_cidrs must not be bypassed
-	// through another one.
-	if ctx.Value(noRoutesKey{}) != nil {
-		log.Debug().Msg("request refused: this entrypoint serves no host")
-		proxyError(w, "404 page not found", http.StatusNotFound)
-		return
-	}
 
 	// The CI host is answered by the in-process CI router, before the
 	// registry branch, so it can never reach the full registry or admin.

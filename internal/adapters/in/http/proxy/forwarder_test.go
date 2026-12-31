@@ -55,6 +55,7 @@ func TestForwardToTarget_H2CEndToEnd(t *testing.T) {
 	require.NoError(t, atoiErr)
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("grpc.example.com").Return(false)
@@ -88,6 +89,7 @@ func TestForwardToTarget_HTTP1StillWorks(t *testing.T) {
 	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("web.example.com").Return(false)
@@ -132,6 +134,7 @@ func TestForwardToTarget_OriginalHostPreserved(t *testing.T) {
 	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("external.example.com").Return(false)
@@ -168,6 +171,7 @@ func TestForwardToTarget_RouteHostPreservedForManagedTarget(t *testing.T) {
 	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("app.example.com").Return(false)
@@ -194,6 +198,7 @@ func TestForwardToTarget_RouteHostPreservedForManagedTarget(t *testing.T) {
 
 func TestForwardToTarget_ContextCanceled_Returns499(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("app.example.com").Return(false)
@@ -223,6 +228,7 @@ func TestForwardToTarget_ContextCanceled_Returns499(t *testing.T) {
 
 func TestForwardToTarget_BackendDown_Returns503(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("down.example.com").Return(false)
@@ -253,6 +259,7 @@ func TestForwardToTarget_ProxyHeaderSet(t *testing.T) {
 	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
 
 	proxySvc := inmocks.NewMockProxyService(t)
+	proxySvc.EXPECT().IsKnownHost(mock.Anything, mock.Anything).Return(true).Maybe()
 
 	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("app.example.com").Return(false)
