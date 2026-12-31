@@ -166,21 +166,7 @@ func (p *appTrafficPublisher) withdrawFromState(ctx context.Context, app, servic
 	if p.svc.appState == nil {
 		return nil
 	}
-	active, ok, err := p.svc.appState.LoadActive(ctx, app)
-	if err != nil {
-		return fmt.Errorf("withdraw %s/%s: load active: %w", app, service, err)
-	}
-	if !ok {
-		return nil
-	}
-	current, ok := active.Services[service]
-	if !ok || (len(current.BackendBinds) == 0 && len(current.UDPBackendBinds) == 0) {
-		return nil
-	}
-	current.BackendBinds = nil
-	current.UDPBackendBinds = nil
-	active.Services[service] = current
-	if err := p.svc.appState.SaveActive(ctx, active); err != nil {
+	if err := p.svc.appState.ClearServiceBinds(ctx, app, service); err != nil {
 		return fmt.Errorf("withdraw %s/%s: persist fail-closed state: %w", app, service, err)
 	}
 	return nil

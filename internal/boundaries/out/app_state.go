@@ -77,6 +77,12 @@ type AppState interface {
 	// Other claims and binds of the container stay.
 	ReleaseBackendClaim(ctx context.Context, claim domain.AppListenerReservation) error
 
+	// ClearServiceBinds drops the backend binds ACTIVE records for one
+	// service and changes nothing else: reservations and claims stay. It
+	// reads no other record, so traffic of an app with an unreadable one can
+	// still be withdrawn. A service without binds is not an error.
+	ClearServiceBinds(ctx context.Context, app, service string) error
+
 	// ListApps returns normalized names of apps with any state.
 	ListApps(ctx context.Context) ([]string, error)
 
