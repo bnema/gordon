@@ -261,6 +261,10 @@ func (s *Service) Apply(ctx context.Context, spec domain.AppSpec, source []byte,
 	if err := s.ValidateSpec(spec); err != nil {
 		return nil, nil, err
 	}
+	// Apply only: a stored app above the limit can still be deployed.
+	if err := domain.CheckReservationLimit(spec); err != nil {
+		return nil, nil, fmt.Errorf("apps: %w", err)
+	}
 	// Hold the shared GC lease from validation through publication: prune
 	// must never observe a staged-but-unmaterialized apply.
 	lease, err := s.acquireSharedLease(ctx)

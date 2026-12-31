@@ -1037,8 +1037,13 @@ func publicReservationsLocked(bucket *bolt.Bucket, app string) ([]domain.AppList
 	if err != nil {
 		return nil, err
 	}
+	seen := make(map[domain.AppListenerReservation]struct{}, len(claims))
+	for _, claim := range claims {
+		seen[claim] = struct{}{}
+	}
 	for _, claim := range append(domain.ActiveReservations(active), running...) {
-		if !slices.Contains(claims, claim) {
+		if _, ok := seen[claim]; !ok {
+			seen[claim] = struct{}{}
 			claims = append(claims, claim)
 		}
 	}
@@ -1053,15 +1058,25 @@ func runningNameClaimsLocked(bucket *bolt.Bucket, active domain.AppActive) ([]do
 		return nil, err
 	}
 	var claims []domain.AppListenerReservation
+	// Services mostly share a revision: each one is decoded once.
+	specs := map[string]*domain.AppSpec{}
+	shortNamed := map[string]struct{}{}
 	for _, service := range slices.Sorted(maps.Keys(active.Services)) {
-		var rev domain.AppDesiredRevision
 		id := active.Services[service].EffectiveRevision
-		found, err := getRecord(revisions, []byte(id), &rev, "revision "+id)
-		if err != nil {
-			return nil, err
+		spec, ok := specs[id]
+		if !ok {
+			var rev domain.AppDesiredRevision
+			found, err := getRecord(revisions, []byte(id), &rev, "revision "+id)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				spec = &rev.Spec
+			}
+			specs[id] = spec
 		}
-		if found {
-			claims = append(claims, domain.RunningNameReservations(active, service, rev.Spec)...)
+		if spec != nil {
+			claims = append(claims, domain.RunningNameReservations(active, service, *spec, shortNamed)...)
 		}
 	}
 	return claims, nil
