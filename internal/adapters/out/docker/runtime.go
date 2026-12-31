@@ -1757,6 +1757,9 @@ func volumeArchiveContainerConfig(imageRef, cmd string) *container.Config {
 func volumeArchiveHostConfig(volumeName string) *container.HostConfig {
 	return &container.HostConfig{
 		AutoRemove: false,
+		// The archive is this container's stdout. The runtime's default log
+		// driver would keep a second copy of it outside the backup storage.
+		LogConfig: container.LogConfig{Type: "none"},
 		Mounts: []mount.Mount{{
 			Type:     mount.TypeVolume,
 			Source:   volumeName,
@@ -1797,6 +1800,34 @@ func (r *Runtime) attachVolumeArchiveStream(ctx context.Context, containerID str
 	return stream, nil
 }
 
+// maxVolumeArchiveStderr bounds the helper diagnostics kept in memory. Tar
+// prints file names chosen by the workload, so their total size is untrusted.
+const maxVolumeArchiveStderr = 64 << 10
+
+// truncatingBuffer keeps the first limit bytes and discards the rest without
+// failing, so the stream it belongs to keeps draining.
+type truncatingBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (w *truncatingBuffer) Write(p []byte) (int, error) {
+	keep := min(len(p), w.limit-w.buf.Len())
+	_, _ = w.buf.Write(p[:keep])
+	w.truncated = w.truncated || keep < len(p)
+	return len(p), nil
+}
+
+// String returns the kept output. The marker line also keeps truncated output
+// from being classified as "only vanished files".
+func (w *truncatingBuffer) String() string {
+	if w.truncated {
+		return w.buf.String() + "\ngordon: output truncated"
+	}
+	return w.buf.String()
+}
+
 func streamVolumeArchiveLogs(logs io.ReadCloser, pw *io.PipeWriter, statusCh <-chan container.WaitResponse, errCh <-chan error, cleanup func() error, log zerowrap.Logger) {
 	defer logs.Close()
 	defer func() {
@@ -1805,7 +1836,7 @@ func streamVolumeArchiveLogs(logs io.ReadCloser, pw *io.PipeWriter, statusCh <-c
 		}
 	}()
 
-	var stderr bytes.Buffer
+	stderr := truncatingBuffer{limit: maxVolumeArchiveStderr}
 	_, copyErr := stdcopy.StdCopy(pw, &stderr, logs)
 	statusCode, waitErr := waitForVolumeArchiveContainer(statusCh, errCh)
 	closeVolumeArchivePipe(pw, copyErr, waitErr, statusCode, stderr.String(), log)
