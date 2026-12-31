@@ -109,13 +109,6 @@ No restart needed — Podman reads this on each pull/push.
    insecure_tls = true
    ```
 
-4. Global default in `~/.config/gordon/gordon.toml`:
-
-   ```toml
-   [client]
-   insecure_tls = true
-   ```
-
 ### "unknown: image not found"
 
 **Cause:** The app manifest references an image that is unavailable to the runtime.

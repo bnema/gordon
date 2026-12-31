@@ -151,8 +151,8 @@ gordon images push myapp --build
 **Important:** The remote URL must be the `gordon_domain` configured on the remote Gordon instance. This is the domain that serves both the container registry and the Admin API.
 
 Use `--insecure` when the remote endpoint uses a self-signed or otherwise untrusted TLS certificate.
-You can make this persistent with `insecure_tls = true` in `[client]` of `~/.config/gordon/gordon.toml`
-or in a specific entry in `~/.config/gordon/remotes.toml`.
+You can also set `GORDON_INSECURE=true`, or make it persistent with `insecure_tls = true` in the entry of the
+remote in `~/.config/gordon/remotes.toml`.
 
 ```bash
 # Using flags (use the gordon_domain from remote Gordon config).
