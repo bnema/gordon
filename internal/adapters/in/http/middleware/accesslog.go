@@ -39,10 +39,13 @@ func AccessLogger(writer out.AccessLogWriter, excludeHealthChecks bool, log zero
 			// original remote address before any mutation.
 			clientIP := GetClientIP(r, trustedNets)
 
-			// Deferred without recover: a handler that aborts the connection
-			// panics, and that request must be logged too.
-			returned := false
+			// A handler that aborts the connection panics. That request must be
+			// logged too, and the panic must continue.
 			defer func() {
+				panicked := recover()
+				if panicked != nil {
+					defer panic(panicked)
+				}
 				// The User-Agent alone is client-controlled, and a loopback peer can
 				// be a local tunnel carrying public traffic: both must match, on the
 				// direct peer, or clients could stay out of the log.
@@ -50,10 +53,9 @@ func AccessLogger(writer out.AccessLogWriter, excludeHealthChecks bool, log zero
 					strings.HasPrefix(r.UserAgent(), out.HealthCheckUserAgentPrefix) {
 					return
 				}
-				writeAccessLog(writer, log, newAccessLogEntry(r, rw, start, clientIP, requestID, rw.loggedStatus(returned)))
+				writeAccessLog(writer, log, newAccessLogEntry(r, rw, start, clientIP, requestID, rw.loggedStatus(panicked)))
 			}()
 			next.ServeHTTP(rw, r)
-			returned = true
 		})
 	}
 }

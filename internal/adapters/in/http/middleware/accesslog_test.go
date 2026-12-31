@@ -261,20 +261,25 @@ func TestLoggersRecordAbortedResponses(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		write bool
+		value any
 		want  int
-	}{{"after a partial response", true, http.StatusOK}, {"before any response", false, statusNoResponse}} {
+	}{
+		{"abort after a partial response", true, http.ErrAbortHandler, http.StatusOK},
+		{"abort before any response", false, http.ErrAbortHandler, statusNoResponse},
+		{"other panic", false, "boom", http.StatusInternalServerError},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := &mockAccessLogWriter{}
 			var buf bytes.Buffer
 			appLog := zerowrap.New(zerowrap.Config{Level: "info", Format: "json", Output: &buf})
-			chain := Chain(AccessLogger(mock, false, appLog, nil), PanicRecovery(appLog), RequestLogger(appLog))(
+			chain := Chain(AccessLogger(mock, false, appLog, nil), RequestLogger(appLog))(
 				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					if tc.write {
 						_, _ = w.Write([]byte("partial"))
 					}
-					panic(http.ErrAbortHandler)
+					panic(tc.value)
 				}))
-			require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+			require.PanicsWithValue(t, tc.value, func() {
 				chain.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/download", nil))
 			})
 			require.Len(t, mock.entries, 1)

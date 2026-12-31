@@ -59,13 +59,18 @@ func (rw *ResponseWriter) StatusCode() int {
 // sent any response. It is never sent to a client.
 const statusNoResponse = 499
 
-// loggedStatus returns the status to log for a handler that did or did not
-// return normally.
-func (rw *ResponseWriter) loggedStatus(returned bool) int {
-	if !returned && !rw.responded {
+// loggedStatus returns the status to log for a handler that ended with the
+// given panic value, or nil. PanicRecovery answers 500 to any panic other than
+// an abort.
+func (rw *ResponseWriter) loggedStatus(panicked any) int {
+	switch {
+	case panicked == nil || rw.responded:
+		return rw.statusCode
+	case isAbortHandlerPanic(panicked):
 		return statusNoResponse
+	default:
+		return http.StatusInternalServerError
 	}
-	return rw.statusCode
 }
 
 // BytesWritten returns the number of bytes written.
@@ -161,14 +166,16 @@ func RequestLogger(log zerowrap.Logger, trustedNets ...[]*net.IPNet) func(http.H
 			ctx := zerowrap.WithCtx(r.Context(), reqLog)
 			r = r.WithContext(ctx)
 
-			// Deferred without recover: a handler that aborts the connection
-			// panics, and that request must be logged too.
-			returned := false
+			// A handler that aborts the connection panics. That request must be
+			// logged too, and the panic must continue.
 			defer func() {
-				logRequest(reqLog, r, rw, requestID, clientIP, rw.loggedStatus(returned), time.Since(start))
+				panicked := recover()
+				logRequest(reqLog, r, rw, requestID, clientIP, rw.loggedStatus(panicked), time.Since(start))
+				if panicked != nil {
+					panic(panicked)
+				}
 			}()
 			next.ServeHTTP(rw, r)
-			returned = true
 		})
 	}
 }
