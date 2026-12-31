@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
@@ -165,6 +166,18 @@ func (s *Service) SetAdditionalHosts(_ context.Context, hosts []string) {
 	clearRouteErrorsLocked(s.routeErr, s.requiredHosts)
 }
 
+// AddRouteHosts adds the currently served hosts to those covered, so a host
+// published since the last reconciliation is served its stored certificate at
+// once. It removes none: a withdrawn host, as during a crash, keeps its
+// certificate until Reconcile, SetAdditionalHosts or Load recompute the set.
+// It orders nothing and does not wait for a running Reconcile.
+func (s *Service) AddRouteHosts() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	appHosts, external := s.currentRoutes()
+	maps.Copy(s.requiredHosts, canonicalHostSet(routeHosts(appHosts, external, s.additionalHosts)))
+}
+
 func (s *Service) currentRoutes() ([]out.AppHost, map[string]string) {
 	if s.deps.Routes == nil {
 		return nil, nil
@@ -218,7 +231,8 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	appHosts, external := s.currentRoutes()
 	additionalHosts := s.additionalHosts
 	required := canonicalHostSet(routeHosts(appHosts, external, additionalHosts))
-	s.requiredHosts = required
+	// A copy: AddRouteHosts grows the live set while this run reads its own.
+	s.requiredHosts = maps.Clone(required)
 	clearRouteErrorsLocked(s.routeErr, required)
 	s.mu.Unlock()
 

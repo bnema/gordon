@@ -154,7 +154,7 @@ func (p *appTrafficPublisher) rebuildWithdrawn(ctx context.Context) error {
 	// error is returned unchanged so the caller keeps its publication
 	// inhibition and retries the graph.
 	if candidate, projErr := p.projectCandidate(ctx, p.cfg); projErr == nil && candidate != nil {
-		p.svc.appHostIndex.Replace(candidate.Entries())
+		p.publishHosts(ctx, candidate)
 	}
 	return err
 }
@@ -205,9 +205,15 @@ func (p *appTrafficPublisher) rebuild(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("apply traffic graph: %w", err)
 	}
 	if candidate != nil {
-		p.svc.appHostIndex.Replace(candidate.Entries())
+		p.publishHosts(ctx, candidate)
 	}
 	return nil
+}
+
+// publishHosts makes the candidate the live host view and tells public TLS.
+func (p *appTrafficPublisher) publishHosts(ctx context.Context, candidate *apptraffic.HostIndex) {
+	p.svc.appHostIndex.Replace(candidate.Entries())
+	p.svc.appCertificates.published(ctx)
 }
 
 // projectCandidate builds the detached host view for one publication.

@@ -104,6 +104,7 @@ type services struct {
 	appMonitor           *appMonitor
 	reloadCoordinator    *reloadCoordinator
 	publicTLSSvc         in.PublicTLSService
+	appCertificates      *appCertificates
 	publicTLSRuntime     publicTLSRuntime
 	trafficManager       *trafficadapter.Manager
 	tlsHTTPEntryPoints   map[string]struct{}
@@ -322,7 +323,14 @@ func (si *serviceInit) initPublicTLS() error {
 		Msg("public ACME TLS initialized (runtime start deferred)")
 
 	si.svc.publicTLSSvc = svc
-	si.svc.publicTLSRuntime = svc
+	si.svc.appCertificates = newAppCertificates(svc,
+		func() []out.AppHost { return si.svc.appHostIndex.AppHosts() },
+		func(ctx context.Context) {
+			if si.svc.reloadCoordinator != nil {
+				si.svc.reloadCoordinator.requestReconcile(ctx)
+			}
+		})
+	si.svc.publicTLSRuntime = startingRuntime{publicTLSRuntime: svc, certificates: si.svc.appCertificates}
 	return nil
 }
 
