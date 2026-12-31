@@ -119,6 +119,11 @@ func (s *BackupStorage) List(_ context.Context, app string, schedule *domain.Bac
 
 	jobs := make([]domain.BackupJob, 0)
 	err := filepath.WalkDir(appRoot, func(path string, d os.DirEntry, walkErr error) error {
+		// Retention removes files and empty directories. A backup missing
+		// from the list can only make retention delete less.
+		if vanished(appRoot, path, walkErr) {
+			return nil
+		}
 		if walkErr != nil {
 			return walkErr
 		}

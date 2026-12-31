@@ -195,6 +195,10 @@ func (s *BlobStorage) ListBlobs() ([]string, error) {
 
 	digests := make([]string, 0)
 	err := filepath.Walk(blobsDir, func(path string, info os.FileInfo, err error) error {
+		// A vanished blob is only one prune candidate less.
+		if vanished(blobsDir, path, err) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
