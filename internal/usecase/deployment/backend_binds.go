@@ -2,7 +2,9 @@ package deployment
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/bnema/gordon/internal/domain"
@@ -91,7 +93,7 @@ func (s *Service) readBackendBinds(ctx context.Context, app, service, containerI
 	if len(claims) == 0 {
 		return binds, udpBinds, nil
 	}
-	if err := s.deps.State.RegisterBackendBinds(ctx, claims); err != nil {
+	if err := s.registerBackendBinds(ctx, claims); err != nil {
 		s.retireCandidate(ctx, app, service, containerID)
 		return nil, nil, err
 	}
@@ -116,7 +118,7 @@ func (s *Service) inspectBackendBinds(ctx context.Context, app, service, contain
 	if len(claims) == 0 {
 		return binds, udpBinds, nil
 	}
-	if err := s.deps.State.RegisterBackendBinds(ctx, claims); err != nil {
+	if err := s.registerBackendBinds(ctx, claims); err != nil {
 		return nil, nil, err
 	}
 	return binds, udpBinds, nil
@@ -153,4 +155,75 @@ func backendClaims(app, service, containerID string, observed []domain.Container
 		})
 	}
 	return claims
+}
+
+// registerBackendBinds records binds the engine just reported. A conflicting
+// claim of another app is dropped when its container no longer holds the port:
+// the engine may give a port to another container after any restart, and an
+// outdated record must not keep a healthy app offline.
+func (s *Service) registerBackendBinds(ctx context.Context, claims []domain.AppListenerReservation) error {
+	err := s.deps.State.RegisterBackendBinds(ctx, claims)
+	if !errors.Is(err, domain.ErrAppReservationConflict) {
+		return err
+	}
+	released, staleErr := s.releaseStaleClaims(ctx, claims)
+	if staleErr != nil || !released {
+		return errors.Join(err, staleErr)
+	}
+	return s.deps.State.RegisterBackendBinds(ctx, claims)
+}
+
+func (s *Service) releaseStaleClaims(ctx context.Context, claims []domain.AppListenerReservation) (bool, error) {
+	checkpoint, err := s.deps.State.LoadCheckpoint(ctx)
+	if err != nil {
+		return false, fmt.Errorf("deployment: load backend claims: %w", err)
+	}
+	released := false
+	for _, held := range checkpoint.Reservations {
+		conflicts := held.Owner == domain.OwnerGordonBackend && slices.ContainsFunc(claims, func(claim domain.AppListenerReservation) bool {
+			return claim.App != held.App && claim.Proto == held.Proto && claim.Port == held.Port
+		})
+		if !conflicts || !s.claimIsStale(ctx, held) {
+			continue
+		}
+		if err := s.deps.State.ReleaseBackendBinds(ctx, held.App, held.ContainerID); err != nil {
+			return released, fmt.Errorf("deployment: release outdated claim of %s/%s: %w", held.App, held.Service, err)
+		}
+		released = true
+	}
+	return released, nil
+}
+
+// claimIsStale reports whether the engine proves that the claiming container
+// no longer holds the port. An engine error proves nothing.
+func (s *Service) claimIsStale(ctx context.Context, held domain.AppListenerReservation) bool {
+	container, err := s.deps.Runtime.InspectContainer(ctx, held.ContainerID)
+	if errors.Is(err, domain.ErrContainerNotFound) {
+		return true
+	}
+	if err != nil || container == nil {
+		return false
+	}
+	switch domain.ContainerStatus(container.Status) {
+	case domain.ContainerStatusExited, domain.ContainerStatusStopped, domain.ContainerStatusCreated:
+		return true
+	case domain.ContainerStatusRunning:
+	default:
+		return false
+	}
+	active, ok, err := s.deps.State.LoadActive(ctx, held.App)
+	if err != nil || !ok {
+		return false
+	}
+	eff := active.Services[held.Service]
+	if eff.Container != held.ContainerID {
+		return false
+	}
+	observed, err := s.deps.Runtime.GetContainerBackendBinds(ctx, held.ContainerID, backendPorts(eff.Spec))
+	if err != nil {
+		return false
+	}
+	return !slices.ContainsFunc(observed, func(bind domain.ContainerBackendBind) bool {
+		return string(bind.Protocol) == held.Proto && bind.HostPort == held.Port
+	})
 }

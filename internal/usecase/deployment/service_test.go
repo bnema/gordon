@@ -98,26 +98,30 @@ func TestReconcileBoot_ContinuesAfterAppFailure(t *testing.T) {
 	state.EXPECT().Recover(mock.Anything).Return(nil)
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"bad", "good"}, nil).Once()
 	// bad app: Start fails bind verification, binds withdrawn.
-	state.EXPECT().LoadIntent(mock.Anything, "bad").Return(domain.AppStopIntent{App: "bad"}, nil).Once()
+	state.EXPECT().LoadIntent(mock.Anything, "bad").Return(domain.AppStopIntent{App: "bad"}, nil).Twice()
 	state.EXPECT().LoadActive(mock.Anything, "bad").Return(badActive, true, nil)
 	state.EXPECT().LoadLatestOperation(mock.Anything, "bad").Return(domain.AppOperation{}, false, nil).Maybe()
 	state.EXPECT().SaveOperation(mock.Anything, mock.Anything).Return(nil)
 	state.EXPECT().SaveIntent(mock.Anything, mock.Anything).Return(nil)
-	state.EXPECT().LoadRecoveryInhibitions(mock.Anything, "bad").Return(nil, nil).Once()
-	runtime.EXPECT().IsContainerRunning(mock.Anything, "ctr-bad").Return(true, nil).Once()
+	state.EXPECT().LoadRecoveryInhibitions(mock.Anything, "bad").Return(nil, nil).Twice()
+	runtime.EXPECT().IsContainerRunning(mock.Anything, "ctr-bad").Return(true, nil).Twice()
 	runtime.EXPECT().InspectContainer(mock.Anything, "ctr-bad").Return(&domain.Container{ID: "ctr-bad", Status: "running", StartedAt: executionStartedAt}, nil).Maybe()
-	runtime.EXPECT().GetContainerBackendBinds(mock.Anything, "ctr-bad", mock.Anything).Return(nil, assert.AnError).Once()
+	runtime.EXPECT().GetContainerBackendBinds(mock.Anything, "ctr-bad", mock.Anything).Return(nil, assert.AnError).Twice()
 	// No traffic boundary is wired here, so the fail-closed bind
 	// withdrawal is a no-op and deployment writes no ACTIVE binds itself.
 	// good app: still verified after the bad one failed.
-	state.EXPECT().LoadIntent(mock.Anything, "good").Return(domain.AppStopIntent{App: "good"}, nil).Once()
+	state.EXPECT().LoadIntent(mock.Anything, "good").Return(domain.AppStopIntent{App: "good"}, nil).Twice()
 	// Start load + bind-refresh reload.
 	state.EXPECT().LoadActive(mock.Anything, "good").Return(goodActive, true, nil)
 	state.EXPECT().LoadLatestOperation(mock.Anything, "good").Return(domain.AppOperation{}, false, nil).Maybe()
-	state.EXPECT().LoadRecoveryInhibitions(mock.Anything, "good").Return(nil, nil).Once()
-	runtime.EXPECT().IsContainerRunning(mock.Anything, "ctr-good").Return(true, nil).Once()
+	state.EXPECT().LoadRecoveryInhibitions(mock.Anything, "good").Return(nil, nil).Twice()
+	runtime.EXPECT().IsContainerRunning(mock.Anything, "ctr-good").Return(true, nil).Twice()
 	runtime.EXPECT().InspectContainer(mock.Anything, "ctr-good").Return(&domain.Container{ID: "ctr-good", Status: "running", StartedAt: executionStartedAt}, nil).Maybe()
-	runtime.EXPECT().GetContainerBackendBinds(mock.Anything, "ctr-good", mock.Anything).Return([]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 32777, Protocol: domain.NetworkProtocolTCP}}, nil).Once()
+	runtime.EXPECT().GetContainerBackendBinds(mock.Anything, "ctr-good", mock.Anything).Return([]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 32777, Protocol: domain.NetworkProtocolTCP}}, nil).Twice()
+	// Only the live binds of the healthy app replace what was recorded.
+	state.EXPECT().ReplaceBackendBinds(mock.Anything, []domain.AppBackendBinds{
+		{App: "good", Service: "web", ContainerID: "ctr-good", TCP: map[int]int{8080: 32777}, UDP: map[int]int{}},
+	}).Return(nil).Once()
 	state.EXPECT().RegisterBackendBinds(mock.Anything, mock.Anything).Return(nil).Once()
 	// Bind refresh persists the new bind (differs from recorded nil).
 	state.EXPECT().SaveActive(mock.Anything, mock.Anything).Return(nil).Once()

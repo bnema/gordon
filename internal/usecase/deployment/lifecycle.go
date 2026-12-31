@@ -639,35 +639,6 @@ func (s *Service) retirePendingForStop(ctx context.Context, app string, result *
 	return failed, nil
 }
 
-// ReconcileBoot reconciles apps intended to run after a daemon boot:
-// every non-stopped app with ACTIVE services is verified through Start,
-// including all-running apps: ephemeral loopback binds may shift across
-// any runtime restart while the daemon is away, so recorded binds are
-// re-inspected (never trusted) before the proxy can dial them.
-// Recovery first; no duplication of running instances; no activation of
-// pending desired revisions. Explicitly stopped apps stay stopped.
-// A failing app never blocks the verification of the following apps;
-// failures are aggregated and every unverified bind is withdrawn from
-// ACTIVE (see failServiceStep), so the post-boot host index rebuild
-// projects fail-closed for all of them.
-func (s *Service) ReconcileBoot(ctx context.Context) error {
-	ctx = lifecycleCtx(ctx, "ReconcileBoot", "boot")
-	if err := s.deps.State.Recover(ctx); err != nil {
-		return fmt.Errorf("deployment: recover before boot reconcile: %w", err)
-	}
-	apps, err := s.deps.State.ListApps(ctx)
-	if err != nil {
-		return fmt.Errorf("deployment: list apps: %w", err)
-	}
-	var failures []error
-	for _, app := range apps {
-		if err := s.reconcileBootApp(ctx, app); err != nil {
-			failures = append(failures, err)
-		}
-	}
-	return errors.Join(failures...)
-}
-
 // reconcileBootApp verifies one app at boot under the app lock. Explicitly
 // stopped apps and apps without ACTIVE services are skipped without error.
 // Stopped intent is converged: a container revived by native restart
@@ -932,6 +903,9 @@ func (s *Service) failServiceStep(ctx context.Context, app, name string, eff dom
 	s.clearServiceBinds(ctx, app, name)
 }
 
+// withdrawStateDeadline bounds a withdrawal that must outlive its caller.
+const withdrawStateDeadline = 10 * time.Second
+
 // clearServiceBinds withdraws a service's recorded backend binds from
 // ACTIVE through the canonical traffic boundary: a bind that failed
 // verification, refresh, or readiness must never be served, because the
@@ -943,6 +917,9 @@ func (s *Service) clearServiceBinds(ctx context.Context, app, name string) {
 	if s.deps.Traffic == nil {
 		return
 	}
+	// The step may have failed because its deadline expired.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), withdrawStateDeadline)
+	defer cancel()
 	if err := s.deps.Traffic.WithdrawServiceState(ctx, app, name); err != nil {
 		log := zerowrap.FromCtx(ctx)
 		log.Warn().Err(err).Str("app", app).Str("service", name).Msg("deployment: failed to withdraw unverified binds")

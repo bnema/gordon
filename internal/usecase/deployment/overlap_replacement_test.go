@@ -483,10 +483,10 @@ func TestBootRecovery_DoesNotRepublishUnverifiedBindsOfAPublishedCandidate(t *te
 	svc := overlapService(store, runtime, images, secrets, traffic)
 
 	// The candidate restarted and now publishes a different port.
-	runtime.EXPECT().IsContainerRunning(mock.Anything, "c-new").Return(true, nil).Once()
+	runtime.EXPECT().IsContainerRunning(mock.Anything, "c-new").Return(true, nil).Twice()
 	runtime.EXPECT().InspectContainer(mock.Anything, "c-new").Return(&domain.Container{ID: "c-new", Status: "running", StartedAt: executionStartedAt}, nil).Maybe()
 	runtime.EXPECT().GetContainerBackendBinds(mock.Anything, "c-new", mock.Anything).Return(
-		[]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 18090, Protocol: domain.NetworkProtocolTCP}}, nil).Once()
+		[]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 18090, Protocol: domain.NetworkProtocolTCP}}, nil).Twice()
 	require.NoError(t, svc.ReconcileBoot(ctx))
 
 	require.Positive(t, traffic.rebuildCount())

@@ -690,3 +690,41 @@ func TestStore_OperationJournalsAreBounded(t *testing.T) {
 	require.False(t, claimed)
 	require.Equal(t, "succeeded", replay.Outcome)
 }
+
+// Applying a manifest must not free a host or an entrypoint that the running
+// service still uses.
+func TestStore_ReservationsCoverDesiredAndActive(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	hosts := func() []string {
+		checkpoint, err := store.LoadCheckpoint(ctx)
+		require.NoError(t, err)
+		var hosts []string
+		for _, res := range checkpoint.Reservations {
+			if res.App == "blog" {
+				hosts = append(hosts, res.Proto+":"+res.Host+fmt.Sprint(res.Port))
+			}
+		}
+		return hosts
+	}
+	running := domain.AppService{
+		HTTP: []domain.AppHTTPInterface{{Host: "old.example.com", Port: 8080}},
+		TCP:  []domain.AppTCPInterface{{Entrypoint: "game", Port: 25565, Publish: "0.0.0.0:25565"}},
+	}
+	require.NoError(t, store.SaveActive(ctx, domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
+		"web": {Container: "c-1", Spec: running},
+	}}))
+	require.NoError(t, store.RegisterBackendBinds(ctx, []domain.AppListenerReservation{backendClaim("blog", "web", "c-1", 42000)}))
+	require.NoError(t, store.AcceptApply(ctx, testIntent("blog", "rev-1")))
+	require.ElementsMatch(t, []string{"http:blog.example.com0", "http:old.example.com0", "tcp:25565", "tcp:42000"}, hosts())
+
+	running.HTTP[0].Host, running.TCP = "blog.example.com", nil
+	require.NoError(t, store.SaveActive(ctx, domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
+		"web": {Container: "c-1", Spec: running},
+	}}))
+	require.ElementsMatch(t, []string{"http:blog.example.com0", "tcp:42000"}, hosts())
+
+	require.NoError(t, store.ReleaseBackendBinds(ctx, "blog", "c-1"))
+	require.NoError(t, store.RetireApp(ctx, "blog"))
+	require.Empty(t, hosts())
+}

@@ -320,6 +320,7 @@ func runServers(ctx context.Context, v *viper.Viper, cfg Config, svc *services, 
 	// Stop app administration before tearing down traffic/runtime dependencies,
 	// so no new mutation can begin during shutdown.
 	localAdmin.Close()
+	stopBootRecovery(svc)
 	registrySrvs := []*http.Server{registrySrv, internalRegistrySrv}
 	return gracefulShutdown(registrySrvs, proxySrv, tlsSrv, svc.containerSvc, svc.proxySvc, svc.pkiSvc, svc.publicTLSSvc, svc.trafficManager, svc.appMonitor, svc.appSvcImpl, svc.appState, log, drainTimeout(cfg))
 }

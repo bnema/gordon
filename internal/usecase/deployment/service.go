@@ -120,6 +120,8 @@ type Service struct {
 	// generation, so a native restart is detected without restarting
 	// the workload ourselves.
 	executions executionTracker
+	// boot tracks app recoveries still running after ReconcileBoot.
+	boot bootRecovery
 	// bindMu guards bindPolicies. A config reload replaces the whole
 	// map atomically; deploy paths read the current map without holding
 	// the lock.

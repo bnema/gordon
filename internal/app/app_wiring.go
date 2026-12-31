@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"time"
 
 	"bnema.dev/zerowrap"
 
@@ -308,4 +309,15 @@ func reconcileAppsAtBoot(ctx context.Context, svc *services, log zerowrap.Logger
 		svc.appMonitor = newAppMonitor(svc.appDeploySvc, log)
 	}
 	svc.appMonitor.Start(ctx)
+}
+
+// stopBootRecovery ends the app recoveries still running since boot, before the
+// state and the runtime they use are torn down.
+func stopBootRecovery(svc *services) {
+	if svc.appDeploySvc == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	svc.appDeploySvc.StopBoot(ctx)
 }

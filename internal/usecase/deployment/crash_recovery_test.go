@@ -199,19 +199,21 @@ func TestBootRecovery_RemovesUnpublishedCandidateAndKeepsServingGeneration(t *te
 	// still running, so it is verified and kept, never rebuilt or stopped.
 	var order []string
 	runtime2 := outmocks.NewMockContainerRuntime(t)
+	// The inventory of live binds comes first and changes no container.
+	runtime2.EXPECT().IsContainerRunning(mock.Anything, "c-old").Return(true, nil).Once()
 	runtime2.EXPECT().RemoveContainer(mock.Anything, "c-orphan", true).RunAndReturn(
 		func(context.Context, string, bool) error {
 			order = append(order, "remove-orphan")
+			runtime2.EXPECT().IsContainerRunning(mock.Anything, "c-old").RunAndReturn(
+				func(context.Context, string) (bool, error) {
+					order = append(order, "verify-published-generation")
+					return true, nil
+				}).Once()
 			return nil
-		}).Once()
-	runtime2.EXPECT().IsContainerRunning(mock.Anything, "c-old").RunAndReturn(
-		func(context.Context, string) (bool, error) {
-			order = append(order, "verify-published-generation")
-			return true, nil
 		}).Once()
 	runtime2.EXPECT().InspectContainer(mock.Anything, "c-old").Return(&domain.Container{ID: "c-old", Status: "running", StartedAt: executionStartedAt}, nil).Maybe()
 	runtime2.EXPECT().GetContainerBackendBinds(mock.Anything, "c-old", mock.Anything).Return(
-		[]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 18080, Protocol: domain.NetworkProtocolTCP}}, nil).Once()
+		[]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 18080, Protocol: domain.NetworkProtocolTCP}}, nil).Twice()
 
 	rebooted := deployment.NewService(deployment.Deps{
 		State: store, Runtime: runtime2, Images: images, Secrets: secrets,
@@ -519,6 +521,7 @@ func TestBootRecovery_FailsClosedWhenCandidateCannotBeRemoved(t *testing.T) {
 
 	runtime := outmocks.NewMockContainerRuntime(t)
 	runtime.EXPECT().RemoveContainer(mock.Anything, "c-orphan", true).Return(assert.AnError)
+	runtime.EXPECT().IsContainerRunning(mock.Anything, "c-old").Return(false, nil).Once()
 
 	svc := deployment.NewService(deployment.Deps{
 		State: store, Runtime: runtime, Images: images, Secrets: secrets,

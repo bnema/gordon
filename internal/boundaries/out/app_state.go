@@ -54,8 +54,16 @@ type AppState interface {
 	// verified withdrawal; same-app claims never self-conflict.
 	RegisterBackendBinds(ctx context.Context, binds []domain.AppListenerReservation) error
 
-	// ReleaseBackendBinds drops Gordon-generated loopback claims for one
-	// retired container. Unknown claims are ignored.
+	// ReplaceBackendBinds makes live the only trusted backend binds: in one
+	// transaction it replaces every Gordon-generated claim and every bind
+	// recorded in ACTIVE. A service absent from live keeps no bind. Ports
+	// claimed twice in live are dropped for both services. Only boot recovery
+	// calls it, before anything is published.
+	ReplaceBackendBinds(ctx context.Context, live []domain.AppBackendBinds) error
+
+	// ReleaseBackendBinds drops the Gordon-generated loopback claims of one
+	// container that no longer holds them, and the binds ACTIVE records for
+	// that container. Unknown claims are ignored.
 	ReleaseBackendBinds(ctx context.Context, app, containerID string) error
 
 	// ListApps returns normalized names of apps with any state.

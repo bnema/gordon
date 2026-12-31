@@ -66,6 +66,18 @@ func ReservationsFor(spec AppSpec) []AppListenerReservation {
 	return reservations
 }
 
+// ActiveReservations returns the public claims of the services an app actually
+// runs, which can differ from its desired manifest until it is deployed.
+func ActiveReservations(active AppActive) []AppListenerReservation {
+	spec := AppSpec{Name: active.App}
+	for name, svc := range active.Services {
+		service := svc.Spec
+		service.Name = name
+		spec.Services = append(spec.Services, service)
+	}
+	return ReservationsFor(spec)
+}
+
 // reservationIP maps an empty publish host to the wildcard entry.
 func reservationIP(host string) string {
 	if host == "" {

@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"maps"
+	"slices"
+	"time"
+)
 
 // App state records are persistence shapes: the store adapter serializes them as
 // JSON, the apps use case orchestrates transitions. No secret VALUES
@@ -75,6 +79,32 @@ type AppListenerReservation struct {
 	// container holding the bind, so old and replacement binds coexist
 	// and release targets exactly one retired container.
 	ContainerID string `json:"container_id,omitempty"`
+}
+
+// AppBackendBinds are the loopback binds the engine reports for the running
+// container of one service, by container port.
+type AppBackendBinds struct {
+	App         string
+	Service     string
+	ContainerID string
+	TCP         map[int]int
+	UDP         map[int]int
+}
+
+// Claims returns the Gordon-generated reservations of the binds.
+func (b AppBackendBinds) Claims() []AppListenerReservation {
+	claims := make([]AppListenerReservation, 0, len(b.TCP)+len(b.UDP))
+	add := func(proto string, binds map[int]int) {
+		for _, port := range slices.Sorted(maps.Keys(binds)) {
+			claims = append(claims, AppListenerReservation{
+				Proto: proto, IP: "127.0.0.1", Port: binds[port], Service: b.Service, App: b.App,
+				Owner: OwnerGordonBackend, ContainerID: b.ContainerID,
+			})
+		}
+	}
+	add("tcp", b.TCP)
+	add("udp", b.UDP)
+	return claims
 }
 
 // AppDesiredRevision is one accepted desired revision.

@@ -1288,6 +1288,63 @@ func (_c *MockAppState_ReleaseBackendBinds_Call) RunAndReturn(run func(ctx conte
 	return _c
 }
 
+// ReplaceBackendBinds provides a mock function for the type MockAppState
+func (_mock *MockAppState) ReplaceBackendBinds(ctx context.Context, live []domain.AppBackendBinds) error {
+	ret := _mock.Called(ctx, live)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ReplaceBackendBinds")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, []domain.AppBackendBinds) error); ok {
+		r0 = returnFunc(ctx, live)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockAppState_ReplaceBackendBinds_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ReplaceBackendBinds'
+type MockAppState_ReplaceBackendBinds_Call struct {
+	*mock.Call
+}
+
+// ReplaceBackendBinds is a helper method to define mock.On call
+//   - ctx context.Context
+//   - live []domain.AppBackendBinds
+func (_e *MockAppState_Expecter) ReplaceBackendBinds(ctx any, live any) *MockAppState_ReplaceBackendBinds_Call {
+	return &MockAppState_ReplaceBackendBinds_Call{Call: _e.mock.On("ReplaceBackendBinds", ctx, live)}
+}
+
+func (_c *MockAppState_ReplaceBackendBinds_Call) Run(run func(ctx context.Context, live []domain.AppBackendBinds)) *MockAppState_ReplaceBackendBinds_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 []domain.AppBackendBinds
+		if args[1] != nil {
+			arg1 = args[1].([]domain.AppBackendBinds)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *MockAppState_ReplaceBackendBinds_Call) Return(err error) *MockAppState_ReplaceBackendBinds_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockAppState_ReplaceBackendBinds_Call) RunAndReturn(run func(ctx context.Context, live []domain.AppBackendBinds) error) *MockAppState_ReplaceBackendBinds_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // RetireApp provides a mock function for the type MockAppState
 func (_mock *MockAppState) RetireApp(ctx context.Context, app string) error {
 	ret := _mock.Called(ctx, app)

@@ -887,39 +887,52 @@ func materializeIntentLocked(tx *bolt.Tx, bucket *bolt.Bucket, intent domain.App
 	if err := putRecord(bucket, keyDesired, rev); err != nil {
 		return err
 	}
-	return foldReservationsLocked(tx, intent)
+	return syncReservationsLocked(tx, bucket, intent.App)
 }
 
-// foldReservationsLocked folds one committed intent's deltas into the checkpoint.
-func foldReservationsLocked(tx *bolt.Tx, intent domain.AppApplyIntent) error {
-	bucket := tx.Bucket(bucketCheckpoint)
-	if bucket == nil {
-		return fmt.Errorf("appstate: missing checkpoint bucket: %w", domain.ErrAppStateIO)
-	}
-	var checkpoint domain.AppStoreCheckpoint
-	raw := bucket.Get(keyStoreRecord)
-	if raw == nil {
-		checkpoint = domain.AppStoreCheckpoint{Version: domain.AppStoreVersion}
-	} else if err := unmarshal(raw, &checkpoint, "store"); err != nil {
-		return err
-	}
-	kept := checkpoint.Reservations[:0]
-	for _, res := range checkpoint.Reservations {
-		if res.App != intent.App {
-			kept = append(kept, res)
-		}
-	}
-	kept = append(kept, intent.Reservations...)
-	checkpoint.Version = domain.AppStoreVersion
-	checkpoint.Reservations = kept
-	encoded, err := marshal(checkpoint)
+// syncReservationsLocked recomputes the public reservations of one app: what
+// its desired manifest claims and what its running services still use. A
+// claim is released only when neither does, so applying a manifest never frees
+// an entrypoint or a host before the running service gave it up.
+func syncReservationsLocked(tx *bolt.Tx, bucket *bolt.Bucket, app string) error {
+	checkpoint, store, err := loadCheckpointLocked(tx)
 	if err != nil {
 		return err
 	}
-	if err := bucket.Put(keyStoreRecord, encoded); err != nil {
-		return fmt.Errorf("appstate: write checkpoint: %w", domain.ErrAppStateIO)
+	claims, err := publicReservationsLocked(bucket, app)
+	if err != nil {
+		return err
 	}
-	return nil
+	kept := make([]domain.AppListenerReservation, 0, len(checkpoint.Reservations)+len(claims))
+	for _, res := range checkpoint.Reservations {
+		if res.App != app || res.Owner == domain.OwnerGordonBackend {
+			kept = append(kept, res)
+		}
+	}
+	checkpoint.Reservations = append(kept, claims...)
+	checkpoint.Version = domain.AppStoreVersion
+	return putCheckpointLocked(store, checkpoint)
+}
+
+func publicReservationsLocked(bucket *bolt.Bucket, app string) ([]domain.AppListenerReservation, error) {
+	var desired domain.AppDesiredRevision
+	if _, err := getRecord(bucket, keyDesired, &desired, "desired"); err != nil {
+		return nil, err
+	}
+	var active domain.AppActive
+	if _, err := getRecord(bucket, keyActive, &active, "active"); err != nil {
+		return nil, err
+	}
+	active.App = app
+	claims := slices.Clone(desired.Reservations)
+	for _, claim := range domain.ActiveReservations(active) {
+		if !slices.ContainsFunc(claims, func(other domain.AppListenerReservation) bool {
+			return other.Proto == claim.Proto && other.Host == claim.Host && other.IP == claim.IP && other.Port == claim.Port
+		}) {
+			claims = append(claims, claim)
+		}
+	}
+	return claims, nil
 }
 
 // materializeCommittedLocked finishes all committed intents for one app.
@@ -1486,7 +1499,10 @@ func (s *Store) RetireApp(ctx context.Context, app string) error {
 		if err := archiveRetainedOwnershipLocked(tx, bucket); err != nil {
 			return err
 		}
-		return clearIncarnationStateLocked(bucket, app)
+		if err := clearIncarnationStateLocked(bucket, app); err != nil {
+			return err
+		}
+		return syncReservationsLocked(tx, bucket, app)
 	})
 }
 
@@ -1551,8 +1567,128 @@ func (s *Store) SaveActive(ctx context.Context, active domain.AppActive) error {
 		if _, err := ensureAppRecordLocked(bucket, active.App, true); err != nil {
 			return err
 		}
-		return putRecord(bucket, keyActive, active)
+		if err := putRecord(bucket, keyActive, active); err != nil {
+			return err
+		}
+		return syncReservationsLocked(tx, bucket, active.App)
 	})
+}
+
+// ReplaceBackendBinds implements out.AppState.
+func (s *Store) ReplaceBackendBinds(ctx context.Context, live []domain.AppBackendBinds) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	live = withoutSharedPorts(live)
+	return s.db.Update(func(tx *bolt.Tx) error {
+		apps := tx.Bucket(bucketApps)
+		if apps == nil {
+			return nil
+		}
+		var names []string
+		if err := apps.ForEachBucket(func(name []byte) error {
+			names = append(names, string(name))
+			return nil
+		}); err != nil {
+			return fmt.Errorf("appstate: list apps: %w", domain.ErrAppStateIO)
+		}
+		checkpoint, store, err := loadCheckpointLocked(tx)
+		if err != nil {
+			return err
+		}
+		checkpoint.Reservations = slices.DeleteFunc(checkpoint.Reservations, func(res domain.AppListenerReservation) bool {
+			return res.Owner == domain.OwnerGordonBackend
+		})
+		for _, binds := range live {
+			checkpoint.Reservations = append(checkpoint.Reservations, binds.Claims()...)
+		}
+		checkpoint.Version = domain.AppStoreVersion
+		if err := putCheckpointLocked(store, checkpoint); err != nil {
+			return err
+		}
+		for _, name := range names {
+			if err := replaceActiveBindsLocked(tx, name, live); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// withoutSharedPorts drops every bind set that shares a port with another one:
+// two live containers cannot hold one port, so one of them moved while the
+// engine was being read, and it is unknown which.
+func withoutSharedPorts(live []domain.AppBackendBinds) []domain.AppBackendBinds {
+	type port struct {
+		proto string
+		port  int
+	}
+	holders := map[port]int{}
+	for _, binds := range live {
+		for _, claim := range binds.Claims() {
+			holders[port{claim.Proto, claim.Port}]++
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(live), func(binds domain.AppBackendBinds) bool {
+		return slices.ContainsFunc(binds.Claims(), func(claim domain.AppListenerReservation) bool {
+			return holders[port{claim.Proto, claim.Port}] > 1
+		})
+	})
+}
+
+func replaceActiveBindsLocked(tx *bolt.Tx, app string, live []domain.AppBackendBinds) error {
+	bucket, err := appBucket(tx, app, true)
+	if err != nil {
+		return err
+	}
+	var active domain.AppActive
+	found, err := getRecord(bucket, keyActive, &active, "active")
+	if err != nil {
+		return err
+	}
+	if found {
+		for name, svc := range active.Services {
+			svc.BackendBinds, svc.UDPBackendBinds = nil, nil
+			for _, binds := range live {
+				if binds.App == app && binds.Service == name && binds.ContainerID == svc.Container {
+					svc.BackendBinds, svc.UDPBackendBinds = binds.TCP, binds.UDP
+				}
+			}
+			active.Services[name] = svc
+		}
+		if err := putRecord(bucket, keyActive, active); err != nil {
+			return err
+		}
+	}
+	return syncReservationsLocked(tx, bucket, app)
+}
+
+// clearContainerBindsLocked drops the binds ACTIVE records for one container.
+func clearContainerBindsLocked(tx *bolt.Tx, app, containerID string) error {
+	bucket, err := appBucket(tx, app, false)
+	if err != nil || bucket == nil {
+		return err
+	}
+	var active domain.AppActive
+	found, err := getRecord(bucket, keyActive, &active, "active")
+	if err != nil || !found {
+		return err
+	}
+	changed := false
+	for name, svc := range active.Services {
+		if svc.Container == containerID && (len(svc.BackendBinds) > 0 || len(svc.UDPBackendBinds) > 0) {
+			svc.BackendBinds, svc.UDPBackendBinds = nil, nil
+			active.Services[name] = svc
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if bucket, err = appBucket(tx, app, true); err != nil {
+		return err
+	}
+	return putRecord(bucket, keyActive, active)
 }
 
 // RegisterBackendBinds implements out.AppState. Backend claims join the
@@ -1665,34 +1801,17 @@ func (s *Store) ReleaseBackendBinds(ctx context.Context, app, containerID string
 		return err
 	}
 	return s.db.Update(func(tx *bolt.Tx) error {
-		bucket := tx.Bucket(bucketCheckpoint)
-		if bucket == nil {
-			return fmt.Errorf("appstate: missing checkpoint bucket: %w", domain.ErrAppStateIO)
-		}
-		var checkpoint domain.AppStoreCheckpoint
-		raw := bucket.Get(keyStoreRecord)
-		if raw == nil {
-			return nil
-		}
-		if err := unmarshal(raw, &checkpoint, "store"); err != nil {
-			return err
-		}
-		kept := checkpoint.Reservations[:0]
-		for _, existing := range checkpoint.Reservations {
-			if existing.Owner == domain.OwnerGordonBackend && existing.App == app && existing.ContainerID == containerID {
-				continue
-			}
-			kept = append(kept, existing)
-		}
-		checkpoint.Reservations = kept
-		encoded, err := marshal(checkpoint)
+		checkpoint, bucket, err := loadCheckpointLocked(tx)
 		if err != nil {
 			return err
 		}
-		if err := bucket.Put(keyStoreRecord, encoded); err != nil {
-			return fmt.Errorf("appstate: write checkpoint: %w", domain.ErrAppStateIO)
+		checkpoint.Reservations = slices.DeleteFunc(checkpoint.Reservations, func(res domain.AppListenerReservation) bool {
+			return res.Owner == domain.OwnerGordonBackend && res.App == app && res.ContainerID == containerID
+		})
+		if err := putCheckpointLocked(bucket, checkpoint); err != nil {
+			return err
 		}
-		return nil
+		return clearContainerBindsLocked(tx, app, containerID)
 	})
 }
 
