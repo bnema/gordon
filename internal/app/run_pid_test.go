@@ -21,7 +21,12 @@ func TestRuntimeFilesReplaceExistingPaths(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "outside")
 	require.NoError(t, os.WriteFile(outside, []byte("untouched"), 0o600))
 	require.NoError(t, os.Symlink(outside, filepath.Join(dir, internalCredentialsFile)))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "gordon.pid"), nil, 0o666))
+	loosePid := filepath.Join(dir, "gordon.pid")
+	require.NoError(t, os.WriteFile(loosePid, nil, 0o600))
+	require.NoError(t, os.Chmod(loosePid, 0o666))
+	loose, err := os.Stat(loosePid)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o666), loose.Mode().Perm())
 
 	require.NoError(t, persistInternalCredentials("user", "password"))
 	pidFile := createPidFile(zerowrap.Default())

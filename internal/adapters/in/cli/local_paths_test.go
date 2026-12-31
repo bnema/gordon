@@ -16,6 +16,10 @@ import (
 // A lower-trust user controls the working directory; it must never choose the
 // root certificate that becomes trusted host-wide.
 func TestCAInstallIgnoresWorkingDirectory(t *testing.T) {
+	const systemConfig = "/etc/gordon/gordon.toml"
+	if _, err := os.Stat(systemConfig); err == nil {
+		t.Skip(systemConfig + " exists and would be read as the server config")
+	}
 	const edge = "\n[entrypoints.edge]\nprotocol = \"smart_tcp\"\n"
 	stubCARemote(t, nil)
 	t.Setenv("GORDON_SERVER_DATA_DIR", "")
