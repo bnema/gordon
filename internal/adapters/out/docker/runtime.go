@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -72,11 +71,6 @@ func (h hijackedReadCloser) Close() error {
 	return nil
 }
 
-type removeOnCloseFile struct {
-	*os.File
-	path string
-}
-
 func (p *pipeReadCloser) Read(b []byte) (int, error) {
 	return p.pr.Read(b)
 }
@@ -102,15 +96,6 @@ func (p *pipeReadCloser) Close() error {
 		}
 	})
 	return closeErr
-}
-
-func (f *removeOnCloseFile) Close() error {
-	closeErr := f.File.Close()
-	removeErr := os.Remove(f.path)
-	if closeErr != nil {
-		return closeErr
-	}
-	return removeErr
 }
 
 // NewRuntime creates a new Docker runtime instance.
@@ -2355,90 +2340,54 @@ func (r *Runtime) CopyFromContainer(ctx context.Context, containerID, srcPath st
 	return reader, nil
 }
 
-// extractFileFromTar extracts a single file from a tar archive.
+// extractFileFromTar streams a single file from a tar archive. The archive of a
+// copied file holds one entry, named by its path or its basename. Nothing is
+// written to the host: the container decides how large the file is. A second
+// match fails the stream before its end, so the caller discards the copy.
 func extractFileFromTar(reader io.ReadCloser, targetPath string) (io.ReadCloser, error) {
 	tr := tar.NewReader(reader)
-	targetName := normalizedTarPath(targetPath)
-	targetBase := filepath.Base(targetName)
-	var fallback *removeOnCloseFile
-	fallbackMatches := 0
+	header, err := nextTarMatch(tr, targetPath)
+	if err != nil {
+		_ = reader.Close()
+		if errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("file not found in container: %s", targetPath)
+		}
+		return nil, err
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		defer reader.Close()
+		if _, err := io.CopyN(pw, tr, header.Size); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		_, err := nextTarMatch(tr, targetPath)
+		switch {
+		case err == nil:
+			err = fmt.Errorf("ambiguous matches in container archive for: %s", targetPath)
+		case errors.Is(err, io.EOF):
+			err = nil
+		}
+		_ = pw.CloseWithError(err)
+	}()
+	return &pipeReadCloser{pr: pr, pw: pw, original: reader}, nil
+}
 
+// nextTarMatch advances to the next regular file named targetPath or its
+// basename. It returns io.EOF at the end of the archive.
+func nextTarMatch(tr *tar.Reader, targetPath string) (*tar.Header, error) {
+	targetName := normalizedTarPath(targetPath)
 	for {
 		header, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
 		if err != nil {
-			cleanupFallback(fallback)
-			_ = reader.Close()
 			return nil, err
 		}
 		if header.Typeflag != tar.TypeReg {
 			continue
 		}
-
-		headerName := normalizedTarPath(header.Name)
-		if headerName == targetName {
-			cleanupFallback(fallback)
-			return streamCurrentTarFile(reader, tr, header.Size), nil
+		if name := normalizedTarPath(header.Name); name == targetName || name == filepath.Base(targetName) {
+			return header, nil
 		}
-		if headerName == targetBase {
-			fallbackMatches++
-			if fallbackMatches == 1 {
-				fallback, err = bufferCurrentTarFile(tr, header.Size)
-				if err != nil {
-					_ = reader.Close()
-					return nil, err
-				}
-			}
-		}
-	}
-
-	_ = reader.Close()
-	if fallbackMatches == 1 {
-		if _, err := fallback.Seek(0, io.SeekStart); err != nil {
-			cleanupFallback(fallback)
-			return nil, err
-		}
-		return fallback, nil
-	}
-	cleanupFallback(fallback)
-	if fallbackMatches > 1 {
-		return nil, fmt.Errorf("ambiguous basename matches in container archive for: %s", targetPath)
-	}
-	return nil, fmt.Errorf("file not found in container: %s", targetPath)
-}
-
-func streamCurrentTarFile(reader io.ReadCloser, tr *tar.Reader, size int64) io.ReadCloser {
-	pr, pw := io.Pipe()
-	go func() {
-		defer reader.Close()
-		_, copyErr := io.CopyN(pw, tr, size)
-		if copyErr != nil {
-			_ = pw.CloseWithError(copyErr)
-			return
-		}
-		_ = pw.Close()
-	}()
-	return &pipeReadCloser{pr: pr, pw: pw, original: reader}
-}
-
-func bufferCurrentTarFile(tr *tar.Reader, size int64) (*removeOnCloseFile, error) {
-	file, err := os.CreateTemp("", "gordon-copy-from-container-*")
-	if err != nil {
-		return nil, err
-	}
-	fallback := &removeOnCloseFile{File: file, path: file.Name()}
-	if _, err := io.CopyN(fallback, tr, size); err != nil {
-		cleanupFallback(fallback)
-		return nil, err
-	}
-	return fallback, nil
-}
-
-func cleanupFallback(fallback *removeOnCloseFile) {
-	if fallback != nil {
-		_ = fallback.Close()
 	}
 }
 
