@@ -13,6 +13,7 @@ type Container struct {
 	Image        string
 	ImageID      string // Docker image ID (sha256 digest) used to detect redundant deploys
 	Name         string
+	Hostname     string // hostname the container was created with
 	Status       string
 	ExitCode     int
 	Ports        []int

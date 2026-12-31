@@ -2,6 +2,8 @@ package docker
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRuntime_GetContainerNetwork(t *testing.T) {
@@ -115,4 +118,29 @@ func TestRuntime_GetContainerNetwork_NilNetworkSettings(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, "bridge", network)
+}
+
+func TestRuntime_ConnectContainerToNetwork_SendsAliases(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/v1.41/networks/backend/connect", r.URL.Path)
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		var request struct {
+			Container      string
+			EndpointConfig struct{ Aliases []string }
+		}
+		assert.NoError(t, json.Unmarshal(body, &request))
+		assert.Equal(t, "abc123", request.Container)
+		assert.Equal(t, []string{"blog--db", "primary"}, request.EndpointConfig.Aliases)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	cli, err := client.New(client.WithHost("tcp://"+host), client.WithAPIVersion("1.41"), client.WithHTTPClient(server.Client()))
+	require.NoError(t, err)
+
+	err = NewRuntimeWithClient(cli).ConnectContainerToNetwork(context.Background(), "abc123", "backend", []string{"blog--db", "primary"})
+	require.NoError(t, err)
 }

@@ -232,10 +232,13 @@ gordon apps deploy app
    docker network inspect NETWORK_NAME
    ```
 
-3. Use the service name as the internal hostname:
+3. Inside one app, use the service name as the hostname. Across apps, use `<app>--<service>` or a [declared alias](../config/apps.md#names-on-shared-networks):
    ```javascript
-   // Correct
+   // Correct, same app
    connect("postgresql://postgres:5432/mydb")
+
+   // Correct, service of app "blog" over a shared network
+   connect("postgresql://blog--postgres:5432/mydb")
 
    // Wrong
    connect("postgresql://localhost:5432/mydb")

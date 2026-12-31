@@ -51,16 +51,16 @@ func (_m *MockContainerRuntime) EXPECT() *MockContainerRuntime_Expecter {
 }
 
 // ConnectContainerToNetwork provides a mock function for the type MockContainerRuntime
-func (_mock *MockContainerRuntime) ConnectContainerToNetwork(ctx context.Context, containerName string, networkName string) error {
-	ret := _mock.Called(ctx, containerName, networkName)
+func (_mock *MockContainerRuntime) ConnectContainerToNetwork(ctx context.Context, containerName string, networkName string, aliases []string) error {
+	ret := _mock.Called(ctx, containerName, networkName, aliases)
 
 	if len(ret) == 0 {
 		panic("no return value specified for ConnectContainerToNetwork")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) error); ok {
-		r0 = returnFunc(ctx, containerName, networkName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, []string) error); ok {
+		r0 = returnFunc(ctx, containerName, networkName, aliases)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -76,11 +76,12 @@ type MockContainerRuntime_ConnectContainerToNetwork_Call struct {
 //   - ctx context.Context
 //   - containerName string
 //   - networkName string
-func (_e *MockContainerRuntime_Expecter) ConnectContainerToNetwork(ctx any, containerName any, networkName any) *MockContainerRuntime_ConnectContainerToNetwork_Call {
-	return &MockContainerRuntime_ConnectContainerToNetwork_Call{Call: _e.mock.On("ConnectContainerToNetwork", ctx, containerName, networkName)}
+//   - aliases []string
+func (_e *MockContainerRuntime_Expecter) ConnectContainerToNetwork(ctx any, containerName any, networkName any, aliases any) *MockContainerRuntime_ConnectContainerToNetwork_Call {
+	return &MockContainerRuntime_ConnectContainerToNetwork_Call{Call: _e.mock.On("ConnectContainerToNetwork", ctx, containerName, networkName, aliases)}
 }
 
-func (_c *MockContainerRuntime_ConnectContainerToNetwork_Call) Run(run func(ctx context.Context, containerName string, networkName string)) *MockContainerRuntime_ConnectContainerToNetwork_Call {
+func (_c *MockContainerRuntime_ConnectContainerToNetwork_Call) Run(run func(ctx context.Context, containerName string, networkName string, aliases []string)) *MockContainerRuntime_ConnectContainerToNetwork_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -94,10 +95,15 @@ func (_c *MockContainerRuntime_ConnectContainerToNetwork_Call) Run(run func(ctx 
 		if args[2] != nil {
 			arg2 = args[2].(string)
 		}
+		var arg3 []string
+		if args[3] != nil {
+			arg3 = args[3].([]string)
+		}
 		run(
 			arg0,
 			arg1,
 			arg2,
+			arg3,
 		)
 	})
 	return _c
@@ -108,7 +114,7 @@ func (_c *MockContainerRuntime_ConnectContainerToNetwork_Call) Return(err error)
 	return _c
 }
 
-func (_c *MockContainerRuntime_ConnectContainerToNetwork_Call) RunAndReturn(run func(ctx context.Context, containerName string, networkName string) error) *MockContainerRuntime_ConnectContainerToNetwork_Call {
+func (_c *MockContainerRuntime_ConnectContainerToNetwork_Call) RunAndReturn(run func(ctx context.Context, containerName string, networkName string, aliases []string) error) *MockContainerRuntime_ConnectContainerToNetwork_Call {
 	_c.Call.Return(run)
 	return _c
 }

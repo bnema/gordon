@@ -182,7 +182,7 @@ func TestDeployHandoverPrepareFailureKeepsCandidateID(t *testing.T) {
 	runtime.EXPECT().ListNetworks(mock.Anything).Return([]*domain.NetworkInfo{}, nil)
 	runtime.EXPECT().CreateNetwork(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	runtime.EXPECT().CreateContainer(mock.Anything, mock.Anything).Return(&domain.Container{ID: "new"}, nil).Once()
-	runtime.EXPECT().ConnectContainerToNetwork(mock.Anything, "new", shared).Return(assert.AnError).Once()
+	runtime.EXPECT().ConnectContainerToNetwork(mock.Anything, "new", shared, []string{"blog--web"}).Return(assert.AnError).Once()
 	runtime.EXPECT().RemoveContainer(mock.Anything, "new", true).Return(nil).Once()
 	state.EXPECT().ReleaseBackendBinds(mock.Anything, "blog", "new").Return(nil).Once()
 	svc := NewService(Deps{State: state, Runtime: runtime, Traffic: traffic, Handover: HandoverConfig{MaxHold: time.Minute}}, zerowrap.Default())
