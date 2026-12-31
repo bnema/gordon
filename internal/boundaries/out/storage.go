@@ -34,6 +34,7 @@ type BlobStorage interface {
 	StartBlobUpload(name string) (string, error)
 
 	// AppendBlobChunk appends data to an in-progress upload.
+	// It reports ErrUploadInUse when another request holds the upload.
 	AppendBlobChunk(name, uuid string, data io.Reader, contentLength, maxBlobSize int64) (int64, error)
 
 	// GetBlobUpload returns a writer for the upload.
