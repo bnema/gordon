@@ -170,8 +170,10 @@ type preparedAppState struct {
 
 // LoadActive implements out.AppStateReader.
 func (s preparedAppState) LoadActive(ctx context.Context, app string) (domain.AppActive, bool, error) {
+	// Asked first: binds read before the preparation ended are the old ones.
+	ready := s.ready()
 	active, ok, err := s.AppStateReader.LoadActive(ctx, app)
-	if err != nil || s.ready() {
+	if err != nil || ready {
 		return active, ok, err
 	}
 	services := make(map[string]domain.AppEffectiveService, len(active.Services))

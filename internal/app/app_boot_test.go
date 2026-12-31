@@ -163,6 +163,30 @@ func TestPreparedAppStateHidesRecordedBinds(t *testing.T) {
 	assert.Equal(t, 32770, active.Services["web"].BackendBinds[8080])
 }
 
+// readyingState is a state whose load finishes the preparation: what it
+// returns was read before.
+type readyingState struct {
+	stubAppState
+	ready *bool
+}
+
+func (s readyingState) LoadActive(ctx context.Context, app string) (domain.AppActive, bool, error) {
+	active, ok, err := s.stubAppState.LoadActive(ctx, app)
+	*s.ready = true
+	return active, ok, err
+}
+
+func TestPreparedAppStateDecidesBeforeLoading(t *testing.T) {
+	ready := false
+	state := preparedAppState{
+		AppStateReader: readyingState{stubAppState: stubAppState{active: servedActive("c-1", 32770)}, ready: &ready},
+		ready:          func() bool { return ready },
+	}
+	active, _, err := state.LoadActive(t.Context(), "blog")
+	require.NoError(t, err)
+	assert.Empty(t, active.Services["web"].BackendBinds)
+}
+
 // flakyReplaceStore is the real store with a bind replacement that fails once.
 type flakyReplaceStore struct {
 	*appstate.Store
