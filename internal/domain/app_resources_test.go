@@ -40,10 +40,11 @@ func TestCPUsToNanoCPUs(t *testing.T) {
 	}{
 		{name: "unlimited", cpus: 0, want: 0},
 		{name: "fractional", cpus: 1.001, want: 1001000000},
+		{name: "minimum enforceable quota", cpus: 0.01, want: 10000000},
+		{name: "below enforceable quota", cpus: 0.0099, invalid: true},
+		{name: "zero engine quota", cpus: 0.000009, invalid: true},
 		{name: "round down", cpus: 1.0000000004, want: 1000000000},
 		{name: "round up", cpus: 1.0000000006, want: 1000000001},
-		{name: "half", cpus: 0.5e-9, want: 1},
-		{name: "below half", cpus: math.Nextafter(0.5e-9, 0), invalid: true},
 		{name: "negative", cpus: -1, invalid: true},
 		{name: "nan", cpus: math.NaN(), invalid: true},
 		{name: "infinity", cpus: math.Inf(1), invalid: true},

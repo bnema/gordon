@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // App manifest validation is owned by the domain.
@@ -341,6 +342,17 @@ func IsSensitiveBindDestination(dest string) bool {
 	return false
 }
 
+// ValidateMountDestination refuses characters a container engine reads as
+// mount syntax. Engines parse "name:path:options" and comma-separated option
+// lists, so a ':' or ',' in a destination would let a manifest choose mount
+// options; with Podman that includes an overlay upper directory on the host.
+func ValidateMountDestination(dest string) error {
+	if strings.ContainsFunc(dest, func(r rune) bool { return r == ':' || r == ',' || unicode.IsControl(r) }) {
+		return fmt.Errorf("%w: mount destination must not contain ':', ',' or control characters", ErrInvalidAppSpec)
+	}
+	return nil
+}
+
 // ValidateBindDestination checks one bind destination: absolute, clean,
 // normalized, and never a sensitive container path. It is pure and reusable
 // by manifest validation and by server-side source policy.
@@ -353,6 +365,9 @@ func ValidateBindDestination(dest string) error {
 	}
 	if path.Clean(dest) != dest {
 		return fmt.Errorf("%w: bind destination %q must be a normalized clean path", ErrInvalidAppSpec, dest)
+	}
+	if err := ValidateMountDestination(dest); err != nil {
+		return err
 	}
 	if IsSensitiveBindDestination(dest) {
 		return fmt.Errorf("%w: bind destination %q is a sensitive container path", ErrInvalidAppSpec, dest)
@@ -733,6 +748,9 @@ func (s *AppService) validateVolumes() (map[string]struct{}, error) {
 		seenVolumes[vol.Name] = struct{}{}
 		if !path.IsAbs(vol.Path) || path.Clean(vol.Path) != vol.Path {
 			return nil, fmt.Errorf("%w: service %q volume %q path must be absolute and normalized", ErrInvalidAppSpec, s.Name, vol.Name)
+		}
+		if err := ValidateMountDestination(vol.Path); err != nil {
+			return nil, fmt.Errorf("%w: service %q volume %q: %v", ErrInvalidAppSpec, s.Name, vol.Name, err)
 		}
 	}
 	return seenVolumes, nil

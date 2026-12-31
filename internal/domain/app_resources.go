@@ -35,7 +35,7 @@ func ParseResourceSize(value string) (int64, error) {
 // Validate checks normalized resource limits; explicit zero is rejected during decoding.
 func (r AppResources) Validate(service string) error {
 	if _, err := CPUsToNanoCPUs(r.CPUs); err != nil {
-		return fmt.Errorf("%w: service %q resources.cpus must be positive and representable as NanoCPUs", ErrInvalidAppSpec, service)
+		return fmt.Errorf("%w: service %q resources.cpus: %v", ErrInvalidAppSpec, service, err)
 	}
 	if r.Memory < 0 {
 		return fmt.Errorf("%w: service %q resources.memory must be positive", ErrInvalidAppSpec, service)
@@ -54,17 +54,25 @@ func (r AppResources) ResourceView() *AppResources {
 	return &r
 }
 
+// minCPUs is the smallest CPU quota engines enforce. They convert NanoCPUs to
+// microseconds per 100 ms period with integer division, so a smaller value can
+// become a zero quota, which means unlimited.
+const minCPUs = 0.01
+
 // CPUsToNanoCPUs converts cores to the nearest NanoCPU, rounding halves up.
-// Zero means unset/unlimited. Positive quotas must round to at least one
-// NanoCPU; non-finite, negative, and overflowing values are rejected.
+// Zero means unset/unlimited. Positive quotas below minCPUs and non-finite,
+// negative, and overflowing values are rejected.
 func CPUsToNanoCPUs(cpus float64) (int64, error) {
 	if math.IsNaN(cpus) || math.IsInf(cpus, 0) || cpus < 0 {
 		return 0, fmt.Errorf("CPU quota must be finite and non-negative")
 	}
+	if cpus > 0 && cpus < minCPUs {
+		return 0, fmt.Errorf("CPU quota must be at least %g cores", minCPUs)
+	}
 	rounded := math.Round(cpus * 1e9)
 	// float64(MaxInt64) is 2^63, already outside the int64 range.
-	if rounded >= float64(math.MaxInt64) || (cpus > 0 && rounded < 1) {
-		return 0, fmt.Errorf("CPU quota must round to 1..MaxInt64 NanoCPUs")
+	if rounded >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("CPU quota must not exceed MaxInt64 NanoCPUs")
 	}
 	return int64(rounded), nil
 }

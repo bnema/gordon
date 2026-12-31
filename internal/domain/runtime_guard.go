@@ -45,6 +45,9 @@ func (g RuntimeGuard) Check(config *ContainerConfig) error {
 		return fmt.Errorf("%w: %v", ErrRuntimeGuard, err)
 	}
 	for _, bind := range config.Binds {
+		if ValidateMountDestination(bind.Destination) != nil {
+			return fmt.Errorf("%w: destination of bind %q carries mount options", ErrRuntimeGuard, bind.Name)
+		}
 		if g.isOwnSecretBind(config, bind) {
 			continue
 		}
@@ -71,9 +74,12 @@ func guardNetworkLabel(mode string) string {
 }
 
 // checkGuardVolumes refuses volume names the runtime would read as host
-// paths and turn into binds.
+// paths and turn into binds, and destinations it would read as mount options.
 func checkGuardVolumes(volumes map[string]string) error {
 	for dest, name := range volumes {
+		if ValidateMountDestination(dest) != nil {
+			return fmt.Errorf("%w: destination of volume %q carries mount options", ErrRuntimeGuard, name)
+		}
 		if strings.ContainsAny(name, `/\`) {
 			return fmt.Errorf("%w: volume for %q is not a named volume", ErrRuntimeGuard, dest)
 		}

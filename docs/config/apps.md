@@ -133,7 +133,7 @@ memory_swap = "512m"
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `cpus` | number | Positive CPU quota in cores; fractional values are allowed. |
+| `cpus` | number | CPU quota in cores, at least `0.01`; fractional values are allowed. |
 | `memory` | string | Positive hard memory limit with `b`, `k`, `m`, or `g` units (case-insensitive, powers of 1024). |
 | `memory_swap` | string | Optional total memory plus swap allowance; requires explicit `memory` and must be at least that limit. Equal values disable swap. |
 

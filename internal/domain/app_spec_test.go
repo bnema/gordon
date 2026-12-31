@@ -54,6 +54,21 @@ func TestAppSpec_ValidateErrors(t *testing.T) {
 		{"http readiness authority", func(s *domain.AppSpec) { s.Services[0].Readiness.Path = "@127.0.0.1:9000/private" }, "origin-form path"},
 		{"http readiness absolute URL", func(s *domain.AppSpec) { s.Services[0].Readiness.Path = "http://127.0.0.1/private" }, "origin-form path"},
 		{"http readiness scheme relative", func(s *domain.AppSpec) { s.Services[0].Readiness.Path = "//127.0.0.1/private" }, "origin-form path"},
+		{"volume path mount options", func(s *domain.AppSpec) {
+			s.Services[0].Volumes = []domain.AppVolume{{Name: "data", Path: "/data:O,upperdir=/srv/host,workdir=/srv/work"}}
+		}, "must not contain"},
+		{"volume path colon", func(s *domain.AppSpec) {
+			s.Services[0].Volumes = []domain.AppVolume{{Name: "data", Path: "/data:ro"}}
+		}, "must not contain"},
+		{"bind path mount options", func(s *domain.AppSpec) {
+			s.Services[0].Binds = []domain.AppBind{{Name: "conf", Path: "/etc/app,U=true"}}
+		}, "must not contain"},
+		{"bind path control character", func(s *domain.AppSpec) {
+			s.Services[0].Binds = []domain.AppBind{{Name: "conf", Path: "/etc/app\nx"}}
+		}, "must not contain"},
+		{"sub-quantum cpu quota", func(s *domain.AppSpec) {
+			s.Services[0].Resources = domain.AppResources{CPUs: 0.000009}
+		}, "at least 0.01"},
 		{"network unknown service", func(s *domain.AppSpec) {
 			s.Networks = []domain.AppSharedNetwork{{Network: "n", Services: []string{"ghost"}}}
 		}, "unknown service"},
