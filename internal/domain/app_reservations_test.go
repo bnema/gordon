@@ -166,3 +166,33 @@ func TestActiveReservations_IncludesSharedNetworks(t *testing.T) {
 	}
 	assert.Equal(t, domain.ReservationsFor(spec), domain.ActiveReservations(active))
 }
+
+// Older versions stored two blocks for one network. Only the first block that
+// lists a service is published, so only that one is claimed.
+func TestReservationsFor_DuplicateNetworkBlocks(t *testing.T) {
+	spec := domain.AppSpec{
+		Name:     "blog",
+		Services: []domain.AppService{{Name: "db"}, {Name: "web"}},
+		Networks: []domain.AppSharedNetwork{
+			{Network: "backend", Services: []string{"db"}, Aliases: []string{"primary"}},
+			{Network: "backend", Services: []string{"db"}, Aliases: []string{"ignored"}},
+			{Network: "backend", Services: []string{"web"}, Aliases: []string{"front"}},
+		},
+	}
+
+	reservations := domain.ReservationsFor(spec)
+
+	require.NoError(t, domain.CheckReservations(nil, reservations, "blog"))
+	var claims []string
+	for _, res := range reservations {
+		claims = append(claims, res.Proto+" "+res.Host)
+	}
+	assert.Equal(t, []string{
+		"dns backend/blog--db", "dns backend/blog--web", "dns backend/front", "dns backend/primary",
+		"dns-private backend/db", "dns-private backend/web",
+	}, claims)
+
+	spec.Networks[2].Aliases = []string{"primary"}
+	err := domain.CheckReservations(nil, domain.ReservationsFor(spec), "blog")
+	require.ErrorIs(t, err, domain.ErrAppReservationConflict, "two services publishing one name still conflict")
+}

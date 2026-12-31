@@ -6,8 +6,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bnema/gordon/internal/boundaries/out/mocks"
 	"github.com/bnema/gordon/internal/domain"
 	"github.com/bnema/gordon/internal/usecase/apps"
 )
@@ -82,6 +84,19 @@ func TestCountManagedContainers_Lifecycle(t *testing.T) {
 	// Remove retires the app state.
 	delete(state.active, "db")
 	assert.Equal(t, int64(2), count())
+}
+
+func TestCountManagedContainers_SkipsCorruptApp(t *testing.T) {
+	state := mocks.NewMockAppStateReader(t)
+	state.EXPECT().ListApps(mock.Anything).Return([]string{"broken", "shop"}, nil)
+	state.EXPECT().LoadIntent(mock.Anything, "broken").Return(domain.AppStopIntent{}, domain.ErrAppStateCorrupt)
+	state.EXPECT().LoadIntent(mock.Anything, "shop").Return(domain.AppStopIntent{}, nil)
+	state.EXPECT().LoadActive(mock.Anything, "shop").Return(activeWith("shop", "c1"), true, nil)
+
+	n, err := apps.CountManagedContainers(context.Background(), state)
+
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n)
 }
 
 func TestCountManagedContainers_Error(t *testing.T) {

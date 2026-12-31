@@ -7,6 +7,7 @@ package appstate
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	bolt "go.etcd.io/bbolt"
 	bolterrors "go.etcd.io/bbolt/errors"
@@ -72,5 +73,33 @@ func ResetOwnershipHistoryForTest(s *Store) error {
 			return fmt.Errorf("appstate: reset ownership migration: %w", domain.ErrAppStateIO)
 		}
 		return nil
+	})
+}
+
+// CorruptRecordForTest replaces one record of an app by undecodable bytes.
+// record is "apply intent", "desired", "active", "stop intent" or
+// "revision <id>".
+func CorruptRecordForTest(s *Store, app, record string) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		bucket, err := appBucket(tx, app, true)
+		if err != nil {
+			return err
+		}
+		if id, ok := strings.CutPrefix(record, "revision "); ok {
+			revisions, err := subBucket(bucket, subRevisions, true)
+			if err != nil {
+				return err
+			}
+			return revisions.Put([]byte(id), []byte("{nope"))
+		}
+		keys := map[string][]byte{"desired": keyDesired, "active": keyActive, "stop intent": keyIntent}
+		if key, ok := keys[record]; ok {
+			return bucket.Put(key, []byte("{nope"))
+		}
+		intents, err := subBucket(bucket, subIntents, true)
+		if err != nil {
+			return err
+		}
+		return intents.Put([]byte("apply-broken"), []byte("{nope"))
 	})
 }
