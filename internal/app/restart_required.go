@@ -62,7 +62,7 @@ func restartRequiredChanges(startup, next Config) []string {
 // list or table equals an empty one at every depth.
 func settingsEqual(a, b reflect.Value) bool {
 	if !a.IsValid() || !b.IsValid() || a.Type() != b.Type() {
-		return a.IsValid() == b.IsValid() && !a.IsValid()
+		return !a.IsValid() && !b.IsValid()
 	}
 	switch a.Kind() {
 	case reflect.Slice, reflect.Array:
