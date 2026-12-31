@@ -218,6 +218,10 @@ type AppOperationRequest struct {
 // AppOperationKindDeploy is the operation kind of a revision deploy.
 const AppOperationKindDeploy = "deploy"
 
+// AppOperationRetention is the number of finished operation journals kept per
+// app. A request key can be replayed only while its journal is kept.
+const AppOperationRetention = 200
+
 // AppOperationRequestFor builds the request identity of one app
 // mutation from the caller's inputs: the resolved revision is never
 // part of it, so a repeat of the same request always matches.

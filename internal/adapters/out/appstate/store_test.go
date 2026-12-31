@@ -2,6 +2,7 @@ package appstate_test
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -644,4 +645,48 @@ func TestStore_DesiredWithoutCapabilitiesLoads(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Nil(t, desired.Spec.Services[0].Capabilities)
+}
+
+func TestStore_OperationJournalsAreBounded(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.AcceptApply(ctx, testIntent("blog", "rev-1")))
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	op := func(i int, outcome string) domain.AppOperation {
+		return domain.AppOperation{App: "blog", Op: fmt.Sprintf("op-%04d", i), StartedAt: start.Add(time.Duration(i) * time.Second), Outcome: outcome}
+	}
+	require.NoError(t, store.SaveOperation(ctx, op(0, "")))
+	require.NoError(t, store.SaveOperation(ctx, op(1, "failed")))
+	require.NoError(t, store.SaveRecoveryInhibition(ctx, domain.AppRecoveryInhibition{
+		App: "blog", Service: "web", ContainerID: "c1", Reason: domain.AppInhibitReplacementPending, Operation: "op-0001",
+	}))
+	const total = domain.AppOperationRetention + 50
+	for i := 2; i < total; i++ {
+		_, claimed, err := store.ClaimOperation(ctx, op(i, "succeeded"))
+		require.NoError(t, err)
+		require.True(t, claimed)
+	}
+	exists := func(i int) bool {
+		_, err := store.LoadOperation(ctx, "blog", op(i, "").Op)
+		if err != nil {
+			require.ErrorIs(t, err, domain.ErrAppOperationNotFound)
+		}
+		return err == nil
+	}
+	require.True(t, exists(0), "an unfinished journal is kept")
+	require.True(t, exists(1), "a journal named by a recovery inhibition is kept")
+	kept := 0
+	for i := 2; i < total; i++ {
+		if exists(i) {
+			kept++
+		}
+	}
+	require.Equal(t, domain.AppOperationRetention, kept)
+	require.False(t, exists(2))
+	require.True(t, exists(total-1))
+
+	replay, claimed, err := store.ClaimOperation(ctx, op(total-1, ""))
+	require.NoError(t, err)
+	require.False(t, claimed)
+	require.Equal(t, "succeeded", replay.Outcome)
 }

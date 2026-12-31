@@ -96,9 +96,5 @@ func writeSetImageLocked(bucket *bolt.Bucket, rev domain.AppDesiredRevision, op 
 		return err
 	}
 	op.Steps = []domain.AppOperationStep{{ID: "preflight", State: domain.AppStepPending, Image: rev.SetImage.Image, Digest: rev.SetImage.Digest}}
-	ops, err := subBucket(bucket, subOps, true)
-	if err != nil {
-		return err
-	}
-	return putRecord(ops, []byte(op.Op), op)
+	return putOperationLocked(bucket, *op)
 }

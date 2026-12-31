@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -1215,12 +1216,68 @@ func (s *Store) SaveOperation(ctx context.Context, op domain.AppOperation) error
 		if _, err := ensureAppRecordLocked(bucket, op.App, true); err != nil {
 			return err
 		}
-		ops, err := subBucket(bucket, subOps, true)
-		if err != nil {
+		return putOperationLocked(bucket, op)
+	})
+}
+
+// putOperationLocked stores one journal. A new one first sweeps old journals,
+// so request keys chosen by API and CI callers cannot grow the database that
+// all apps share.
+func putOperationLocked(bucket *bolt.Bucket, op domain.AppOperation) error {
+	ops, err := subBucket(bucket, subOps, true)
+	if err != nil {
+		return err
+	}
+	if ops.Get([]byte(op.Op)) == nil {
+		if err := sweepOperationsLocked(bucket, ops, domain.AppOperationRetention-1); err != nil {
 			return err
 		}
-		return putRecord(ops, []byte(op.Op), op)
-	})
+	}
+	return putRecord(ops, []byte(op.Op), op)
+}
+
+// sweepOperationsLocked deletes the oldest terminal journals beyond keep. A
+// journal that is unfinished, or that a recovery inhibition names, stays.
+func sweepOperationsLocked(bucket, ops *bolt.Bucket, keep int) error {
+	var inhibitions []domain.AppRecoveryInhibition
+	if _, err := getRecord(bucket, keyInhibitions, &inhibitions, "recovery inhibitions"); err != nil {
+		return err
+	}
+	inUse := make(map[string]struct{}, len(inhibitions))
+	for _, inhibition := range inhibitions {
+		inUse[inhibition.Operation] = struct{}{}
+	}
+	type entry struct {
+		key       string
+		startedAt time.Time
+	}
+	var terminal []entry
+	if err := ops.ForEach(func(key, raw []byte) error {
+		// Only the fields that decide: diagnostics can be large.
+		var journal struct {
+			StartedAt time.Time `json:"started_at"`
+			Outcome   string    `json:"outcome"`
+		}
+		if err := unmarshal(raw, &journal, "operation"); err != nil {
+			return err
+		}
+		if _, ok := inUse[string(key)]; !ok && journal.Outcome != "" {
+			terminal = append(terminal, entry{string(key), journal.StartedAt})
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(terminal) <= keep {
+		return nil
+	}
+	slices.SortFunc(terminal, func(a, b entry) int { return a.startedAt.Compare(b.startedAt) })
+	for _, old := range terminal[:len(terminal)-keep] {
+		if err := ops.Delete([]byte(old.key)); err != nil {
+			return fmt.Errorf("appstate: remove operation: %w", domain.ErrAppStateIO)
+		}
+	}
+	return nil
 }
 
 // AppExists implements out.AppState: a read-only live-identity check
@@ -1290,11 +1347,7 @@ func (s *Store) ClaimOperation(ctx context.Context, candidate domain.AppOperatio
 		if _, err := ensureAppRecordLocked(writeBucket, candidate.App, true); err != nil {
 			return err
 		}
-		ops, err := subBucket(writeBucket, subOps, true)
-		if err != nil {
-			return err
-		}
-		if err := putRecord(ops, []byte(candidate.Op), candidate); err != nil {
+		if err := putOperationLocked(writeBucket, candidate); err != nil {
 			return err
 		}
 		existing = candidate
