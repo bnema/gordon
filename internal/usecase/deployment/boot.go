@@ -55,6 +55,10 @@ func (s *Service) PrepareBoot(ctx context.Context) error {
 		return nil
 	}
 	if err := s.replaceRecordedBinds(ctx); err != nil {
+		// A canceled caller says nothing about the state or the engine.
+		if ctx.Err() != nil {
+			return err
+		}
 		s.boot.failed = true
 		s.log.Error().Err(err).Msg("deployment: boot preparation failed; apps are not routed until it succeeds")
 		return err

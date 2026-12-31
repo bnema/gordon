@@ -1,6 +1,7 @@
 package deployment_test
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -53,6 +54,21 @@ func latestOperation(t *testing.T, store *failingOnceStore) domain.AppOperation 
 	require.NoError(t, err)
 	require.True(t, ok)
 	return op
+}
+
+func TestCanceledPreparationIsNotAFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	state := outmocks.NewMockAppState(t)
+	state.EXPECT().Recover(mock.Anything).RunAndReturn(func(context.Context) error {
+		cancel()
+		return context.Canceled
+	})
+	var output bytes.Buffer
+	svc := deployment.NewService(deployment.Deps{State: state, GateOnBootPreparation: true},
+		zerowrap.New(zerowrap.Config{Level: "info", Format: "json", Output: &output}))
+
+	require.ErrorIs(t, svc.PrepareBoot(ctx), context.Canceled)
+	assert.Empty(t, output.String())
 }
 
 func TestLatePreparationRebuildsMissingContainer(t *testing.T) {

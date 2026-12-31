@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -105,36 +106,111 @@ func Run(ctx context.Context, configPath string) error {
 	// cleanupHandlers is passed into runServers so it can stop debounce
 	// timers before graceful shutdown, preventing deploys during drain.
 
-	// Set up config hot reload. The boot preparation comes first, and so before
-	// every listener and the admin socket that runServers starts.
+	// Signals are handled from here on: the boot preparation can take as long
+	// as its engine inventory. The services above keep the unsignaled context,
+	// so that shutdown still tears them down in order.
+	signalCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	// SIGUSR1 reloads the config without a restart.
+	reloadChan := make(chan os.Signal, 1)
+	signal.Notify(reloadChan, syscall.SIGUSR1)
+	defer signal.Stop(reloadChan)
+
 	watchCtx, stopWatcher := context.WithCancel(ctx)
 	defer stopWatcher()
 	originalCleanup := cleanupHandlers
 	cleanupHandlers = func() { stopWatcher(); originalCleanup() }
-	if err := prepareThenWatch(watchCtx, svc.appDeploySvc, svc.configSvc, svc.reloadCoordinator); err != nil {
-		return err
-	}
 
-	// Start event bus
-	if err := svc.eventBus.Start(); err != nil {
-		return log.WrapErr(err, "failed to start event bus")
-	}
-	defer svc.eventBus.Stop()
+	serve := func() error {
+		// Start event bus
+		if err := svc.eventBus.Start(); err != nil {
+			return log.WrapErr(err, "failed to start event bus")
+		}
+		defer svc.eventBus.Stop()
 
-	// Start servers, wait for listeners to bind, then sync/auto-start containers.
-	return runServers(ctx, v, cfg, svc, svc.reloadCoordinator, cleanupHandlers, log)
+		// Start servers, wait for listeners to bind, then sync/auto-start containers.
+		return runServers(signalCtx, v, cfg, svc, svc.reloadCoordinator, reloadChan, cleanupHandlers, log)
+	}
+	abort := func() error {
+		cleanupHandlers()
+		return gracefulShutdown(nil, nil, nil, svc.containerSvc, svc.proxySvc, svc.pkiSvc, svc.publicTLSSvc, svc.trafficManager, svc.appMonitor, svc.appSvcImpl, svc.appState, log, drainTimeout(cfg))
+	}
+	start := bootSequence{
+		apps: svc.appDeploySvc, configSvc: svc.configSvc, coordinator: svc.reloadCoordinator,
+		reload: reloadChan, serve: serve, abort: abort,
+	}
+	return start.run(signalCtx, watchCtx)
 }
 
 type bootPreparer interface {
 	PrepareBoot(context.Context) error
 }
 
-// prepareThenWatch replaces the app binds recorded before this start, then
-// watches the config. A failed preparation does not stop the daemon: the
-// preparer logs it, apps stay unrouted, and the app monitor retries.
-func prepareThenWatch(ctx context.Context, apps bootPreparer, configSvc configWatcher, coordinator loadedConfigApplier) error {
-	_ = apps.PrepareBoot(ctx)
-	return setupConfigHotReload(ctx, configSvc, coordinator)
+// bootSequence is the part of Run between the services and the servers.
+type bootSequence struct {
+	apps        bootPreparer
+	configSvc   configWatcher
+	coordinator loadedConfigApplier
+	// reload receives the reload requested by a config change made while the
+	// preparation ran.
+	reload chan<- os.Signal
+	serve  func() error
+	// abort tears the services down when nothing was served.
+	abort func() error
+}
+
+// run watches the config, replaces the app binds recorded before this start,
+// then serves. No reload runs before the preparation returned. A failed
+// preparation does not stop the daemon: the preparer logs it, apps stay
+// unrouted, and the app monitor retries. When ctx ends during the preparation,
+// nothing is served.
+func (b bootSequence) run(ctx, watchCtx context.Context) error {
+	held := &heldReloads{next: b.coordinator, holding: true}
+	if err := setupConfigHotReload(watchCtx, b.configSvc, held); err != nil {
+		return err
+	}
+	_ = b.apps.PrepareBoot(ctx)
+	if ctx.Err() != nil {
+		return b.abort()
+	}
+	if held.release() {
+		// Applied by the reload loop, once the servers it reconfigures run.
+		select {
+		case b.reload <- syscall.SIGUSR1:
+		default:
+		}
+	}
+	return b.serve()
+}
+
+// heldReloads notes the config changes seen while holding instead of applying
+// them.
+type heldReloads struct {
+	next loadedConfigApplier
+
+	mu      sync.Mutex
+	holding bool
+	held    bool
+}
+
+// ApplyLoadedConfig implements loadedConfigApplier.
+func (h *heldReloads) ApplyLoadedConfig(ctx context.Context) error {
+	h.mu.Lock()
+	holding := h.holding
+	h.held = h.held || holding
+	h.mu.Unlock()
+	if holding {
+		return nil
+	}
+	return h.next.ApplyLoadedConfig(ctx)
+}
+
+// release lets later changes through and reports whether one was held.
+func (h *heldReloads) release() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.holding = false
+	return h.held
 }
 
 // initLogger initializes the zerowrap logger.
@@ -207,29 +283,17 @@ func initAccessLog(cfg Config, log zerowrap.Logger) (*accesslog.Writer, error) {
 }
 
 // runServers starts the HTTP servers and waits for shutdown.
-// Signal handling notes:
-// - SIGINT/SIGTERM: Triggers graceful shutdown via signal.NotifyContext
-// - SIGUSR1: Triggers config reload without restart
+// Signal handling notes (Run installs the handlers):
+// - SIGINT/SIGTERM: ends ctx, which triggers graceful shutdown
+// - SIGUSR1: arrives on reloadChan and reloads the config without restart
 // (SIGUSR2 manual route deploy was removed with the declarative-apps
 // cutover; app deploys are explicit via `gordon apps deploy`.)
-// The deferred signal.Stop calls ensure signal handlers are properly
-// cleaned up before program exit, preventing signal handler leaks.
-func runServers(ctx context.Context, v *viper.Viper, cfg Config, svc *services, reload reloadTrigger, cleanupHandlers func(), log zerowrap.Logger) error {
+func runServers(ctx context.Context, v *viper.Viper, cfg Config, svc *services, reload reloadTrigger, reloadChan <-chan os.Signal, cleanupHandlers func(), log zerowrap.Logger) error {
 	accessWriter, closeAccessLog, err := openAccessLog(svc, cfg, log)
 	if err != nil {
 		return err
 	}
 	defer closeAccessLog()
-	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-
-	// Set up SIGUSR1 for reload.
-	// Note: signal.Stop must be called (via defer) to release the channel
-	// and prevent signal handler leaks when the function returns.
-	reloadChan := make(chan os.Signal, 1)
-	signal.Notify(reloadChan, syscall.SIGUSR1)
-	defer signal.Stop(reloadChan)
-
 	errChan := make(chan error, 4)
 
 	registryHandler, httpProxyHandler, httpsProxyHandler := createHTTPHandlers(svc, cfg, log, accessWriter)

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -31,29 +32,76 @@ func newReadyTrafficPublisher(svc *services, cfg Config) *appTrafficPublisher {
 	return publisher
 }
 
-type orderRecorder struct {
-	steps []string
-	err   error
+// bootRecorder records the steps of a boot sequence. Its preparation runs
+// during, which stands for what happens meanwhile.
+type bootRecorder struct {
+	steps    []string
+	onChange func()
+	during   func()
+	err      error
 }
 
-func (r *orderRecorder) PrepareBoot(context.Context) error {
+func (r *bootRecorder) PrepareBoot(context.Context) error {
 	r.steps = append(r.steps, "prepare")
+	if r.during != nil {
+		r.during()
+	}
 	return r.err
 }
 
-func (r *orderRecorder) Watch(context.Context, func()) error {
+func (r *bootRecorder) Watch(_ context.Context, onChange func()) error {
 	r.steps = append(r.steps, "watch")
+	r.onChange = onChange
 	return nil
 }
 
-// Run calls prepareThenWatch before runServers, which starts every listener
-// and the admin socket.
-func TestPrepareThenWatch(t *testing.T) {
-	for _, prepareErr := range []error{nil, assert.AnError} {
-		recorder := &orderRecorder{err: prepareErr}
-		require.NoError(t, prepareThenWatch(t.Context(), recorder, recorder, &coordinatorRecorder{}))
-		assert.Equal(t, []string{"prepare", "watch"}, recorder.steps)
+func (r *bootRecorder) ApplyLoadedConfig(context.Context) error {
+	r.steps = append(r.steps, "apply")
+	return nil
+}
+
+func (r *bootRecorder) sequence(reload chan os.Signal) bootSequence {
+	step := func(name string) func() error {
+		return func() error {
+			r.steps = append(r.steps, name)
+			return nil
+		}
 	}
+	return bootSequence{
+		apps: r, configSvc: r, coordinator: r, reload: reload,
+		serve: step("serve"), abort: step("abort"),
+	}
+}
+
+// serve starts every listener and the admin socket.
+func TestBootSequencePreparesBeforeServing(t *testing.T) {
+	for _, prepareErr := range []error{nil, assert.AnError} {
+		recorder := &bootRecorder{err: prepareErr}
+		reload := make(chan os.Signal, 1)
+		require.NoError(t, recorder.sequence(reload).run(t.Context(), t.Context()))
+		assert.Equal(t, []string{"watch", "prepare", "serve"}, recorder.steps)
+		assert.Empty(t, reload)
+	}
+}
+
+func TestBootSequenceHoldsConfigChangeDuringPreparation(t *testing.T) {
+	recorder := &bootRecorder{}
+	recorder.during = func() { recorder.onChange() }
+	reload := make(chan os.Signal, 1)
+	require.NoError(t, recorder.sequence(reload).run(t.Context(), t.Context()))
+	assert.Equal(t, []string{"watch", "prepare", "serve"}, recorder.steps, "no reload ran")
+	assert.Len(t, reload, 1, "the change is queued for the reload loop")
+
+	// Later changes are applied as they come.
+	recorder.onChange()
+	assert.Equal(t, "apply", recorder.steps[len(recorder.steps)-1])
+}
+
+func TestBootSequenceServesNothingWhenStoppedDuringPreparation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	recorder := &bootRecorder{during: cancel}
+	require.NoError(t, recorder.sequence(make(chan os.Signal, 1)).run(ctx, t.Context()))
+	assert.Equal(t, []string{"watch", "prepare", "abort"}, recorder.steps)
 }
 
 // No publication path carries an app while unprepared; the graph, with its
