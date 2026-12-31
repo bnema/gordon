@@ -107,8 +107,8 @@ sudo loginctl enable-linger $USER
 5. Create storage directories
 6. Initialize services (registry, proxy, auth)
 7. Register event handlers
-8. Replace the recorded container ports of apps with the ones the engine reports now
-9. Start config file watcher
+8. Start config file watcher; changes are held until the next step ends
+9. Replace the recorded container ports of apps with the ones the engine reports now
 10. Start HTTP servers and the local admin socket
 11. Run best-effort startup recovery (reconcile apps intended to run from active state)
 
@@ -116,7 +116,9 @@ sudo loginctl enable-linger $USER
 
 Every start, including after a host reboot, has two steps. If the container engine does not answer at all, Gordon does not start.
 
-Before it opens any listener, Gordon replaces the recorded container ports with the ones the engine reports now. A service whose ports cannot be read is not routed until the startup recovery or a later monitor pass verifies it. If Gordon cannot read or write its app state during this step, it stays up but routes no app and answers app changes with `503`. It retries every 15 seconds, and the log names the cause.
+Before it opens any listener, Gordon replaces the recorded container ports with the ones the engine reports now. A service whose ports cannot be read is not routed until the startup recovery or a later monitor pass verifies it. If the app state store as a whole cannot be read or written during this step, Gordon stays up but routes no app and answers app changes with `503`. It retries every 15 seconds, and the log names the cause.
+
+One unreadable app record affects only that app, and the log names it. Gordon refuses new operations on that app. It does not route the app if its active state or stop intent is unreadable.
 
 Once the listeners are bound, Gordon runs a best-effort recovery pass. Errors are logged, but Gordon keeps starting.
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"bnema.dev/zerowrap"
 	"github.com/stretchr/testify/assert"
@@ -13,6 +14,7 @@ import (
 	"github.com/bnema/gordon/internal/adapters/out/appstate"
 	outmocks "github.com/bnema/gordon/internal/boundaries/out/mocks"
 	"github.com/bnema/gordon/internal/domain"
+	"github.com/bnema/gordon/internal/usecase/apps"
 	"github.com/bnema/gordon/internal/usecase/apptraffic"
 	"github.com/bnema/gordon/internal/usecase/deployment"
 )
@@ -198,6 +200,31 @@ func TestPrepareBoot_PublishesHealthyAppBesideCorruptOne(t *testing.T) {
 			} else {
 				assert.NotContains(t, hosts, "broken.example.com")
 			}
+		})
+	}
+}
+
+// The desired revision read beside an unreadable apply intent may be outdated:
+// apply must neither answer "no change" nor diff against it.
+func TestApply_RefusesToCompareWithUnreadableState(t *testing.T) {
+	for name, opts := range map[string]apps.ApplyOptions{"equal manifest": {}, "dry run": {DryRun: true}} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store := newTestStore(t)
+			svc := apps.NewService(store, zerowrap.Default())
+			spec := domain.AppSpec{Name: "blog", Services: []domain.AppService{{
+				Name: "web", Image: "img:1", StopGrace: 10 * time.Second,
+				Readiness: domain.AppReadiness{Type: "none", Timeout: 30 * time.Second},
+			}}}
+			_, _, err := svc.Apply(ctx, spec, []byte("manifest"), apps.ApplyOptions{})
+			require.NoError(t, err)
+			require.NoError(t, appstate.CorruptRecordForTest(store, "blog", "apply intent"))
+
+			result, dry, err := svc.Apply(ctx, spec, []byte("manifest"), opts)
+
+			require.ErrorIs(t, err, domain.ErrAppStateCorrupt)
+			assert.Nil(t, result)
+			assert.Nil(t, dry)
 		})
 	}
 }

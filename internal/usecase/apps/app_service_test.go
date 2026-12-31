@@ -40,6 +40,7 @@ func TestAppServiceImpl_SecretsRoundTrip(t *testing.T) {
 
 	// Apply persists desired state through the store mock.
 	store.EXPECT().Recover(mock.Anything).Return(nil).Once()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Once()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Once()
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(domain.AppDesiredRevision{}, false, nil).Once()
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{}, false, nil).Once()

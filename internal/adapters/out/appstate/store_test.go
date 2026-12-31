@@ -840,3 +840,21 @@ func TestStore_NameClaimsWithMissingEffectiveRevision(t *testing.T) {
 		"dns backend/blog--web", "dns-private backend/web", "dns-private backend/db",
 	}, nameClaims(t, store))
 }
+
+// An unchanged service keeps the revision that created it. A service removed
+// since, and gone from ACTIVE, must not stay reserved through that revision.
+func TestStore_NameOfRemovedServiceIsReleased(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	require.NoError(t, store.AcceptApply(ctx, nameIntent("rev-1", "", true)))
+	webOnly := testIntentAfter("blog", "rev-2", "rev-1")
+	webOnly.Spec.Networks = []domain.AppSharedNetwork{{Network: "backend", Services: []string{"web"}}}
+	require.NoError(t, store.AcceptApply(ctx, webOnly))
+
+	active := webActive("rev-1")
+	delete(active.Services, "db")
+	active.Networks = webOnly.Spec.Networks
+	require.NoError(t, store.SaveActive(ctx, active))
+
+	require.ElementsMatch(t, []string{"dns backend/blog--web", "dns-private backend/web"}, nameClaims(t, store))
+}

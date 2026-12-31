@@ -45,11 +45,7 @@ func TestAppTrafficPublisher_WithdrawServiceIsFailClosedInStateAndIndex(t *testi
 	withdrawn := domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
 		"web": {Container: "c-1", Spec: httpAppSpec()},
 	}}
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(served, true, nil).Once()
-	state.EXPECT().SaveActive(mock.Anything, mock.MatchedBy(func(active domain.AppActive) bool {
-		service := active.Services["web"]
-		return service.BackendBinds == nil && service.UDPBackendBinds == nil
-	})).Return(nil).Once()
+	state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(nil).Once()
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(withdrawn, true, nil).Once()
@@ -79,8 +75,7 @@ func TestAppTrafficPublisher_WithdrawServiceSurfacesStateFailure(t *testing.T) {
 	served := domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
 		"web": {Container: "c-1", Spec: httpAppSpec(), BackendBinds: map[int]int{8080: 32770}},
 	}}
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(served, true, nil).Once()
-	state.EXPECT().SaveActive(mock.Anything, mock.Anything).Return(assert.AnError).Once()
+	state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(assert.AnError).Once()
 
 	require.NoError(t, svc.appActivator.RebuildHostIndex(ctx, index, stubAppState{active: served}, nil, nil, nil))
 
@@ -99,7 +94,7 @@ func TestAppTrafficPublisher_WithdrawUnknownServiceIsANoop(t *testing.T) {
 	state := outmocks.NewMockAppState(t)
 	svc, _ := newPublisherServices(state)
 
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{App: "blog"}, true, nil).Once()
+	state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(nil).Once()
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{App: "blog"}, true, nil).Once()
@@ -137,7 +132,7 @@ func TestAppTrafficPublisher_SerializesConcurrentPublication(t *testing.T) {
 		"web": {Container: "c-1", Spec: httpAppSpec(), BackendBinds: map[int]int{8080: 32770}},
 	}}
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(served, true, nil)
-	state.EXPECT().SaveActive(mock.Anything, mock.Anything).Return(nil)
+	state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(nil)
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil)
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil)
 
@@ -183,7 +178,7 @@ func TestAppTrafficPublisher_WithdrawalIsIdempotent(t *testing.T) {
 	alreadyWithdrawn := domain.AppActive{App: "blog", Services: map[string]domain.AppEffectiveService{
 		"web": {Container: "c-1", Spec: httpAppSpec()},
 	}}
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(alreadyWithdrawn, true, nil).Once()
+	state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(nil).Once()
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(alreadyWithdrawn, true, nil).Once()

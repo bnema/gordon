@@ -43,6 +43,7 @@ func historyStore(t *testing.T, history ...domain.AppDesiredRevision) *outmocks.
 	}
 	store := outmocks.NewMockAppState(t)
 	store.EXPECT().Recover(mock.Anything).Return(nil).Maybe()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Maybe()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Maybe()
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(history[len(history)-1], true, nil).Maybe()
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{}, false, nil).Maybe()
@@ -333,6 +334,7 @@ func TestApply_SetImageRevertRevisionLoadErrorIsPropagated(t *testing.T) {
 	desired := multiRevision("rev-2", "rev-1", "", "web", "img:2")
 	store := outmocks.NewMockAppState(t)
 	store.EXPECT().Recover(mock.Anything).Return(nil).Maybe()
+	store.EXPECT().CheckReadable(mock.Anything, mock.Anything).Return(nil).Maybe()
 	store.EXPECT().LoadCheckpoint(mock.Anything).Return(domain.AppStoreCheckpoint{}, nil).Maybe()
 	store.EXPECT().LoadDesired(mock.Anything, "blog").Return(desired, true, nil).Maybe()
 	store.EXPECT().LoadActive(mock.Anything, "blog").Return(domain.AppActive{}, false, nil).Maybe()

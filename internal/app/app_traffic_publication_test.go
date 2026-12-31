@@ -131,8 +131,7 @@ func TestAppTrafficPublisher_WithdrawalStaysFailClosedWhenGraphApplyFails(t *tes
 	require.True(t, ok)
 
 	// The withdrawal clears the binds, then the graph apply is rejected.
-	state.EXPECT().LoadActive(mock.Anything, "blog").Return(served, true, nil).Once()
-	state.EXPECT().SaveActive(mock.Anything, mock.Anything).Return(nil).Once()
+	state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").Return(nil).Once()
 	state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil).Once()
 	state.EXPECT().LoadIntent(mock.Anything, "blog").Return(domain.AppStopIntent{App: "blog"}, nil).Once()
 	state.EXPECT().LoadActive(mock.Anything, "blog").Return(withdrawn, true, nil).Once()
@@ -194,8 +193,10 @@ func TestAppTrafficPublisher_HoldLifecycle(t *testing.T) {
 			state.EXPECT().LoadActive(mock.Anything, "blog").RunAndReturn(func(context.Context, string) (domain.AppActive, bool, error) {
 				return active, true, nil
 			})
-			state.EXPECT().SaveActive(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, updated domain.AppActive) error {
-				active = updated
+			state.EXPECT().ClearServiceBinds(mock.Anything, "blog", "web").RunAndReturn(func(context.Context, string, string) error {
+				web := active.Services["web"]
+				web.BackendBinds, web.UDPBackendBinds = nil, nil
+				active.Services["web"] = web
 				return nil
 			})
 			state.EXPECT().ListApps(mock.Anything).Return([]string{"blog"}, nil)

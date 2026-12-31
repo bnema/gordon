@@ -1782,6 +1782,31 @@ func replaceActiveBindsLocked(tx *bolt.Tx, app string, live []domain.AppBackendB
 	return syncReservationsLocked(tx, bucket, app)
 }
 
+// ClearServiceBinds implements out.AppState. It does not recompute the public
+// reservations, which do not depend on backend binds.
+func (s *Store) ClearServiceBinds(ctx context.Context, app, service string) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	return s.updateApp(app, func(tx *bolt.Tx) error {
+		bucket, err := appBucket(tx, app, false)
+		if err != nil || bucket == nil {
+			return err
+		}
+		var active domain.AppActive
+		if _, err := getRecord(bucket, keyActive, &active, "active"); err != nil {
+			return err
+		}
+		svc, ok := active.Services[service]
+		if !ok || len(svc.BackendBinds) == 0 && len(svc.UDPBackendBinds) == 0 {
+			return nil
+		}
+		svc.BackendBinds, svc.UDPBackendBinds = nil, nil
+		active.Services[service] = svc
+		return putRecord(bucket, keyActive, active)
+	})
+}
+
 // clearContainerBindsLocked drops the binds ACTIVE records for one container.
 func clearContainerBindsLocked(tx *bolt.Tx, app, containerID string) error {
 	bucket, err := appBucket(tx, app, false)

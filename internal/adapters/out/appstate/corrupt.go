@@ -1,6 +1,7 @@
 package appstate
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -83,6 +84,20 @@ func requireReadableLocked(bucket *bolt.Bucket) error {
 	var stop domain.AppStopIntent
 	_, err = getRecord(bucket, keyIntent, &stop, "stop intent")
 	return err
+}
+
+// CheckReadable implements out.AppState.
+func (s *Store) CheckReadable(ctx context.Context, app string) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	return s.viewApp(app, func(tx *bolt.Tx) error {
+		bucket, err := appBucket(tx, app, false)
+		if err != nil {
+			return err
+		}
+		return requireReadableLocked(bucket)
+	})
 }
 
 func applyIntentRecord(id string) string { return "apply intent " + id }

@@ -1,0 +1,139 @@
+package app
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"bnema.dev/zerowrap"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
+
+	"github.com/bnema/gordon/internal/adapters/out/appstate"
+	outmocks "github.com/bnema/gordon/internal/boundaries/out/mocks"
+	"github.com/bnema/gordon/internal/domain"
+	"github.com/bnema/gordon/internal/usecase/apptraffic"
+	"github.com/bnema/gordon/internal/usecase/deployment"
+)
+
+const oldPort = 42000
+
+// corruptStore holds a deployed app published on oldPort, one of whose records
+// is then overwritten with undecodable bytes.
+func corruptStore(t *testing.T, record string) *appstate.Store {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := appstate.NewStore(dir, zerowrap.Default())
+	require.NoError(t, err)
+	require.NoError(t, store.AcceptApply(ctx, domain.AppApplyIntent{
+		Intent: "apply-1", App: "blog", Revision: "rev-1",
+		Spec: domain.AppSpec{Name: "blog", Services: []domain.AppService{httpAppSpec()}},
+	}))
+	active := servedActive("c-1", oldPort)
+	web := active.Services["web"]
+	web.EffectiveRevision = "rev-1"
+	active.Services["web"] = web
+	require.NoError(t, store.SaveActive(ctx, active))
+	require.NoError(t, store.RegisterBackendBinds(ctx, []domain.AppListenerReservation{{
+		Proto: "tcp", IP: "127.0.0.1", Port: oldPort, App: "blog", Service: "web",
+		Owner: domain.OwnerGordonBackend, ContainerID: "c-1",
+	}}))
+	require.NoError(t, store.Close())
+
+	db, err := bolt.Open(filepath.Join(dir, "apps", "state.db"), 0o600, &bolt.Options{Timeout: time.Second})
+	require.NoError(t, err)
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte("apps")).Bucket([]byte("blog"))
+		if record == "effective revision" {
+			return bucket.Bucket([]byte("revisions")).Put([]byte("rev-1"), []byte("{nope"))
+		}
+		return bucket.Put([]byte(record), []byte("{nope"))
+	}))
+	require.NoError(t, db.Close())
+
+	store, err = appstate.NewStore(dir, zerowrap.Default())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	return store
+}
+
+func publishedCorruptApp(t *testing.T, record string) (*appstate.Store, *appTrafficPublisher, *apptraffic.HostIndex) {
+	t.Helper()
+	store := corruptStore(t, record)
+	index := apptraffic.NewHostIndex()
+	publisher := newReadyTrafficPublisher(&services{
+		appState: store, appActivator: apptraffic.NewActivator(zerowrap.Default()), appHostIndex: index,
+	}, edgeConfig())
+	publisher.applyGraph = func(context.Context, Config, appHostRoutes) error { return nil }
+	require.NoError(t, publisher.RebuildTraffic(context.Background()))
+	require.Equal(t, oldPort, resolvedPort(index))
+	return store, publisher, index
+}
+
+// resolvedPort is the port the host resolves to, zero when it has no backend.
+func resolvedPort(index *apptraffic.HostIndex) int {
+	backend, _, ok := index.LookupRoute("blog.example.com")
+	if !ok || !backend.Resolved() {
+		return 0
+	}
+	return backend.Port
+}
+
+func TestAppTrafficPublisher_WithdrawsAppWithUnreadableRecord(t *testing.T) {
+	for _, record := range []string{"desired", "effective revision"} {
+		for name, withdraw := range map[string]func(context.Context, *appTrafficPublisher) error{
+			"withdraw": func(ctx context.Context, p *appTrafficPublisher) error {
+				return p.WithdrawService(ctx, "blog", "web")
+			},
+			"hold": func(ctx context.Context, p *appTrafficPublisher) error {
+				return p.HoldService(ctx, "blog", "web", time.Now().Add(time.Minute))
+			},
+		} {
+			t.Run(record+"/"+name, func(t *testing.T) {
+				ctx := context.Background()
+				store, publisher, index := publishedCorruptApp(t, record)
+				before, err := store.LoadCheckpoint(ctx)
+				require.NoError(t, err)
+
+				require.NoError(t, withdraw(ctx, publisher))
+
+				assert.Zero(t, resolvedPort(index))
+				require.NoError(t, publisher.RebuildTraffic(ctx))
+				assert.Zero(t, resolvedPort(index))
+				after, err := store.LoadCheckpoint(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, before.Reservations, after.Reservations)
+			})
+		}
+	}
+}
+
+// A container that restarted on another port cannot have it recorded while a
+// record is unreadable: the old port must not stay published.
+func TestReconcileRunning_UnpublishesOldPortOfAppWithUnreadableRecord(t *testing.T) {
+	for _, record := range []string{"desired", "effective revision"} {
+		t.Run(record, func(t *testing.T) {
+			ctx := context.Background()
+			store, publisher, index := publishedCorruptApp(t, record)
+			runtime := outmocks.NewMockContainerRuntime(t)
+			runtime.EXPECT().InspectContainer(mock.Anything, "c-1").
+				Return(&domain.Container{ID: "c-1", Status: "running", StartedAt: time.Now()}, nil)
+			runtime.EXPECT().IsContainerRunning(mock.Anything, "c-1").Return(true, nil).Maybe()
+			runtime.EXPECT().GetContainerHealthStatus(mock.Anything, "c-1").Return("", false, nil).Maybe()
+			runtime.EXPECT().GetContainerBackendBinds(mock.Anything, "c-1", mock.Anything).
+				Return([]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: 43000, Protocol: domain.NetworkProtocolTCP}}, nil).Maybe()
+			svc := deployment.NewService(deployment.Deps{State: store, Runtime: runtime, Traffic: publisher}, zerowrap.Default())
+
+			err := svc.ReconcileRunning(ctx)
+
+			require.ErrorIs(t, err, domain.ErrAppStateCorrupt)
+			assert.Zero(t, resolvedPort(index))
+			require.NoError(t, publisher.RebuildTraffic(ctx))
+			assert.Zero(t, resolvedPort(index))
+		})
+	}
+}
