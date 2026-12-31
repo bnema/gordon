@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/bnema/gordon/internal/adapters/out/appstate"
+	"github.com/bnema/gordon/internal/boundaries/out"
 	outmocks "github.com/bnema/gordon/internal/boundaries/out/mocks"
 	"github.com/bnema/gordon/internal/domain"
 	"github.com/bnema/gordon/internal/usecase/deployment"
@@ -31,7 +32,7 @@ func (s *failingOnceStore) ReplaceBackendBinds(ctx context.Context, live []domai
 	return s.Store.ReplaceBackendBinds(ctx, live)
 }
 
-func gatedBootService(store *failingOnceStore, runtime *outmocks.MockContainerRuntime, images *outmocks.MockImageResolver) *deployment.Service {
+func gatedBootService(store out.AppState, runtime *outmocks.MockContainerRuntime, images *outmocks.MockImageResolver) *deployment.Service {
 	return deployment.NewService(deployment.Deps{
 		State: store, Runtime: runtime, Images: images, GateOnBootPreparation: true,
 	}, zerowrap.Default()).WithProbeDeps(deployment.NewTestProbeDeps(runtime,
@@ -48,7 +49,7 @@ func expectServing(runtime *outmocks.MockContainerRuntime, container string, por
 		Return([]domain.ContainerBackendBind{{ContainerPort: 8080, HostPort: port, Protocol: domain.NetworkProtocolTCP}}, nil).Maybe()
 }
 
-func latestOperation(t *testing.T, store *failingOnceStore) domain.AppOperation {
+func latestOperation(t *testing.T, store out.AppState) domain.AppOperation {
 	t.Helper()
 	op, ok, err := store.LoadLatestOperation(context.Background(), "blog")
 	require.NoError(t, err)
@@ -122,8 +123,8 @@ func TestLatePreparationReconcilesInterruptedDeploy(t *testing.T) {
 
 func TestBootRecoveryIsNotRepeatedByThePeriodicPass(t *testing.T) {
 	ctx := context.Background()
-	store := &failingOnceStore{Store: newTestStore(t), failed: true}
-	seedReplaceableApp(t, ctx, store.Store)
+	store := newTestStore(t)
+	seedReplaceableApp(t, ctx, store)
 	runtime := outmocks.NewMockContainerRuntime(t)
 	runtime.EXPECT().IsContainerRunning(mock.Anything, "c-old").Return(true, nil)
 	expectServing(runtime, "c-old", 18080)

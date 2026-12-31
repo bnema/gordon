@@ -152,40 +152,36 @@ func TestAppTrafficPublisher_UnpreparedPublishesNoApp(t *testing.T) {
 
 func TestPreparedAppStateHidesRecordedBinds(t *testing.T) {
 	ready := false
+	served := servedActive("c-1", 32770)
+	web := served.Services["web"]
+	web.UDPBackendBinds = map[int]int{9000: 32771}
+	served.Services["web"] = web
 	state := preparedAppState{
-		AppStateReader: stubAppState{active: servedActive("c-1", 32770)},
+		AppStateReader: stubAppState{active: served},
 		ready:          func() bool { return ready },
 	}
 	active, ok, err := state.LoadActive(t.Context(), "blog")
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Empty(t, active.Services["web"].BackendBinds)
+	assert.Empty(t, active.Services["web"].UDPBackendBinds)
 
 	ready = true
 	active, _, err = state.LoadActive(t.Context(), "blog")
 	require.NoError(t, err)
 	assert.Equal(t, 32770, active.Services["web"].BackendBinds[8080])
-}
-
-// readyingState is a state whose load finishes the preparation: what it
-// returns was read before.
-type readyingState struct {
-	stubAppState
-	ready *bool
-}
-
-func (s readyingState) LoadActive(ctx context.Context, app string) (domain.AppActive, bool, error) {
-	active, ok, err := s.stubAppState.LoadActive(ctx, app)
-	*s.ready = true
-	return active, ok, err
+	assert.Equal(t, 32771, active.Services["web"].UDPBackendBinds[9000])
 }
 
 func TestPreparedAppStateDecidesBeforeLoading(t *testing.T) {
 	ready := false
-	state := preparedAppState{
-		AppStateReader: readyingState{stubAppState: stubAppState{active: servedActive("c-1", 32770)}, ready: &ready},
-		ready:          func() bool { return ready },
-	}
+	// The load finishes the preparation: what it returns was read before.
+	reader := outmocks.NewMockAppStateReader(t)
+	reader.EXPECT().LoadActive(mock.Anything, "blog").RunAndReturn(func(context.Context, string) (domain.AppActive, bool, error) {
+		ready = true
+		return servedActive("c-1", 32770), true, nil
+	}).Once()
+	state := preparedAppState{AppStateReader: reader, ready: func() bool { return ready }}
 	active, _, err := state.LoadActive(t.Context(), "blog")
 	require.NoError(t, err)
 	assert.Empty(t, active.Services["web"].BackendBinds)
