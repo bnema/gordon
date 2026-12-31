@@ -51,7 +51,6 @@ type ProxyService interface {
 type ProxyServiceConfig struct {
 	RegistryDomain     string
 	CIDomain           string
-	RegistryPort       int
 	MaxBodySize        int64
 	MaxResponseSize    int64
 	MaxConcurrentConns int

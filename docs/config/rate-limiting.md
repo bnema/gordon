@@ -81,8 +81,8 @@ Gordon uses two separate rate limiters:
 ```
 
 **Registry Limiter** (for `/v2/*` and `/auth/*`):
-- Checks global limit first (all clients combined)
-- Then checks per-IP limit
+- Checks the per-IP limit first, so a client over its own limit does not use the shared one
+- Then checks the global limit (all clients combined)
 - Both must pass for the request to proceed
 - Auth endpoints share this limiter to prevent brute force attacks
 

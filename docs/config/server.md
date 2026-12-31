@@ -236,7 +236,7 @@ Without this migration, a Host/remote-target mismatch can break routing or remot
 When requests arrive on an HTTP-capable edge entrypoint with this domain as the Host header, Gordon routes them to the backend services (registry and admin API).
 
 Security note:
-- Direct access to `/admin/*` on `registry_port` is blocked for non-loopback clients.
+- `registry_port` also serves the authenticated admin API over plain HTTP. Set `registry_listen_address = "127.0.0.1"` when clients only use the public edge.
 - Admin API traffic should go through an HTTP-capable edge entrypoint such as `entrypoints.edge` with `protocol = "smart_tcp"`.
 
 > **Note:** `registry_domain` is a deprecated migration key; use `gordon_domain` for new and upgraded configs.

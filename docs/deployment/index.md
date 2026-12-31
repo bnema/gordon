@@ -74,7 +74,7 @@ docker push gordon.example.com/myapp:v1.2.0
 
 ## Registry Access
 
-Clients use the main Gordon domain over HTTPS, normally on port 443. Gordon binds `server.registry_port` to `127.0.0.1`; the public edge proxies authenticated registry requests to that loopback listener. Do not publish or forward the loopback registry port. With `auth.enabled=false`, registry access is loopback-only and the public edge refuses registry-domain requests.
+Clients use the main Gordon domain over HTTPS, normally on port 443. The public edge serves authenticated registry requests itself. Gordon also listens on `server.registry_port`, on all interfaces by default: set `server.registry_listen_address = "127.0.0.1"` and do not publish or forward that port. With `auth.enabled=false`, registry access is loopback-only and the public edge refuses registry-domain requests.
 
 ### Network Topologies
 

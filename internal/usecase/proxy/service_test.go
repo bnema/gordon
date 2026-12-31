@@ -204,6 +204,26 @@ func TestService_GetTarget_ExternalRoute_Cached(t *testing.T) {
 	assert.Equal(t, result1, result2)
 }
 
+// A resolution that read the routes before a reload must not leave the
+// withdrawn target cached after it.
+func TestService_GetTarget_ExternalRoute_NotCachedAcrossReload(t *testing.T) {
+	configSvc := inmocks.NewMockConfigService(t)
+	svc := testService(t, configSvc, nil)
+	ctx := testContext()
+
+	configSvc.EXPECT().GetExternalRoutes().RunAndReturn(func() map[string]string {
+		old := map[string]string{"old.example.com": "203.0.113.10:5000"}
+		require.NoError(t, svc.RefreshTargets(ctx)) // the reload completes here
+		return old
+	}).Once()
+	_, err := svc.GetTarget(ctx, "old.example.com")
+	require.NoError(t, err, "the in-flight request itself may finish")
+
+	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{}).Once()
+	_, err = svc.GetTarget(ctx, "old.example.com")
+	require.ErrorIs(t, err, domain.ErrNoTargetAvailable)
+}
+
 func TestService_GetTarget_ExternalRoute_SSRFBlocked(t *testing.T) {
 	configSvc := inmocks.NewMockConfigService(t)
 	svc := testService(t, configSvc, nil)
@@ -352,18 +372,15 @@ func TestService_UpdateConfig(t *testing.T) {
 	svc := testService(t, nil, nil)
 	svc.UpdateConfig(Config{
 		RegistryDomain: "old.registry.com",
-		RegistryPort:   5000,
 	})
 
 	newConfig := Config{
 		RegistryDomain: "new.registry.com",
-		RegistryPort:   5001,
 	}
 
 	svc.UpdateConfig(newConfig)
 
 	assert.Equal(t, "new.registry.com", svc.config.RegistryDomain)
-	assert.Equal(t, 5001, svc.config.RegistryPort)
 }
 
 func TestService_InvalidateTarget(t *testing.T) {
@@ -464,7 +481,6 @@ func TestService_ProxyConfig_ReflectsUpdates(t *testing.T) {
 	svc := testService(t, nil, nil)
 	svc.UpdateConfig(Config{
 		RegistryDomain:     "old.registry.com",
-		RegistryPort:       5000,
 		MaxBodySize:        1024,
 		MaxResponseSize:    2048,
 		MaxConcurrentConns: 10,
@@ -472,14 +488,12 @@ func TestService_ProxyConfig_ReflectsUpdates(t *testing.T) {
 
 	cfg := svc.ProxyConfig()
 	assert.Equal(t, "old.registry.com", cfg.RegistryDomain)
-	assert.Equal(t, 5000, cfg.RegistryPort)
 	assert.Equal(t, int64(1024), cfg.MaxBodySize)
 	assert.Equal(t, int64(2048), cfg.MaxResponseSize)
 	assert.Equal(t, 10, cfg.MaxConcurrentConns)
 
 	svc.UpdateConfig(Config{
 		RegistryDomain:     "new.registry.com",
-		RegistryPort:       5001,
 		MaxBodySize:        4096,
 		MaxResponseSize:    8192,
 		MaxConcurrentConns: 50,
@@ -487,7 +501,6 @@ func TestService_ProxyConfig_ReflectsUpdates(t *testing.T) {
 
 	cfg = svc.ProxyConfig()
 	assert.Equal(t, "new.registry.com", cfg.RegistryDomain)
-	assert.Equal(t, 5001, cfg.RegistryPort)
 	assert.Equal(t, int64(4096), cfg.MaxBodySize)
 	assert.Equal(t, int64(8192), cfg.MaxResponseSize)
 	assert.Equal(t, 50, cfg.MaxConcurrentConns)

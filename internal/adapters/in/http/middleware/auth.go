@@ -97,11 +97,11 @@ func RegistryAuthV2(authSvc in.AuthService, internalAuth InternalRegistryAuth, t
 			tokenClaims, authErr := authenticateToken(ctx, r, authSvc, log)
 
 			if authErr != nil {
+				msg := "Unauthorized"
 				if errors.Is(authErr, domain.ErrLongLivedToken) {
-					sendUnauthorizedMsg(w, authSvc.GetAuthType(), r.Host, log, trustedNets, r, domain.ErrLongLivedToken.Error())
-				} else {
-					sendUnauthorized(w, authSvc.GetAuthType(), r.Host, log, trustedNets, r)
+					msg = domain.ErrLongLivedToken.Error()
 				}
+				sendUnauthorized(w, authSvc.GetAuthType(), log, trustedNets, r, msg)
 				return
 			}
 
@@ -286,70 +286,37 @@ func sendForbidden(w http.ResponseWriter, log zerowrap.Logger, trustedNets []*ne
 		Msg("forbidden: insufficient scope for operation")
 }
 
-// sendUnauthorizedMsg sends an HTTP 401 response with a custom error message.
-func sendUnauthorizedMsg(w http.ResponseWriter, authType domain.AuthType, host string, log zerowrap.Logger, trustedNets []*net.IPNet, r *http.Request, msg string) {
-	w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
-
-	switch authType {
-	case domain.AuthTypeToken:
-		realmHost := host
-		scheme := "http"
-		if r.TLS != nil {
-			scheme = "https"
+// tokenRealm returns the token endpoint announced to the client. For edge
+// requests it is always https on the configured domain, whatever the scheme of
+// the last hop: clients send long-lived credentials to it. Direct registry
+// listener access keeps the request host. X-Forwarded-* is never used.
+func tokenRealm(r *http.Request) string {
+	if host, ok := httphelper.PublicEdgeHost(r); ok {
+		if _, port, err := net.SplitHostPort(r.Host); err == nil && port != "80" && port != "443" {
+			host = net.JoinHostPort(host, port)
 		}
-		realmHost = sanitizeHeaderValue(realmHost)
-		realm := scheme + "://" + realmHost + "/auth/token"
-		w.Header().Set("WWW-Authenticate", `Bearer realm="`+realm+`",service="gordon-registry"`)
-	default:
+		return "https://" + sanitizeHeaderValue(host) + "/auth/token"
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + sanitizeHeaderValue(r.Host) + "/auth/token"
+}
+
+// sendUnauthorized sends an HTTP 401 response with the challenge for the
+// configured auth type.
+func sendUnauthorized(w http.ResponseWriter, authType domain.AuthType, log zerowrap.Logger, trustedNets []*net.IPNet, r *http.Request, msg string) {
+	w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
+	if authType == domain.AuthTypeToken {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="`+tokenRealm(r)+`",service="gordon-registry"`)
+	} else {
 		w.Header().Set("WWW-Authenticate", `Basic realm="Gordon Registry"`)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusUnauthorized)
 	_ = json.NewEncoder(w).Encode(dto.ErrorResponse{Error: msg})
-
-	log.Warn().
-		Str(zerowrap.FieldLayer, "adapter").
-		Str(zerowrap.FieldAdapter, "http").
-		Str(zerowrap.FieldMethod, r.Method).
-		Str(zerowrap.FieldPath, r.URL.Path).
-		Str(zerowrap.FieldClientIP, GetClientIP(r, trustedNets)).
-		Msg("unauthorized registry access attempt")
-}
-
-// sendUnauthorized sends an HTTP 401 response with appropriate headers.
-func sendUnauthorized(w http.ResponseWriter, authType domain.AuthType, host string, log zerowrap.Logger, trustedNets []*net.IPNet, r *http.Request) {
-	w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
-
-	switch authType {
-	case domain.AuthTypeToken:
-		// For token auth, indicate the token server endpoint.
-		// SECURITY: Only use X-Forwarded-Host/Proto from trusted sources.
-		// The Host header from the request is used as the default.
-		// X-Forwarded-Host is NOT trusted here because this middleware doesn't
-		// have access to trusted proxy configuration, and an attacker could
-		// inject a malicious realm URL to phish for credentials.
-		realmHost := host
-
-		// Detect scheme from TLS state only (not from headers that can be spoofed)
-		scheme := "http"
-		if r.TLS != nil {
-			scheme = "https"
-		}
-
-		// SECURITY: Sanitize the host to prevent header injection.
-		// Remove any characters that could break the WWW-Authenticate header format.
-		realmHost = sanitizeHeaderValue(realmHost)
-
-		realm := scheme + "://" + realmHost + "/auth/token"
-		w.Header().Set("WWW-Authenticate", `Bearer realm="`+realm+`",service="gordon-registry"`)
-	default:
-		w.Header().Set("WWW-Authenticate", `Basic realm="Gordon Registry"`)
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusUnauthorized)
-	_ = json.NewEncoder(w).Encode(dto.ErrorResponse{Error: "Unauthorized"})
 
 	log.Warn().
 		Str(zerowrap.FieldLayer, "adapter").

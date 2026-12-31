@@ -31,7 +31,6 @@ type Config struct {
 	// CIDomain is the optional CI host (server.ci_domain), served by the
 	// in-process CI router. Empty disables it.
 	CIDomain           string
-	RegistryPort       int
 	MaxBodySize        int64 // Maximum request body size in bytes (0 = no limit)
 	MaxResponseSize    int64 // Maximum response body size in bytes (0 = no limit)
 	MaxConcurrentConns int   // Maximum concurrent proxy connections (0 = no limit)
@@ -165,10 +164,14 @@ func (s *Service) GetTarget(ctx context.Context, domainName string) (target *dom
 	}
 	s.mu.RUnlock()
 
-	// Check if this is an external route
+	// Check if this is an external route. The generation is read before the
+	// routes: a reload during resolution must not leave the old target cached.
+	s.mu.RLock()
+	gen := s.gen
+	s.mu.RUnlock()
 	externalRoutes := s.configSvc.GetExternalRoutes()
 	if targetAddr, ok := externalRoutes[domainName]; ok {
-		return s.resolveExternalRoute(ctx, domainName, targetAddr, log)
+		return s.resolveExternalRoute(ctx, domainName, targetAddr, gen, log)
 	}
 
 	// App backends resolve from the ACTIVE-derived host index.
@@ -309,7 +312,7 @@ func holdDeadline(until, limit time.Time) time.Time {
 
 // resolveExternalRoute resolves an external route target address into a ProxyTarget,
 // performing DNS validation and SSRF protection.
-func (s *Service) resolveExternalRoute(_ context.Context, domainName, targetAddr string, log zerowrap.Logger) (*domain.ProxyTarget, error) {
+func (s *Service) resolveExternalRoute(_ context.Context, domainName, targetAddr string, gen uint64, log zerowrap.Logger) (*domain.ProxyTarget, error) {
 	host, portStr, err := net.SplitHostPort(targetAddr)
 	if err != nil {
 		return nil, log.WrapErrWithFields(err, "invalid external route target", map[string]any{"target": targetAddr})
@@ -353,7 +356,9 @@ func (s *Service) resolveExternalRoute(_ context.Context, domainName, targetAddr
 
 	// Cache external route target
 	s.mu.Lock()
-	s.targets[domainName] = cachedTarget{target: t, gen: s.gen}
+	if s.gen == gen {
+		s.targets[domainName] = cachedTarget{target: t, gen: gen}
+	}
 	s.mu.Unlock()
 
 	log.Debug().
@@ -548,7 +553,6 @@ func (s *Service) ProxyConfig() in.ProxyServiceConfig {
 	return in.ProxyServiceConfig{
 		RegistryDomain:     s.config.RegistryDomain,
 		CIDomain:           s.config.CIDomain,
-		RegistryPort:       s.config.RegistryPort,
 		MaxBodySize:        s.config.MaxBodySize,
 		MaxResponseSize:    s.config.MaxResponseSize,
 		MaxConcurrentConns: s.config.MaxConcurrentConns,

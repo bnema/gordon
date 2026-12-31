@@ -476,6 +476,9 @@ func TestNewReverseProxy_ClientIPHeaders(t *testing.T) {
 				"X_Real_IP":        {"1.2.3.4"},
 				"X_Forwarded_For":  {"1.2.3.4"},
 				"Cf_Connecting_Ip": {"1.2.3.4"},
+				// Checked below: aliases of the forwarded host and scheme.
+				"X_Forwarded_Host":  {"evil.example"},
+				"X-Forwarded_Proto": {"https"},
 			},
 			nets:   trustedNets,
 			wantIP: "203.0.113.7",

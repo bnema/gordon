@@ -62,7 +62,7 @@ The accepted `logging.container_logs` configuration fields are currently not con
 | `access_log.max_size` | int | `100` | Max file size in MB for file output |
 | `access_log.max_backups` | int | `3` | Old files to keep for file output |
 | `access_log.max_age` | int | `28` | Days to keep file output |
-| `access_log.exclude_health_checks` | bool | `true` | Skip health and readiness checks |
+| `access_log.exclude_health_checks` | bool | `true` | Skip requests from the local Gordon health prober |
 | `access_log.syslog_identifier` | string | `"gordon-access"` | Journald identifier |
 
 Use the access log for reverse-proxy traffic analysis, CrowdSec/fail2ban ingestion, or request auditing without mixing entries into the main process log.

@@ -22,42 +22,40 @@ import (
 // transport selection, and reverse proxy execution.
 // Routing decisions are delegated to the ProxyService usecase.
 type Handler struct {
-	proxySvc          in.ProxyService
-	log               zerowrap.Logger
-	trustedNets       []*net.IPNet
-	appTransport      http.RoundTripper
-	h2cTransport      http.RoundTripper
-	registryTransport http.RoundTripper
-	// registryForwarding permits registry-domain requests to reach the
-	// internal registry through this public proxy. It is enabled only
-	// when registry authentication is on: with auth disabled the
+	proxySvc     in.ProxyService
+	log          zerowrap.Logger
+	trustedNets  []*net.IPNet
+	appTransport http.RoundTripper
+	h2cTransport http.RoundTripper
+	// registryHandler serves the registry domain in-process. It is wired
+	// only when registry authentication is on: with auth disabled the
 	// registry is a local-only service reached by direct loopback
 	// connection, never through public ingress.
-	registryForwarding bool
+	registryHandler http.Handler
 	// ciHandler serves the CI host in-process. Nil means no CI router is
 	// wired and CI-host matching is skipped.
 	ciHandler   http.Handler
 	activeConns atomic.Int64
 }
 
-// NewHandler creates a new proxy HTTP handler. Registry forwarding is
-// denied until explicitly enabled with WithRegistryForwarding.
+// NewHandler creates a new proxy HTTP handler. The registry domain is refused
+// until a handler is wired with WithRegistryHandler.
 func NewHandler(proxySvc in.ProxyService, trustedNets []*net.IPNet, log zerowrap.Logger) *Handler {
 	return &Handler{
-		proxySvc:          proxySvc,
-		log:               log,
-		trustedNets:       trustedNets,
-		appTransport:      newAppTransport(),
-		h2cTransport:      newH2CTransport(),
-		registryTransport: newRegistryTransport(),
+		proxySvc:     proxySvc,
+		log:          log,
+		trustedNets:  trustedNets,
+		appTransport: newAppTransport(),
+		h2cTransport: newH2CTransport(),
 	}
 }
 
-// WithRegistryForwarding enables forwarding public registry-domain requests
-// to the internal registry. Callers pass the installation auth state: a
-// disabled-auth registry must stay unreachable through public ingress.
-func (h *Handler) WithRegistryForwarding(enabled bool) *Handler {
-	h.registryForwarding = enabled
+// WithRegistryHandler serves public registry-domain requests with the
+// registry, token and admin handlers, middleware included. Callers wire it
+// only when authentication is enabled: a disabled-auth registry must stay
+// unreachable through public ingress.
+func (h *Handler) WithRegistryHandler(registry http.Handler) *Handler {
+	h.registryHandler = registry
 	return h
 }
 
@@ -117,17 +115,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Check if this is the registry domain
 	if h.proxySvc.IsRegistryDomain(host) {
-		if !h.registryForwarding {
-			// Auth is disabled: the registry is local-only. Forwarding
-			// here would present the proxy's loopback peer to the
-			// registry, which trusts loopback, exposing anonymous
-			// reads and writes on public ingress.
-			log.Warn().Str(zerowrap.FieldHost, host).Msg("registry forwarding denied: authentication disabled")
+		if h.registryHandler == nil {
+			// Auth is disabled: the registry is local-only and never
+			// reachable through public ingress.
+			log.Warn().Str(zerowrap.FieldHost, host).Msg("registry request denied: authentication disabled")
 			proxyError(w, "404 page not found", http.StatusNotFound)
 			return
 		}
 		log.Debug().Msg("routing request to registry")
-		h.forwardToRegistry(w, r, cfg.RegistryPort)
+		h.serveRegistry(w, r, host)
 		return
 	}
 

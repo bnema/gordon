@@ -217,7 +217,6 @@ gordon daemon reload
 | Setting |
 |---------|
 | `server.gordon_domain` (registry domain) |
-| `server.registry_port` |
 | `server.max_proxy_body_size` |
 | `server.max_proxy_response_size` |
 | `server.max_concurrent_conns` |

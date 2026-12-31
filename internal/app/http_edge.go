@@ -93,13 +93,16 @@ func createHTTPHandlers(svc *services, cfg Config, log zerowrap.Logger, accessWr
 	registryMux.Handle("/v2/", wrapRegistryForLocalMode(registryWithMiddleware, cfg, log))
 	registerAdminRoutes(registryMux, svc, cfg, trustedNets, log)
 
-	// Proxy handler. Registry-domain forwarding is gated on auth: with
-	// auth disabled the registry stays local-only and public ingress can
-	// never reach it through this proxy.
-	proxyHandler := proxyadapter.NewHandler(svc.proxySvc, trustedNets, log).
-		WithRegistryForwarding(cfg.Auth.Enabled)
-	// The CI host is served in-process by its own router, on the raw
-	// registry handler: it is never forwarded to the registry listener.
+	// Proxy handler. The registry domain is served in-process by the same mux
+	// as the registry listener, so its address and rate limits see the real
+	// client. With auth disabled the registry stays local-only and public
+	// ingress can never reach it through this proxy.
+	proxyHandler := proxyadapter.NewHandler(svc.proxySvc, trustedNets, log)
+	if cfg.Auth.Enabled {
+		proxyHandler.WithRegistryHandler(registryMux)
+	}
+	// The CI host is served by its own router, on the raw registry handler:
+	// it never reaches the registry mux.
 	if ciHandler := buildCIHandler(svc, cfg, trustedNets, registryHandler, log); ciHandler != nil {
 		proxyHandler.WithCIHandler(ciHandler)
 	}
@@ -108,6 +111,7 @@ func createHTTPHandlers(svc *services, cfg Config, log zerowrap.Logger, accessWr
 	proxyAllowedNets, proxyCIDRMiddleware := buildProxyCIDRAllowlistMiddleware(cfg, trustedNets, log)
 
 	httpProxyMiddlewares := []func(http.Handler) http.Handler{
+		middleware.RedactSpanQuery,
 		middleware.PanicRecovery(log),
 		middleware.RequestLogger(log, trustedNets),
 		middleware.SecurityHeaders,
@@ -173,6 +177,7 @@ func createHTTPHandlers(svc *services, cfg Config, log zerowrap.Logger, accessWr
 	// The middleware chain wraps the entire mux so onboarding routes also
 	// get PanicRecovery, RequestLogger, and SecurityHeaders.
 	httpsProxyMiddlewares := []func(http.Handler) http.Handler{
+		middleware.RedactSpanQuery,
 		middleware.PanicRecovery(log),
 		middleware.RequestLogger(log, trustedNets),
 		middleware.SecurityHeaders,
@@ -299,6 +304,7 @@ func buildRegistryHandlerWithMiddleware(
 	log zerowrap.Logger,
 ) (http.Handler, func(http.Handler) http.Handler, func(http.Handler) http.Handler) {
 	registryMiddlewares := []func(http.Handler) http.Handler{
+		middleware.RedactSpanQuery,
 		middleware.PanicRecovery(log),
 		middleware.RequestLogger(log, trustedNets),
 		middleware.SecurityHeaders,
@@ -450,6 +456,7 @@ func registerAuthRoutes(
 	// Auth endpoints are NOT protected by auth - they're where clients authenticate
 	// but still need rate limiting to prevent brute force attacks.
 	authMiddlewares := []func(http.Handler) http.Handler{
+		middleware.RedactSpanQuery,
 		middleware.PanicRecovery(log),
 		middleware.RequestLogger(log, trustedNets),
 		middleware.SecurityHeaders,
@@ -483,6 +490,7 @@ func registerAdminRoutes(registryMux *http.ServeMux, svc *services, cfg Config, 
 	}
 
 	adminMiddlewares := []func(http.Handler) http.Handler{
+		middleware.RedactSpanQuery,
 		middleware.PanicRecovery(log),
 		middleware.RequestLogger(log, trustedNets),
 		middleware.SecurityHeaders,

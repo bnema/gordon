@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"bnema.dev/zerowrap"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	out "github.com/bnema/gordon/internal/boundaries/out"
@@ -17,7 +19,7 @@ import (
 // to the provided writer. It runs alongside (not instead of) RequestLogger.
 //
 // When excludeHealthChecks is true, requests from the Gordon health prober
-// (UA prefix out.HealthCheckUserAgentPrefix) or from loopback IPs are not logged.
+// (UA prefix out.HealthCheckUserAgentPrefix, loopback peer) are not logged.
 //
 // Write failures are reported as warnings through the application logger and
 // never fail the HTTP response.
@@ -41,13 +43,12 @@ func AccessLogger(writer out.AccessLogWriter, excludeHealthChecks bool, log zero
 
 			// Apply health-check exclusion after the response so the request
 			// always completes — we just skip writing the log entry.
-			// UA check uses the shared domain constant so the prober and this
-			// filter can never drift. Loopback check uses the shared helper list.
-			if excludeHealthChecks {
-				if strings.HasPrefix(r.UserAgent(), out.HealthCheckUserAgentPrefix) ||
-					httphelper.IsTrustedProxy(clientIP, httphelper.LocalhostNets) {
-					return
-				}
+			// The User-Agent alone is client-controlled, and a loopback peer can
+			// be a local tunnel carrying public traffic: both must match, on the
+			// direct peer, or clients could stay out of the log.
+			if excludeHealthChecks && httphelper.IsLocalhostRequest(r) &&
+				strings.HasPrefix(r.UserAgent(), out.HealthCheckUserAgentPrefix) {
+				return
 			}
 
 			// Capture end time once; use it for both duration and entry timestamp
@@ -85,6 +86,18 @@ func AccessLogger(writer out.AccessLogWriter, excludeHealthChecks bool, log zero
 			}
 		})
 	}
+}
+
+// RedactSpanQuery overwrites the query recorded on the current trace span with
+// the redaction used for logs. It must run inside the otelhttp handler, whose
+// own filter covers only a few cloud signature parameters.
+func RedactSpanQuery(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if span := trace.SpanFromContext(r.Context()); r.URL.RawQuery != "" && span.IsRecording() {
+			span.SetAttributes(attribute.String("url.query", sanitizeLoggedQuery(r.URL.RawQuery)))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func sanitizeLoggedReferer(referer string) string {
@@ -138,6 +151,8 @@ func sanitizeLoggedQuery(rawQuery string) string {
 
 func isSensitiveQueryKey(key string) bool {
 	switch strings.ToLower(key) {
+	case "x-amz-signature", "x-amz-credential", "x-amz-security-token", "x-goog-signature", "x-goog-credential":
+		return true
 	case "access_token", "api_key", "apikey", "auth", "bearer", "code", "credential", "credentials", "key", "password", "private_key", "refresh_token", "reset", "secret", "session", "session_id", "sig", "signature", "token":
 		return true
 	default:

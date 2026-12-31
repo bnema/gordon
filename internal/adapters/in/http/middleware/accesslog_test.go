@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	out "github.com/bnema/gordon/internal/boundaries/out"
 )
 
@@ -158,6 +159,7 @@ func TestAccessLogger_ExcludeHealthCheckUA(t *testing.T) {
 	}))
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
 	req.Header.Set("User-Agent", "Gordon-HealthCheck/1.0")
 	rw := httptest.NewRecorder()
 
@@ -166,21 +168,29 @@ func TestAccessLogger_ExcludeHealthCheckUA(t *testing.T) {
 	assert.Empty(t, mock.entries, "health-check request should not be logged")
 }
 
-func TestAccessLogger_ExcludeLoopbackIP(t *testing.T) {
-	mock := &mockAccessLogWriter{}
-	log := testLogger()
-
-	handler := AccessLogger(mock, true, log, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
-	req.RemoteAddr = "127.0.0.1:54321"
-	rw := httptest.NewRecorder()
-
-	handler.ServeHTTP(rw, req)
-
-	assert.Empty(t, mock.entries, "loopback request should not be logged")
+// Neither the client-controlled User-Agent nor a loopback peer (a local
+// tunnel) may keep public traffic out of the log.
+func TestAccessLogger_ClientsCannotSkipTheirEntry(t *testing.T) {
+	for name, set := range map[string]func(*http.Request){
+		"spoofed user agent": func(r *http.Request) { r.Header.Set("User-Agent", "Gordon-HealthCheck/x scanner") },
+		"local tunnel":       func(r *http.Request) { r.RemoteAddr = "127.0.0.1:54321" },
+		"forwarded loopback": func(r *http.Request) {
+			r.Header.Set("User-Agent", "Gordon-HealthCheck/x")
+			r.Header.Set("X-Forwarded-For", "127.0.0.1")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockAccessLogWriter{}
+			nets := httphelper.ParseTrustedProxies([]string{"192.0.2.1"})
+			handler := AccessLogger(mock, true, testLogger(), nets)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequest(http.MethodGet, "/wp-login.php", nil)
+			set(req)
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+			assert.Len(t, mock.entries, 1)
+		})
+	}
 }
 
 func TestAccessLogger_NoExcludeWhenDisabled(t *testing.T) {

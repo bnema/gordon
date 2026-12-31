@@ -277,7 +277,6 @@ func TestReloadCoordinator_ApplyLoadedConfig_RebuildsProxyConfigAndPublishesEven
 	require.Equal(t, []string{"docker.io"}, containerCfg.cfg.Images.AllowedRegistries)
 	require.Equal(t, proxy.Config{
 		RegistryDomain:     "reload.example.com",
-		RegistryPort:       5000,
 		MaxBodySize:        5 << 20,
 		MaxResponseSize:    7 << 20,
 		MaxConcurrentConns: 99,
@@ -613,7 +612,6 @@ func TestReloadCoordinator_DebouncesRepeatedWatchCallbacks(t *testing.T) {
 	require.Equal(t, domain.EventConfigReload, events.Type())
 	require.Equal(t, proxy.Config{
 		RegistryDomain:     "new.example.com",
-		RegistryPort:       5000,
 		MaxBodySize:        5 << 20,
 		MaxResponseSize:    7 << 20,
 		MaxConcurrentConns: 99,

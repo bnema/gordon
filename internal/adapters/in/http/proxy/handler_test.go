@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	gordonhttp "github.com/bnema/gordon/internal/adapters/in/http/httphelper"
 	"github.com/bnema/gordon/internal/boundaries/in"
 	inmocks "github.com/bnema/gordon/internal/boundaries/in/mocks"
 	"github.com/bnema/gordon/internal/domain"
@@ -44,32 +45,38 @@ func TestHandler_ConcurrentConnectionLimit_503WhenFull(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 }
 
-func TestHandler_RoutesToRegistry(t *testing.T) {
+// The registry domain is answered in-process, so its handlers see the real
+// peer and TLS state instead of a loopback connection from Gordon itself.
+func TestHandler_ServesRegistryDomainInProcess(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
-
-	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{
-		RegistryPort: 5000,
-	})
+	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("registry.example.com").Return(true)
 	proxySvc.EXPECT().TrackRegistryRequest().Return()
 	proxySvc.EXPECT().ReleaseRegistryRequest().Return()
 
-	handler := NewHandler(proxySvc, nil, testLogger()).WithRegistryForwarding(true)
+	registry := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "203.0.113.10:4242", r.RemoteAddr)
+		host, public := gordonhttp.PublicEdgeHost(r)
+		assert.True(t, public)
+		assert.Equal(t, "registry.example.com", host)
+		w.WriteHeader(http.StatusTeapot)
+	})
+	handler := NewHandler(proxySvc, nil, testLogger()).WithRegistryHandler(registry)
 
 	req := httptest.NewRequest(http.MethodGet, "http://registry.example.com/v2/", nil)
-	req.Host = "registry.example.com"
+	req.RemoteAddr = "203.0.113.10:4242"
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 
-	assert.True(t, w.Code == http.StatusBadGateway || w.Code == http.StatusServiceUnavailable)
+	assert.Equal(t, http.StatusTeapot, w.Code)
 }
 
-// TestHandler_DeniesRegistryForwardingWhenAuthDisabled proves a public
+// TestHandler_DeniesRegistryDomainWhenAuthDisabled proves a public
 // registry-domain request cannot reach the internal registry unless
-// forwarding was explicitly enabled (auth on).
-func TestHandler_DeniesRegistryForwardingWhenAuthDisabled(t *testing.T) {
+// a registry handler was wired (auth on).
+func TestHandler_DeniesRegistryDomainWhenAuthDisabled(t *testing.T) {
 	proxySvc := inmocks.NewMockProxyService(t)
-	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{RegistryPort: 5000})
+	proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 	proxySvc.EXPECT().IsRegistryDomain("registry.example.com").Return(true)
 
 	handler := NewHandler(proxySvc, nil, testLogger())
@@ -90,7 +97,7 @@ func TestHandler_CIHostServedInProcess(t *testing.T) {
 	for _, host := range []string{"ci.example.com", "CI.example.com:443", "ci.example.com."} {
 		t.Run(host, func(t *testing.T) {
 			proxySvc := inmocks.NewMockProxyService(t)
-			proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{RegistryPort: 5000})
+			proxySvc.EXPECT().ProxyConfig().Return(in.ProxyServiceConfig{})
 			proxySvc.EXPECT().IsCIDomain("ci.example.com").Return(true)
 
 			var gotHost string
@@ -98,7 +105,7 @@ func TestHandler_CIHostServedInProcess(t *testing.T) {
 				gotHost = r.Host
 				w.WriteHeader(http.StatusTeapot)
 			})
-			handler := NewHandler(proxySvc, nil, testLogger()).WithRegistryForwarding(true).WithCIHandler(ci)
+			handler := NewHandler(proxySvc, nil, testLogger()).WithRegistryHandler(http.NotFoundHandler()).WithCIHandler(ci)
 
 			req := httptest.NewRequest(http.MethodGet, "http://ci.example.com/v2/", nil)
 			req.Host = host

@@ -671,7 +671,6 @@ func buildProxyConfig(cfg Config, log zerowrap.Logger) (*proxyConfigResult, erro
 		proxyConfig: proxy.Config{
 			RegistryDomain:     registryDomain,
 			CIDomain:           cfg.Server.CIDomain,
-			RegistryPort:       cfg.Server.RegistryPort,
 			MaxBodySize:        maxProxyBodySize,
 			MaxResponseSize:    maxProxyResponseSize,
 			MaxConcurrentConns: maxConcurrentConns,
