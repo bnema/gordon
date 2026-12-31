@@ -72,7 +72,7 @@ func TestReconcileRunningRetriesPreparation(t *testing.T) {
 	traffic.EXPECT().RebuildTraffic(mock.Anything).RunAndReturn(func(context.Context) error {
 		assert.True(t, svc.Prepared())
 		return nil
-	}).Once()
+	}).Twice() // before and after the boot recovery
 	require.NoError(t, svc.ReconcileRunning(t.Context()))
 
 	// Neither prepared nor published again.

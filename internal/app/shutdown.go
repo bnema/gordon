@@ -125,6 +125,14 @@ func joinReloadCoordinator(coordinator *reloadCoordinator, timeout time.Duration
 	}
 }
 
+// stopAppRecovery stops the periodic pass, then the boot recoveries. In this
+// order no recovery can start once it returns: a pass may run the boot
+// recovery itself.
+func stopAppRecovery(svc *services) {
+	svc.appMonitor.Stop()
+	stopBootRecovery(svc)
+}
+
 // drainIngress keeps registry backends available until frontends and tracked
 // proxy requests drain. Both phases share one absolute connection deadline.
 func drainIngress(registry []*http.Server, proxySrv, tlsSrv *http.Server, proxySvc *proxy.Service, manager *trafficadapter.Manager, timeout time.Duration, log zerowrap.Logger) {
