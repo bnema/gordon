@@ -10,6 +10,7 @@ import (
 
 	"bnema.dev/zerowrap"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 
 	inmocks "github.com/bnema/gordon/internal/boundaries/in/mocks"
 	"github.com/bnema/gordon/internal/domain"
@@ -72,7 +73,7 @@ func TestService_GetTarget_FromCache(t *testing.T) {
 
 func TestService_GetTarget_CanonicalizesHostForLookup(t *testing.T) {
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{})
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false)
 	svc := testService(t, configSvc, &stubProvider{backends: map[string]domain.AppBackend{}})
 	ctx := testContext()
 
@@ -90,7 +91,7 @@ func TestService_GetTarget_RejectsInvalidHostAuthority(t *testing.T) {
 
 func TestService_GetTarget_AppBackend(t *testing.T) {
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{})
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false)
 	svc := testService(t, configSvc, &stubProvider{backends: map[string]domain.AppBackend{
 		"app.example.com": appBackend("127.0.0.1", 18080),
 	}})
@@ -108,7 +109,7 @@ func TestService_GetTarget_AppBackend(t *testing.T) {
 
 func TestService_GetTarget_AppBackendUnresolved(t *testing.T) {
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{})
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false)
 	// Zero backend: recorded but unbound (fail closed).
 	svc := testService(t, configSvc, &stubProvider{backends: map[string]domain.AppBackend{
 		"app.example.com": {ContainerPort: 8080},
@@ -122,7 +123,7 @@ func TestService_GetTarget_AppBackendUnresolved(t *testing.T) {
 
 func TestService_GetTarget_NoProvider(t *testing.T) {
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{})
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false)
 	svc := testService(t, configSvc, nil)
 	ctx := testContext()
 
@@ -133,7 +134,7 @@ func TestService_GetTarget_NoProvider(t *testing.T) {
 
 func TestService_GetTarget_NoStaleAppBackendAfterReplacement(t *testing.T) {
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{})
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false)
 	provider := &stubProvider{backends: map[string]domain.AppBackend{
 		"app.example.com": appBackend("127.0.0.1", 32768),
 	}}
@@ -171,9 +172,7 @@ func TestService_GetTarget_ExternalRoute(t *testing.T) {
 	ctx := testContext()
 
 	// Mock external routes - use public IP to pass SSRF check
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{
-		"reg.example.com": "203.0.113.10:5000", // TEST-NET-3 (RFC 5737) - documentation range
-	})
+	configSvc.EXPECT().LookupExternalRoute("reg.example.com").Return("203.0.113.10:5000", true)
 
 	result, err := svc.GetTarget(ctx, "reg.example.com")
 
@@ -190,9 +189,7 @@ func TestService_GetTarget_ExternalRoute_Cached(t *testing.T) {
 	ctx := testContext()
 
 	// First call - should resolve external route (use public IP)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{
-		"reg.example.com": "203.0.113.10:5000",
-	}).Once()
+	configSvc.EXPECT().LookupExternalRoute("reg.example.com").Return("203.0.113.10:5000", true).Once()
 
 	result1, err := svc.GetTarget(ctx, "reg.example.com")
 	assert.NoError(t, err)
@@ -211,15 +208,14 @@ func TestService_GetTarget_ExternalRoute_NotCachedAcrossReload(t *testing.T) {
 	svc := testService(t, configSvc, nil)
 	ctx := testContext()
 
-	configSvc.EXPECT().GetExternalRoutes().RunAndReturn(func() map[string]string {
-		old := map[string]string{"old.example.com": "203.0.113.10:5000"}
+	configSvc.EXPECT().LookupExternalRoute("old.example.com").RunAndReturn(func(string) (string, bool) {
 		require.NoError(t, svc.RefreshTargets(ctx)) // the reload completes here
-		return old
+		return "203.0.113.10:5000", true
 	}).Once()
 	_, err := svc.GetTarget(ctx, "old.example.com")
 	require.NoError(t, err, "the in-flight request itself may finish")
 
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{}).Once()
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false).Once()
 	_, err = svc.GetTarget(ctx, "old.example.com")
 	require.ErrorIs(t, err, domain.ErrNoTargetAvailable)
 }
@@ -246,9 +242,7 @@ func TestService_GetTarget_ExternalRoute_SSRFBlocked(t *testing.T) {
 			// Clear cache
 			svc.targets = make(map[string]cachedTarget)
 
-			configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{
-				"ssrf.example.com": tt.target,
-			}).Once()
+			configSvc.EXPECT().LookupExternalRoute("ssrf.example.com").Return(tt.target, true).Once()
 
 			result, err := svc.GetTarget(ctx, "ssrf.example.com")
 
@@ -265,9 +259,7 @@ func TestService_GetTarget_ExternalRoute_InvalidTarget(t *testing.T) {
 	ctx := testContext()
 
 	// Mock external routes with invalid format (missing port)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{
-		"invalid.example.com": "not-valid-format",
-	})
+	configSvc.EXPECT().LookupExternalRoute("invalid.example.com").Return("not-valid-format", true)
 
 	result, err := svc.GetTarget(ctx, "invalid.example.com")
 
@@ -291,9 +283,7 @@ func TestService_GetTarget_ExternalRoute_InvalidPort(t *testing.T) {
 			svc := testService(t, configSvc, nil)
 			ctx := testContext()
 
-			configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{
-				"invalid.example.com": tt.target,
-			})
+			configSvc.EXPECT().LookupExternalRoute("invalid.example.com").Return(tt.target, true)
 
 			result, err := svc.GetTarget(ctx, "invalid.example.com")
 
@@ -407,7 +397,7 @@ func TestService_InvalidateTarget(t *testing.T) {
 
 func TestService_IsKnownHost_AppBackend(t *testing.T) {
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{}).Maybe()
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false).Maybe()
 	svc := testService(t, configSvc, &stubProvider{backends: map[string]domain.AppBackend{
 		"app.example.com": appBackend("127.0.0.1", 18080),
 	}})
@@ -582,7 +572,7 @@ func TestService_TrackRegistryRequest(t *testing.T) {
 
 func TestService_IsCIDomain(t *testing.T) {
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{}).Maybe()
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false).Maybe()
 	svc := testService(t, configSvc, nil)
 	ctx := testContext()
 
@@ -652,7 +642,7 @@ func TestHeldTargets(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			p := &changingProvider{until: time.Now().Add(time.Second), known: true, changed: make(chan struct{}), looked: make(chan struct{})}
 			cfg := inmocks.NewMockConfigService(t)
-			cfg.EXPECT().GetExternalRoutes().Return(map[string]string{})
+			cfg.EXPECT().LookupExternalRoute(mock.Anything).Return("", false)
 			svc := NewService(cfg, Config{MaxHold: time.Second, MaxHeldRequests: 1}).WithAppTargets(p)
 			ctx, cancel := context.WithCancel(testContext())
 			defer cancel()
@@ -754,7 +744,7 @@ func TestHoldOutcome(t *testing.T) {
 func TestStopHoldingRefusesNewHolds(t *testing.T) {
 	p := &changingProvider{until: time.Now().Add(time.Minute), known: true, changed: make(chan struct{}), looked: make(chan struct{})}
 	cfg := inmocks.NewMockConfigService(t)
-	cfg.EXPECT().GetExternalRoutes().Return(map[string]string{})
+	cfg.EXPECT().LookupExternalRoute(mock.Anything).Return("", false)
 	svc := NewService(cfg, Config{MaxHold: time.Minute}).WithAppTargets(p)
 	svc.StopHolding()
 	svc.StopHolding()

@@ -142,7 +142,7 @@ func TestSecondaryEntryPointKeepsChallengeOnboardingAndRedirect(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "BEGIN CERTIFICATE")
 
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{"app.example.com": "upstream.example.net:80"})
+	configSvc.EXPECT().LookupExternalRoute("app.example.com").Return("upstream.example.net:80", true)
 	rec = serve(&services{proxySvc: proxyusecase.NewService(configSvc, proxyusecase.Config{})}, "/page")
 	require.Equal(t, http.StatusPermanentRedirect, rec.Code)
 }

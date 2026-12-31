@@ -101,7 +101,7 @@ func ciEdgeServices(t *testing.T, cfg Config) *services {
 	authSvc := auth.NewService(auth.Config{Enabled: true, AuthType: domain.AuthTypeToken, TokenSecret: []byte("0123456789abcdef0123456789abcdef")},
 		outmocks.NewMockTokenStore(t), log)
 	configSvc := inmocks.NewMockConfigService(t)
-	configSvc.EXPECT().GetExternalRoutes().Return(map[string]string{}).Maybe()
+	configSvc.EXPECT().LookupExternalRoute(mock.Anything).Return("", false).Maybe()
 	proxyCfg, err := buildProxyConfig(cfg, log)
 	require.NoError(t, err)
 	svc := &services{

@@ -8,6 +8,7 @@ import (
 
 	"bnema.dev/zerowrap"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	proxyadapter "github.com/bnema/gordon/internal/adapters/in/http/proxy"
@@ -18,7 +19,7 @@ import (
 
 func TestDrainIngressReleasesHeldRequest(t *testing.T) {
 	cfg := inmocks.NewMockConfigService(t)
-	cfg.EXPECT().GetExternalRoutes().Return(map[string]string{}).Maybe()
+	cfg.EXPECT().LookupExternalRoute(mock.Anything).Return("", false).Maybe()
 	index := apptraffic.NewHostIndex()
 	index.Replace([]apptraffic.RouteEntry{{
 		Kind: "http", Host: "app.example.com", App: "blog", Service: "web",
