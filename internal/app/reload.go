@@ -288,17 +288,26 @@ func (c *reloadCoordinator) scheduleTrailingReloadLocked(ctx context.Context) {
 	if c.stopped.Load() {
 		return
 	}
-	if c.trailingTimer != nil {
-		c.trailingTimer.Stop()
-	}
+	c.cancelTrailingLocked()
 	c.reloadContext(ctx)
-	c.trailingGeneration++
 	generation := c.trailingGeneration
 	trailingCtx := c.lifecycleCtx
 	c.trailingTimer = time.AfterFunc(c.debounce, func() {
 		c.runTrailingReload(trailingCtx, generation)
 	})
 	c.log.Debug().Msg("coalescing config reload trigger")
+}
+
+// cancelTrailingLocked drops the pending trailing reload, also one already
+// waiting for the lock, and reports whether there was one.
+func (c *reloadCoordinator) cancelTrailingLocked() bool {
+	c.trailingGeneration++
+	if c.trailingTimer == nil {
+		return false
+	}
+	c.trailingTimer.Stop()
+	c.trailingTimer = nil
+	return true
 }
 
 func (c *reloadCoordinator) runTrailingReload(ctx context.Context, generation uint64) {
@@ -404,10 +413,17 @@ func (c *reloadCoordinator) reloadContext(ctx context.Context) context.Context {
 }
 
 func (c *reloadCoordinator) reloadLocked(ctx context.Context) (err error) {
+	caller := ctx
+	// The pending trailing reload that its caller's departure brought back.
+	rescheduled := false
 	// Every waiting request was made before this reload reads the file.
 	if outcome := c.waiting; outcome != nil {
 		c.waiting = nil
 		defer func() {
+			if rescheduled {
+				c.waiting = outcome
+				return
+			}
 			outcome.restartRequired, outcome.err = c.RestartRequired(), err
 			close(outcome.done)
 		}()
@@ -421,6 +437,17 @@ func (c *reloadCoordinator) reloadLocked(ctx context.Context) (err error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// This reload reads the file after every request made so far, so it covers
+	// the trailing one; later requests wait for the lock and schedule anew.
+	if c.cancelTrailingLocked() {
+		defer func() {
+			// Abandoned by its caller, it covered nothing.
+			if err != nil && caller.Err() != nil {
+				c.scheduleTrailingReloadLocked(caller)
+				rescheduled = true
+			}
+		}()
 	}
 	now := time.Now()
 	v, err := c.read()
