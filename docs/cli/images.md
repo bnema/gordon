@@ -252,6 +252,8 @@ Gordon prunes by ownership, not by name or age. Each candidate gets one verdict:
 
 Runtime images used by any container, running or stopped, always survive. Registry blobs reachable from a retained or protected manifest survive, including blobs shared with another tag. When a retained manifest cannot be read, the blobs whose safety depended on it, and tags of the same repository outside the window, become `unknown` rather than eligible.
 
+A tag that is stored on disk but missing from the tags index stops the deletion of blobs until you push it again. The report names the tag. When a tag deletion fails, that run deletes no blob and the report carries a warning.
+
 A tag whose name is a manifest read in a retained closure of the same repository (for example a legacy `tags.json` entry such as `sha256:...`) is `protected`, together with its own content, so retention never removes a manifest that a retained index or digest pin needs. While any retained manifest is unreadable, digest-named tags outside the window stay `unknown`.
 
 An image index can list a child manifest that is not stored. When the index itself is readable and the child lookup reports exactly "not found", the child counts as absent: it references nothing, protects no tag, and the plan reports a non-blocking warning naming the repository, the index, and the missing child with its platform. A missing `subject`, a child read or parse error, and a stale tag entry remain inventory gaps.

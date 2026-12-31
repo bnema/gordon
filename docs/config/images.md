@@ -9,7 +9,7 @@ When enabled, Gordon runs a scheduled image prune job that:
 - Prunes dangling runtime images that carry positive Gordon provenance.
 - Applies tag retention to registry repositories.
 - Preserves the `latest` tag.
-- Removes unreferenced blobs after tag cleanup.
+- Removes unreferenced blobs after tag cleanup. It removes none when a tag deletion fails or a stored tag is missing from the tags index.
 - Reports every protected and unknown candidate with its reason.
 
 The CLI `gordon images prune` runs the same use case and planner as the scheduled job, with the same defaults (keep `latest` + 3 previous tags, both scopes enabled: dangling runtime images and registry tag retention). App state existing on the server is normal and never disables pruning; the plan decides per candidate.
